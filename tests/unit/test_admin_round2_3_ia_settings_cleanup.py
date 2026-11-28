@@ -35,7 +35,7 @@ def test_part_a_6tab_ia_lazy_admin_js_merged_jobs_and_user_detail():
     assert (ROOT / "app/webapp/static/js/admin.js").exists()
     assert 'admin_pro.js' not in INDEX_HTML
     assert "/static/js/admin.js?v=" in APP_JS
-    assert "20261125_admin_r23" in APP_JS
+    assert "20261129_admin_r4a" in APP_JS
     assert "state.user?.is_admin" in APP_JS
 
     # Merged Jobs filter contract & retired redundant admin endpoints
@@ -271,7 +271,7 @@ def test_part_b3_dead_legacy_code_removed_and_live_callbacks_preserved():
 
 
 def test_part_b_bundle_budget_and_cache_token_lockstep():
-    assert INDEX_HTML.count("?v=20261125_admin_r23") == 5
+    assert INDEX_HTML.count("?v=20261129_admin_r4a") == 5
     lf_sum = sum(
         len((ROOT / f).read_bytes().replace(b"\r\n", b"\n"))
         for f in ("app/webapp/static/css/style.css", "app/webapp/static/js/app.js", "app/webapp/static/js/i18n.js")

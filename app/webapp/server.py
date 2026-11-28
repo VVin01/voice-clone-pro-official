@@ -1005,7 +1005,7 @@ async def serve_index():
     index_file = STATIC_DIR / "index.html"
     if index_file.is_file():
         html = index_file.read_text(encoding="utf-8").replace(
-            "?v=20261125_admin_r23",
+            "?v=20261129_admin_r4a",
             f"?v={_get_static_asset_cache_tag()}",
         )
         return HTMLResponse(

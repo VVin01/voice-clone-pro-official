@@ -229,12 +229,15 @@ def test_frontend_income_and_banned_split_wiring():
     assert "stats.bot_blocked_users" in admin_js
     assert "admin_stat_banned_split" in admin_js
 
-    # Income card + wiring.
-    assert 'id="admin-income-card"' in index_html
-    for el in ("adm-income-today", "adm-income-7d", "adm-income-30d", "adm-income-all"):
+    # Round 4A 6-tile Overview income + Top Plans wiring.
+    assert 'id="adm-ov-tiles-grid"' in index_html
+    assert 'id="adm-top-plans-card"' in index_html
+    for el in ("adm-income-today", "adm-income-month", "adm-income-all"):
         assert f'id="{el}"' in index_html
-        assert f'id="{el}-count"' in index_html
         assert el in admin_js
+    for sub_el in ("adm-tile-today-sub", "adm-income-month-count", "adm-income-all-count"):
+        assert f'id="{sub_el}"' in index_html
+        assert sub_el in admin_js
     assert "stats.income" in admin_js
     assert ".toLocaleString() + \" MMK\"" in admin_js
 
@@ -249,4 +252,4 @@ def test_frontend_income_and_banned_split_wiring():
 
 def test_cache_version_r52():
     index_html = (ROOT / "app/webapp/static/index.html").read_text(encoding="utf-8")
-    assert index_html.count("?v=20261125_admin_r23") == 5
+    assert index_html.count("?v=20261129_admin_r4a") == 5

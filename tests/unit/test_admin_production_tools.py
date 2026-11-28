@@ -305,7 +305,7 @@ def test_frontend_wiring_present():
     assert "loadAdminUsersRecent" in admin_js
     assert "_adminRequireReason" in admin_js
     assert "is_banned" in admin_js and "banned" in admin_js
-    assert "admin-ops-card" in index_html
+    assert "adm-ov-ops-strip" in index_html
     assert "adm-user-search-q" in index_html
     assert "adm-adjust-reason" in index_html
     # i18n parity for the new keys in both languages

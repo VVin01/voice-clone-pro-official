@@ -192,8 +192,8 @@ def test_overview_users_card_is_wired_to_real_users():
     admin_js = (ROOT / "app/webapp/static/js/admin.js").read_text(encoding="utf-8")
     index_html = (ROOT / "app/webapp/static/index.html").read_text(encoding="utf-8")
     assert "stats.real_users" in admin_js
-    assert 'id="adm-total-users-split"' in index_html
-    assert "admin_stat_users_split" in admin_js
+    assert 'id="adm-tile-users-sub"' in index_html
+    assert "adm_tile_users_sub" in admin_js
 
 
 # ── 2. Real users: headline + split ──────────────────────────────────

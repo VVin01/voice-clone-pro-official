@@ -43,7 +43,7 @@ def test_v2_phase1_asset_weight_under_15_percent_cap():
 
 
 def test_v2_phase1_cache_token_bumped():
-    assert INDEX_HTML.count("?v=20261125_admin_r23") == 5
+    assert INDEX_HTML.count("?v=20261129_admin_r4a") == 5
     assert "20261114_r146" not in INDEX_HTML
 
 
@@ -171,6 +171,11 @@ _RETIRED_VIP_STATIC_IDS = {
     "queue-engine-select", "queue-status-filters",
     # Admin Round 3 (Part B1: retired legacy static kpay/wave inputs)
     "adm-set-kpay-name", "adm-set-kpay-num", "adm-set-wave-name", "adm-set-wave-num",
+    # Admin Round 4A (Part 4: 6-tile Overview replaces legacy kv/ops/income/recent cards)
+    "adm-income-30d", "adm-income-30d-count", "adm-income-7d", "adm-income-7d-count",
+    "adm-income-today-count", "adm-jobs-by-status", "adm-new-24h", "adm-pending-slips",
+    "adm-queued-jobs", "adm-storage-size", "adm-total-users-split", "adm-worker-line",
+    "admin-income-card", "admin-ops-card", "admin-recent-actions", "admin-recent-card",
 }
 _RETIRED_VIP_STATIC_ONCLICKS = {
     "copyAccount('09790760003')",
@@ -207,6 +212,9 @@ _RETIRED_VIP_STATIC_ONCLICKS = {
     "setQueueStatusFilter('success')", "setQueueStatusFilter('waiting_choice')",
     "showAdminJobsTab('history')", "showAdminJobsTab('live')",
     "showAdminSection('activity')", "showAdminSection('keys')",
+    # Admin Round 4A (Part 4: display-only Overview tiles + removed recent/income sub-rows)
+    "openAdminAuditShortcut()", "openAdminUsersPaid()",
+    "openIncomeDetail('30d')", "openIncomeDetail('7d')", "openIncomeDetail('today')",
 }
 
 

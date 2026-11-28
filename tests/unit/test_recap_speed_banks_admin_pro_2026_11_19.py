@@ -316,7 +316,7 @@ def test_frontend_admin_pro_and_bundle_budget():
     admin_js = (ROOT / "app/webapp/static/js/admin.js").read_text(encoding="utf-8")
     assert 'id="extra-payment-accounts"' in html
     assert '<option value="TTS">' in html
-    assert html.count("?v=20261125_admin_r23") == 5
+    assert html.count("?v=20261129_admin_r4a") == 5
     assert "/static/js/admin.js" in app_js
     for marker in ("admp-banks-card", "admp-orders-bar", "admp-expiring-card", "admp-bc-aud", "admp-audit-bar", "admp-runtime-card"):
         assert marker in html or marker in admin_js

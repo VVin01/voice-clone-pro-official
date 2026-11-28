@@ -1700,6 +1700,33 @@ const translations = {
         recap_clone_mode_own: "ကိုယ်ပိုင်အသံ",
         recap_clone_mode_persona: "Persona အသံ",
         recap_edge_voice_label: "Edge အသံ:",
+        // ── 2026-11-29 Admin Console Round 4A (MY) ──
+        adm_ov_header_lbl: "📊 လုပ်ငန်း အနှစ်ချုပ်",
+        adm_tile_users_lbl: "စုစုပေါင်း အသုံးပြုသူ",
+        adm_tile_users_sub: "ဒီနေ့ အသစ် +{count}",
+        adm_tile_income_all_lbl: "စုစုပေါင်း ဝင်ငွေ",
+        adm_tile_income_all_sub: "အတည်ပြုပြီး {count} ကြိမ်",
+        adm_tile_free_lbl: "အခမဲ့ အသုံးပြုသူ",
+        adm_tile_vip_lbl: "ဝယ်ယူထားသူ · လက်ရှိ",
+        adm_tile_vip_sub: "သက်တမ်းရှိ Plan {count} ခု",
+        adm_tile_month_lbl: "ဒီလ ဝင်ငွေ",
+        adm_tile_month_named: "ဒီလ ဝင်ငွေ · {month}",
+        adm_tile_month_sub: "{count} ကြိမ်",
+        adm_tile_today_lbl: "ဒီနေ့ ဝင်ငွေ",
+        adm_tile_today_sub: "စစ်ဆေးရန် စောင့်နေတာ {count}",
+        adm_top_plans_title: "🏆 အရောင်းရဆုံး Plan များ · အချိန်တိုင်း",
+        adm_top_plans_empty: "အတည်ပြုပြီး အရောင်းမှတ်တမ်း မရှိသေးပါ",
+        adm_ov_tap_banned: "စာရင်း ကြည့်မည်",
+        adm_triage_btn_failed: "အမှား စစ်မည် ›",
+        admin_confirm_approve_detail: "✅ ပြေစာ အတည်ပြုရန် သေချာပါသလား?\n\n• ဝယ်ယူသူ: {user}\n• Package: {pkg}\n• ပမာဏ: {amount}",
+        adm_confirm_edit_approve: "✏️ ပြင်ဆင်ပြီး အတည်ပြုရန် သေချာပါသလား?\n\n• ဝယ်ယူသူ: {user} · {pkg} ({amount})\n• Voice မိနစ်: {oldMins}m → {newMins}m\n• Recap Credit: {oldCr} → {newCr}\n• သက်တမ်း: {oldDays} → {newDays}",
+        adm_bank_confirm_save: "🏦 ငွေလက်ခံ အကောင့် သိမ်းဆည်းရန် အတည်ပြုပါသလား?\n\n• အမည်: {provider}\n• နံပါတ်: {number}\n• အခြေအနေ: {status}\n\nသိမ်းဆည်းပြီးပါက ဝယ်ယူသည့် စာမျက်နှာတွင် ချက်ချင်း ပြောင်းလဲပါမည်။",
+        adm_bank_confirm_toggle_off: "⏸️ {provider} ({number}) ကို ခေတ္တပိတ်ရန် သေချာပါသလား?\n\nအသုံးပြုသူများ ငွေဖြည့်သည့် စာမျက်နှာတွင် မြင်ရတော့မည် မဟုတ်ပါ။",
+        adm_bank_confirm_toggle_on: "▶️ {provider} ({number}) ကို ပြန်ဖွင့်ရန် သေချာပါသလား?\n\nအသုံးပြုသူများ ငွေဖြည့်သည့် စာမျက်နှာတွင် ချက်ချင်း ပြန်ပေါ်လာပါမည်။",
+        adm_bank_del_btn: "အကောင့် ဖျက်မည်",
+        adm_bank_qr_btn: "QR ပုံ တင်မည်",
+        adm_bank_qr_uploading: "QR တင်နေသည်…",
+        adm_bank_adv_toggle: "⚙️ အဆင့်မြင့်",
     },
     en: {
         // App Top Bar & Brand
@@ -3395,6 +3422,33 @@ const translations = {
         recap_clone_mode_own: "My Voice",
         recap_clone_mode_persona: "Persona Voice",
         recap_edge_voice_label: "Edge Voice:",
+        // ── 2026-11-29 Admin Console Round 4A (EN) ──
+        adm_ov_header_lbl: "📊 Business Snapshot",
+        adm_tile_users_lbl: "Active Users",
+        adm_tile_users_sub: "New today +{count}",
+        adm_tile_income_all_lbl: "Total Revenue",
+        adm_tile_income_all_sub: "Approved {count} times",
+        adm_tile_free_lbl: "Free Users",
+        adm_tile_vip_lbl: "Paid Users · Current",
+        adm_tile_vip_sub: "Active plans: {count}",
+        adm_tile_month_lbl: "Monthly Revenue",
+        adm_tile_month_named: "Monthly Revenue · {month}",
+        adm_tile_month_sub: "{count} payments",
+        adm_tile_today_lbl: "Today Revenue",
+        adm_tile_today_sub: "Pending review: {count}",
+        adm_top_plans_title: "🏆 Top Selling Plans · All Time",
+        adm_top_plans_empty: "No approved plan sales yet",
+        adm_ov_tap_banned: "View Banned",
+        adm_triage_btn_failed: "Inspect Failed ›",
+        admin_confirm_approve_detail: "✅ Approve this payment slip?\n\n• Customer: {user}\n• Package: {pkg}\n• Amount: {amount}",
+        adm_confirm_edit_approve: "✏️ Confirm edited slip approval?\n\n• Customer: {user} · {pkg} ({amount})\n• Voice Minutes: {oldMins}m → {newMins}m\n• Recap Credits: {oldCr} → {newCr}\n• Validity: {oldDays} → {newDays}",
+        adm_bank_confirm_save: "🏦 Save payment account changes?\n\n• Provider: {provider}\n• Number: {number}\n• Status: {status}\n\nChanges apply immediately on the customer top-up screen.",
+        adm_bank_confirm_toggle_off: "⏸️ Disable {provider} ({number})?\n\nCustomers will no longer see this account on the top-up page.",
+        adm_bank_confirm_toggle_on: "▶️ Enable {provider} ({number})?\n\nCustomers will immediately see this account on the top-up page.",
+        adm_bank_del_btn: "Delete Account",
+        adm_bank_qr_btn: "Upload QR",
+        adm_bank_qr_uploading: "Uploading QR…",
+        adm_bank_adv_toggle: "⚙️ Advanced",
     }
 };
 
@@ -3516,6 +3570,9 @@ function setLanguage(lang) {
     }
     if (typeof window.renderAdminFleetUI === "function") {
         window.renderAdminFleetUI();
+    }
+    if (typeof window.rerenderAdminLocaleSurfaces === "function") {
+        window.rerenderAdminLocaleSurfaces();
     }
 
     // Notify backend if user is authenticated. The promise is kept

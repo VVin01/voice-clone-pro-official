@@ -65,7 +65,7 @@ def _i18n_values(key: str) -> list[str]:
 # ── Cache token ─────────────────────────────────────────────────────
 
 def test_bb_cache_token_is_r79():
-    assert HTML.count("20261125_admin_r23") == 5
+    assert HTML.count("20261129_admin_r4a") == 5
     assert "20261104_r74" not in HTML
 
 

@@ -20,6 +20,54 @@ const _admAskConfirm = (msg, onOk, onCancel) => {
     else if (onOk) onOk();
 };
 
+async function _admMutate(url, opts = {}, btnEl = null) {
+    const targetBtn = typeof btnEl === "string" ? document.getElementById(btnEl) : btnEl;
+    if (targetBtn) {
+        if (targetBtn.disabled) return { ok: false, skipped: true, status: 0, data: {} };
+        targetBtn.disabled = true;
+    }
+    const errKey = opts.errorKey || "admin_generic_err";
+    const fmtErr = typeof opts.formatError === "function"
+        ? opts.formatError
+        : (msg) => adminErrorText(errKey, msg);
+    const isFormData = typeof FormData !== "undefined" && opts.body instanceof FormData;
+    const baseHeaders = typeof getAuthHeaders === "function"
+        ? (isFormData ? getAuthHeaders(false) : getAuthHeaders())
+        : {};
+    const headers = isFormData
+        ? { ...baseHeaders, ...(opts.headers || {}) }
+        : { "Content-Type": "application/json", ...baseHeaders, ...(opts.headers || {}) };
+    const fetchOpts = {
+        method: opts.method || "POST",
+        headers,
+    };
+    if (opts.body !== undefined) {
+        fetchOpts.body = (isFormData || typeof opts.body === "string")
+            ? opts.body
+            : JSON.stringify(opts.body);
+    }
+    const callFetch = typeof fetchWithTimeout === "function" ? fetchWithTimeout : fetch;
+    try {
+        const res = await callFetch(url, fetchOpts);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.success === false) {
+            if (!opts.silentError) {
+                showStudioToast(fmtErr(data.detail || data.message || ("HTTP " + res.status)), "error");
+            }
+            return { ok: false, status: res.status, data, res };
+        }
+        return { ok: true, status: res.status, data, res };
+    } catch (e) {
+        if (!opts.silentError) {
+            showStudioToast(fmtErr(e && e.message ? e.message : String(e)), "error");
+        }
+        return { ok: false, status: 0, data: {}, error: e };
+    } finally {
+        if (targetBtn) targetBtn.disabled = false;
+    }
+}
+window._admMutate = _admMutate;
+
 const _admProState = {
     accounts: [],
     presets: [],
@@ -436,23 +484,95 @@ function toggleAdminKeyHealthAccounts() {
 window.toggleAdminKeyHealthAccounts = toggleAdminKeyHealthAccounts;
 // ── Overview + Payments ──────────────────────────────────────────────
 
+function openAdminJobsFailed() {
+    admJobsFilter.status = "FAILED";
+    admJobsFilter.timeframe = "24h";
+    showAdminSection("jobs");
+    document.querySelectorAll("#adm-jobs-status-filters .filter-pill").forEach(btn => {
+        btn.classList.toggle("active", btn.getAttribute("data-jstatus") === "FAILED");
+    });
+    document.querySelectorAll('.filter-chip[data-filter-type="timeframe"]').forEach(c => {
+        c.classList.toggle("active", c.getAttribute("data-val") === "24h");
+    });
+    loadAdminJobs();
+}
+window.openAdminJobsFailed = openAdminJobsFailed;
+
+function openAdminUsersBanned() {
+    closeAdminUserDetail();
+    admUsersCategory = "";
+    admUsersFilter = "BANNED";
+    admUsersOffset = 0;
+    admLoadedSections.users = true;
+    showAdminSection("users");
+    syncAdminUsersChips();
+    document.querySelectorAll("#admp-users-extra-row [data-u-flt]").forEach(b => {
+        b.classList.toggle("active", b.dataset.uFlt === "BANNED");
+    });
+    loadAdminUsersRecent(false);
+}
+window.openAdminUsersBanned = openAdminUsersBanned;
+
 function renderAdminOverview(stats) {
     if (!stats) return;
     window._lastAdminOverview = stats;
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
+    const inc = stats.income || {};
+
+    // 6 display-only Overview stat tiles
     set("adm-total-users", stats.real_users ?? 0);
-    set("adm-total-users-split", tf("admin_stat_users_split", { total: stats.total_users ?? 0, real: stats.real_users ?? 0, never: stats.never_used_users ?? 0 }));
+    set("adm-tile-users-sub", tf("adm_tile_users_sub", { count: stats.new_users_today ?? 0 }));
+    set("adm-income-all", admFmtMmk(inc.all_time_mmk || 0));
+    set("adm-income-all-count", tf("adm_tile_income_all_sub", { count: inc.all_time_count || 0 }));
+    set("adm-free-users", stats.free_users ?? Math.max(0, Number(stats.total_users || 0) - Number(stats.vip_users || 0)));
     set("adm-vip-users", stats.vip_users ?? 0);
-    set("adm-pending-slips", stats.pending_slips ?? 0);
-    set("adm-queued-jobs", stats.queued_jobs ?? 0);
+    set("adm-tile-vip-sub", tf("adm_tile_vip_sub", { count: stats.active_grants_count ?? 0 }));
+
+    const monthLblEl = document.getElementById("adm-tile-month-lbl");
+    if (monthLblEl) {
+        const mName = _admIsMy() ? (stats.month_name_my || "") : (stats.month_name_en || "");
+        monthLblEl.removeAttribute("data-i18n");
+        monthLblEl.innerText = mName
+            ? tf("adm_tile_month_named", { month: mName })
+            : t("adm_tile_month_lbl");
+    }
+    set("adm-income-month", admFmtMmk(stats.month_income_mmk ?? 0));
+    set("adm-income-month-count", tf("adm_tile_month_sub", { count: stats.month_income_count ?? 0 }));
+    set("adm-income-today", admFmtMmk(inc.today_mmk || 0));
+    set("adm-tile-today-sub", tf("adm_tile_today_sub", { count: stats.pending_slips ?? 0 }));
+
+    // Top 5 plans by APPROVED revenue
+    const topBox = document.getElementById("adm-top-plans-list");
+    if (topBox) {
+        const topPlans = Array.isArray(stats.top_plans) ? stats.top_plans.slice(0, 5) : [];
+        if (!topPlans.length) {
+            topBox.innerHTML = `<p class="text-muted text-xs" data-i18n="adm_top_plans_empty">${escapeHtml(t("adm_top_plans_empty"))}</p>`;
+        } else {
+            topBox.innerHTML = topPlans.map((p, idx) => {
+                const code = String(p.package_code || "");
+                const nKey = `admin_plan_name_${code}`;
+                const dispName = p.name || ((t(nKey) !== nKey) ? t(nKey) : code);
+                return `<div class="adm-top-plan-row">
+                    <div class="adm-top-plan-left">
+                        <span class="adm-top-plan-rank">${idx + 1}.</span>
+                        <span class="adm-top-plan-name" data-my-exempt="1">${escapeHtml(dispName)}</span>
+                        <span class="adm-top-plan-cnt">× ${Number(p.count || 0)}</span>
+                    </div>
+                    <strong class="adm-top-plan-amt">${escapeHtml(admFmtMmk(p.amount_mmk || 0))}</strong>
+                </div>`;
+            }).join("");
+        }
+    }
+
+    // Ops strip (Failed 24h + Banned users) & Payments nav badge
     set("adm-failed-24h", stats.failed_jobs_24h ?? 0);
     set("adm-banned-users", stats.banned_users ?? 0);
     set("adm-banned-split", tf("admin_stat_banned_split", { admin: stats.banned_by_admin ?? 0, bot: stats.bot_blocked_users ?? 0 }));
-    set("adm-new-24h", stats.new_users_24h ?? 0);
+
+    const pend = Number(stats.pending_slips || 0);
+    const fail = Number(stats.failed_jobs_24h || 0);
     const triageCard = document.getElementById("adm-triage-card");
     if (triageCard) {
-        const pend = Number(stats.pending_slips || 0);
-        const fail = Number(stats.failed_jobs_24h || 0);
         const isClear = pend === 0 && fail === 0;
         triageCard.classList.toggle("is-clear", isClear);
         const triageTitleEl = document.getElementById("adm-triage-title");
@@ -463,60 +583,28 @@ function renderAdminOverview(stats) {
                 : tf("adm_triage_action_needed", { slips: pend, failed: fail });
         }
         set("adm-triage-sub", tf("adm_triage_sub", { queued: stats.queued_jobs ?? 0, new24: stats.new_users_24h ?? 0 }));
+        const triageBtn = document.getElementById("btn-adm-triage-review");
+        if (triageBtn) {
+            if (pend > 0) {
+                triageBtn.classList.remove("hidden");
+                triageBtn.setAttribute("data-i18n", "adm_triage_btn");
+                triageBtn.innerText = t("adm_triage_btn");
+                triageBtn.onclick = () => showAdminSection("payments");
+            } else if (fail > 0) {
+                triageBtn.classList.remove("hidden");
+                triageBtn.setAttribute("data-i18n", "adm_triage_btn_failed");
+                triageBtn.innerText = t("adm_triage_btn_failed");
+                triageBtn.onclick = () => openAdminJobsFailed();
+            } else {
+                triageBtn.classList.add("hidden");
+            }
+        }
     }
-    const inc = stats.income || {};
-    const setIncome = (id, mmk, count) => {
-        set(id, admFmtMmk(mmk || 0));
-        set(id + "-count", tf("admin_income_count", { count: count || 0 }));
-    };
-    setIncome("adm-income-today", inc.today_mmk, inc.today_count);
-    setIncome("adm-income-7d", inc.last_7d_mmk, inc.last_7d_count);
-    setIncome("adm-income-30d", inc.last_30d_mmk, inc.last_30d_count);
-    setIncome("adm-income-all", inc.all_time_mmk, inc.all_time_count);
-    const elSize = document.getElementById("adm-storage-size");
-    if (elSize) elSize.innerText = admFmtBytes(stats.db_size_bytes) + " / " + admFmtBytes(stats.storage_bytes);
+
     const badge = document.getElementById("adm-nav-slips-badge");
     if (badge) {
         badge.innerText = stats.pending_slips ?? 0;
         badge.classList.toggle("hidden", !(stats.pending_slips > 0));
-    }
-    const chips = document.getElementById("adm-jobs-by-status");
-    if (chips && stats.jobs_by_status) {
-        const order = ["QUEUED", "RUNNING", "SUCCESS", "FAILED", "CANCELLED"];
-        chips.innerHTML = order
-            .filter(k => stats.jobs_by_status[k] !== undefined)
-            .map(k => `<span class="mini-tag adm-status-tag ${k.toLowerCase()}">${escapeHtml(jobStatusText(k))}: <strong>${stats.jobs_by_status[k]}</strong></span>`)
-            .join("");
-    }
-    const worker = document.getElementById("adm-worker-line");
-    if (worker) {
-        const wObj = stats.worker || null;
-        if (wObj && wObj.status_code) {
-            const seenBit = wObj.last_seen_ago ? ` · ${wObj.last_seen_ago}` : "";
-            const stLabel = wObj.status_code === "ONLINE"
-                ? t("adm_worker_online")
-                : localizeServerText(wObj.status_text || wObj.status_code);
-            worker.innerText = "☁️ " + stLabel + seenBit;
-        } else {
-            const rawWorker = stats.worker_status || stats.cloud_worker_status || "";
-            const workerText = (!rawWorker || /online/i.test(rawWorker))
-                ? t("adm_worker_online")
-                : localizeServerText(rawWorker);
-            worker.innerText = "☁️ " + workerText;
-        }
-    }
-    const actionsBox = document.getElementById("admin-recent-actions");
-    if (actionsBox) {
-        const acts = stats.recent_admin_actions || [];
-        if (!acts.length) {
-            actionsBox.innerHTML = `<p class="text-muted">—</p>`;
-        } else {
-            actionsBox.innerHTML = acts.map(a => `
-                <div class="adm-action-row-line">
-                    <span>• <b>${escapeHtml(a.action)}</b> → ${escapeHtml(a.target_type || "")} ${escapeHtml(String(a.target_id || ""))}</span>
-                    <span class="text-muted adm-line-time">${admFmtYangon(a.created_at)}</span>
-                </div>`).join("");
-        }
     }
     if (typeof window._admpRenderOverviewFromStats === "function") {
         window._admpRenderOverviewFromStats(stats);
@@ -825,15 +913,15 @@ function renderAdminSlips(slips) {
                         <strong class="text-xs">${escapeHtml(s.package_name || s.package_code)} — ${escapeHtml(admFmtMmk(s.amount_mmk || 0))}</strong>
                         <span class="text-xs text-muted">${escapeHtml(admFmtYangon(s.created_at))}</span>
                     </div>
-                    <div class="text-xs mt-1"><a href="javascript:void(0)" onclick="openAdminUserDetail(${Number(s.user_id)})" style="color:#d4af37;font-weight:600">${escapeHtml(s.user_name)} ${s.username ? `(@${escapeHtml(s.username)})` : ""}</a> · ID ${escapeHtml(String(s.user_id))}</div>
+                    <div class="text-xs mt-1"><a href="javascript:void(0)" onclick="admFillUser(${Number(s.user_id)})" style="color:#d4af37;font-weight:600">${escapeHtml(s.user_name)} ${s.username ? `(@${escapeHtml(s.username)})` : ""}</a> · ID ${escapeHtml(String(s.user_id))}</div>
                     <div class="text-xs text-muted">${escapeHtml(alloc)} · <code>${escapeHtml(s.id)}</code></div>
                     ${refLine}${lockLine}
                 </div>
             </div>
-            <div class="admp-row mt-2">
-                <button type="button" class="btn mini-btn gold-btn" onclick="adminApproveSlip('${escapeHtml(s.id)}')">✅ ${escapeHtml(_admL("အတည်ပြုမည်", "Approve"))}</button>
-                <button type="button" class="mini-chip" data-edit-slip="${escapeHtml(s.id)}">✏️ ${escapeHtml(_admL("ပြင်ပြီး အတည်ပြုမည်", "Edit & Approve"))}</button>
-                <button type="button" class="mini-chip" style="color:#ef4444" onclick="adminRejectSlip('${escapeHtml(s.id)}')">❌ ${escapeHtml(_admL("ငြင်းပယ်မည်", "Reject"))}</button>
+            <div class="adm-slip-actions mt-2">
+                <button type="button" class="btn gold-gradient-btn adm-slip-act-btn" onclick="adminApproveSlip('${escapeHtml(s.id)}', this)">✅ ${escapeHtml(_admL("အတည်ပြုမည်", "Approve"))}</button>
+                <button type="button" class="btn secondary-btn adm-slip-act-btn" data-edit-slip="${escapeHtml(s.id)}">✏️ ${escapeHtml(_admL("ပြင်ပြီး အတည်ပြုမည်", "Edit & Approve"))}</button>
+                <button type="button" class="btn adm-slip-act-btn adm-slip-reject-btn" onclick="adminRejectSlip('${escapeHtml(s.id)}', this)">❌ ${escapeHtml(_admL("ငြင်းပယ်မည်", "Reject"))}</button>
             </div>
         </div>`;
     }).join("");
@@ -859,6 +947,7 @@ function openEditApproveModal(slip) {
     if (old) old.remove();
     const baseMins = Number(slip.minutes || 0);
     const baseCredits = Number(slip.recap_credits || 0);
+    const baseDays = Number(slip.validity_days ?? 30);
     const presets = [
         { mult: 1.0, label: "မူလအတိုင်း" },
         { mult: 1.1, label: "+10%" },
@@ -868,6 +957,8 @@ function openEditApproveModal(slip) {
     const bd = document.createElement("div");
     bd.id = "admp-edit-slip-modal";
     bd.className = "admp-modal-backdrop";
+    bd.setAttribute("role", "dialog");
+    bd.setAttribute("aria-modal", "true");
     bd.innerHTML = `<div class="admp-modal">
         <div class="admp-between mb-2"><strong>✏️ ${escapeHtml(_admL("ပမာဏ ပြင်ဆင်ပြီး အတည်ပြုရန်", "Edit & Approve Slip"))}</strong><button type="button" class="mini-chip" id="admp-es-close">✕</button></div>
         <p class="text-xs text-muted">${escapeHtml(slip.user_name)} · ${escapeHtml(slip.package_name || slip.package_code)} (${escapeHtml(admFmtMmk(slip.amount_mmk || 0))})</p>
@@ -888,13 +979,14 @@ function openEditApproveModal(slip) {
             </div>
             <div class="admp-field">
                 <label class="input-label text-xs">⏳ ${escapeHtml(_admL("သက်တမ်း (ရက်) — 0 = သက်တမ်းမကုန်", "Validity Days (0 = No Expiry)"))}</label>
-                <input type="number" id="admp-es-days" class="studio-input text-xs" min="0" max="3650" value="${Number(slip.validity_days ?? 30)}">
+                <input type="number" id="admp-es-days" class="studio-input text-xs" min="0" max="3650" value="${baseDays}">
             </div>
-            <button type="button" class="btn gold-btn" style="width:100%" id="admp-es-submit">✅ ${escapeHtml(_admL("ပြင်ပြီး အတည်ပြုမည်", "Confirm Edit & Approve"))}</button>
+            <button type="button" class="btn gold-gradient-btn" style="width:100%" id="admp-es-submit">✅ ${escapeHtml(_admL("ပြင်ပြီး အတည်ပြုမည်", "Confirm Edit & Approve"))}</button>
             <button type="button" class="btn secondary-btn" style="width:100%" id="admp-es-cancel">${escapeHtml(_admL("ပယ်ဖျက်မည်", "Cancel"))}</button>
         </div>
     </div>`;
     document.body.appendChild(bd);
+    if (typeof syncTelegramBackButton === "function") syncTelegramBackButton();
 
     const minsInput = document.getElementById("admp-es-mins");
     const rcInput = document.getElementById("admp-es-rc");
@@ -907,35 +999,53 @@ function openEditApproveModal(slip) {
             rcInput.value = String(Number((baseCredits * mult).toFixed(2)));
         };
     });
-    const closeModal = () => bd.remove();
+    const closeModal = () => {
+        bd.remove();
+        if (typeof syncTelegramBackButton === "function") syncTelegramBackButton();
+    };
+    bd.addEventListener("click", (e) => {
+        if (e.target === bd) closeModal();
+    });
     document.getElementById("admp-es-close").onclick = closeModal;
     document.getElementById("admp-es-cancel").onclick = closeModal;
-    document.getElementById("admp-es-submit").onclick = async () => {
-        const payload = {
-            request_id: slip.id,
-            minutes: Number(minsInput.value || 0),
-            recap_credits: Number(rcInput.value || 0),
-            validity_days: Number(document.getElementById("admp-es-days").value ?? 30),
-        };
-        const btn = document.getElementById("admp-es-submit");
-        if (btn) btn.disabled = true;
-        try {
-            const res = await fetchWithTimeout("/api/admin/approve-slip", {
+    document.getElementById("admp-es-submit").onclick = () => {
+        const corrected_minutes = Math.round(Number(minsInput.value || 0));
+        const corrected_recap_credits = Number(Number(rcInput.value || 0).toFixed(2));
+        const rawDays = String(document.getElementById("admp-es-days")?.value ?? "").trim();
+        const parsedDays = rawDays === "" ? 30 : Number(rawDays);
+        const validity_days = Number.isFinite(parsedDays) ? Math.round(parsedDays) : 30;
+        const fmtDays = (d) => (Number(d) === 0 ? _admL("သက်တမ်းမကုန်", "No Expiry") : `${d} ${_admL("ရက်", "d")}`);
+        const confirmMsg = tf("adm_confirm_edit_approve", {
+            user: slip.user_name || ("ID " + (slip.user_id ?? "")),
+            pkg: slip.package_name || slip.package_code || "",
+            amount: admFmtMmk(slip.amount_mmk || 0),
+            oldMins: Math.round(baseMins),
+            newMins: corrected_minutes,
+            oldCr: admFmtCredits(baseCredits),
+            newCr: admFmtCredits(corrected_recap_credits),
+            oldDays: fmtDays(baseDays),
+            newDays: fmtDays(validity_days),
+        });
+        _admAskConfirm(confirmMsg, async () => {
+            const btn = document.getElementById("admp-es-submit");
+            const r = await _admMutate("/api/admin/edit-approve-slip", {
                 method: "POST",
-                headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-                body: JSON.stringify(payload),
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) { showStudioToast(data.detail || "Approval failed", "error"); return; }
-            showStudioToast(data.message || _admL("အတည်ပြုပြီးပါပြီ", "Approved"), "success");
+                body: {
+                    request_id: slip.id,
+                    corrected_minutes,
+                    corrected_recap_credits,
+                    validity_days,
+                },
+            }, btn);
+            if (!r.ok) return;
+            showStudioToast(r.data.message || _admL("အတည်ပြုပြီးပါပြီ", "Approved"), "success");
             closeModal();
             await loadAdminPendingSlips();
             loadAdminData();
-        } finally {
-            if (btn) btn.disabled = false;
-        }
+        });
     };
 }
+window.openEditApproveModal = openEditApproveModal;
 
 async function loadAdminOrders(status) {
     if (typeof status === "string") _admProState.orderStatus = status;
@@ -974,7 +1084,7 @@ async function loadAdminOrders(status) {
                     <span class="admp-badge ${bCls}">${escapeHtml(o.status)}</span>
                 </div>
                 <div class="admp-between text-xs text-muted mt-1">
-                    <span><a href="javascript:void(0)" onclick="openAdminUserDetail(${Number(o.user_id)})" style="color:#d4af37">${escapeHtml(o.user_name)}</a> (${escapeHtml(String(o.user_id))}) · ${admFmtSecs(Number(o.minutes || 0) * 60)} / ${admFmtCredits(o.recap_credits)} Credit / ${escapeHtml(vTxt)}${refTxt}</span>
+                    <span><a href="javascript:void(0)" onclick="admFillUser(${Number(o.user_id)})" style="color:#d4af37">${escapeHtml(o.user_name)}</a> (${escapeHtml(String(o.user_id))}) · ${admFmtSecs(Number(o.minutes || 0) * 60)} / ${admFmtCredits(o.recap_credits)} Credit / ${escapeHtml(vTxt)}${refTxt}</span>
                     <div class="admp-row">${slipBtn}<span>${escapeHtml(dt)}</span></div>
                 </div>
                 ${rejTxt}
@@ -1028,7 +1138,7 @@ function bindGrantActionButtons(root, onDone) {
             userName: btn.dataset.gUser || "",
             pkgLabel: btn.dataset.gPkg || "Package",
             remTxt: btn.dataset.gRem || "",
-        }, onDone);
+        }, onDone, btn);
     });
 }
 
@@ -1054,7 +1164,7 @@ async function loadExpiringWatchlist() {
             const pkgLabel = g.package_name || g.package_code || g.source_type || "Package";
             return `<div class="admp-card-item">
                 <div class="admp-between">
-                    <div><a href="javascript:void(0)" onclick="openAdminUserDetail(${Number(g.user_id)})" style="color:#d4af37;font-weight:600" class="text-xs">${escapeHtml(g.user_name)} ${g.username ? `(@${escapeHtml(g.username)})` : ""}</a> · <span class="text-xs">${escapeHtml(remTxt)}</span></div>
+                    <div><a href="javascript:void(0)" onclick="admFillUser(${Number(g.user_id)})" style="color:#d4af37;font-weight:600" class="text-xs">${escapeHtml(g.user_name)} ${g.username ? `(@${escapeHtml(g.username)})` : ""}</a> · <span class="text-xs">${escapeHtml(remTxt)}</span></div>
                     <span class="admp-badge ${warnCls}">⏳ ${escapeHtml(String(g.days_left))} ${_admL("ရက်ကျန်", "d")}</span>
                 </div>
                 <div class="admp-between text-xs text-muted mt-1">
@@ -1086,58 +1196,60 @@ function openGrantExtendModal(meta, addDays, onDone) {
     const bd = document.createElement("div");
     bd.id = "admp-grant-ext-modal";
     bd.className = "admp-modal-backdrop";
+    bd.setAttribute("role", "dialog");
+    bd.setAttribute("aria-modal", "true");
     bd.innerHTML = `<div class="admp-modal">
         <div class="admp-between mb-2"><strong>⏳ ${escapeHtml(_admL("သက်တမ်း တိုးရန် အတည်ပြုချက်", "Confirm Grant Extension"))}</strong><button type="button" class="mini-chip" id="admp-ge-close">✕</button></div>
         <p class="text-xs"><b>${escapeHtml(meta.userName || "")}</b> · ${escapeHtml(meta.pkgLabel || "")}</p>
         <p class="text-xs text-muted mt-1">+${addDays} ${_admL("ရက်", "d")} → <b>${escapeHtml(admFmtYangon(newExpIso))}</b></p>
         <label class="text-xs mt-2" style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="admp-ge-notify" checked> ${escapeHtml(_admL("သုံးစွဲသူထံ Telegram စာ ပို့ အသိပေးမည်", "Notify user via Telegram"))}</label>
         <div class="admp-stack mt-3">
-            <button type="button" class="btn gold-btn" style="width:100%" id="admp-ge-ok">⏳ ${escapeHtml(_admL(`+${addDays} ရက် သက်တမ်းတိုးမည်`, `Extend +${addDays}d`))}</button>
+            <button type="button" class="btn gold-gradient-btn" style="width:100%" id="admp-ge-ok">⏳ ${escapeHtml(_admL(`+${addDays} ရက် သက်တမ်းတိုးမည်`, `Extend +${addDays}d`))}</button>
             <button type="button" class="btn secondary-btn" style="width:100%" id="admp-ge-cancel">${escapeHtml(_admL("ပယ်ဖျက်မည်", "Cancel"))}</button>
         </div>
     </div>`;
     document.body.appendChild(bd);
-    const closeModal = () => bd.remove();
+    if (typeof syncTelegramBackButton === "function") syncTelegramBackButton();
+    const closeModal = () => {
+        bd.remove();
+        if (typeof syncTelegramBackButton === "function") syncTelegramBackButton();
+    };
+    bd.addEventListener("click", (e) => {
+        if (e.target === bd) closeModal();
+    });
     document.getElementById("admp-ge-close").onclick = closeModal;
     document.getElementById("admp-ge-cancel").onclick = closeModal;
     document.getElementById("admp-ge-ok").onclick = async () => {
         const notify_user = !!document.getElementById("admp-ge-notify").checked;
         const okBtn = document.getElementById("admp-ge-ok");
-        if (okBtn) okBtn.disabled = true;
-        try {
-            const res = await fetchWithTimeout(`/api/admin/grants/${encodeURIComponent(meta.grantId)}/extend`, {
-                method: "POST",
-                headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-                body: JSON.stringify({ add_days: addDays, notify_user }),
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) { showStudioToast(data.detail || "Extend failed", "error"); return; }
-            showStudioToast(data.message || _admL(`+${addDays} ရက် တိုးပြီးပါပြီ`, `Extended +${addDays}d`), "success");
-            closeModal();
-            if (onDone) onDone();
-        } finally {
-            if (okBtn) okBtn.disabled = false;
-        }
+        const r = await _admMutate(`/api/admin/grants/${encodeURIComponent(meta.grantId)}/extend`, {
+            method: "POST",
+            body: { add_days: addDays, notify_user },
+        }, okBtn);
+        if (!r.ok) return;
+        showStudioToast(r.data.message || _admL(`+${addDays} ရက် တိုးပြီးပါပြီ`, `Extended +${addDays}d`), "success");
+        closeModal();
+        if (onDone) onDone();
     };
 }
+window.openGrantExtendModal = openGrantExtendModal;
 
-function confirmGrantRevoke(meta, onDone) {
+function confirmGrantRevoke(meta, onDone, btnEl) {
     const msg = _admL(
         `🚫 Grant ရုပ်သိမ်းရန် အတည်ပြုချက်\n\n• အသုံးပြုသူ: ${meta.userName}\n• Package: ${meta.pkgLabel}\n• ကျန်ရှိပမာဏ: ${meta.remTxt}\n\nရုပ်သိမ်းပါက ကျန်ရှိသော လက်ကျန်များ ချက်ချင်း ဖြတ်တောက်ခံရပါမည်။`,
         `Revoke ${meta.pkgLabel} from ${meta.userName} (${meta.remTxt})? Remaining quota will be deducted immediately.`
     );
     _admAskConfirm(msg, async () => {
-        const res = await fetchWithTimeout(`/api/admin/grants/${encodeURIComponent(meta.grantId)}/revoke`, {
+        const r = await _admMutate(`/api/admin/grants/${encodeURIComponent(meta.grantId)}/revoke`, {
             method: "POST",
-            headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-            body: JSON.stringify({ reason: "Admin console revoke", notify: false }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) { showStudioToast(data.detail || "Revoke failed", "error"); return; }
-        showStudioToast(data.message || _admL("Grant ကို ရုပ်သိမ်းပြီးပါပြီ", "Revoked"), "success");
+            body: { reason: "Admin console revoke", notify: false },
+        }, btnEl);
+        if (!r.ok) return;
+        showStudioToast(r.data.message || _admL("Grant ကို ရုပ်သိမ်းပြီးပါပြီ", "Revoked"), "success");
         if (onDone) onDone();
     });
 }
+window.confirmGrantRevoke = confirmGrantRevoke;
 function signedAdminHref(u) { return u && urlCarriesStreamToken(u) ? escapeHtml(u) : "#"; }
 
 function openAdminMediaModal(jobId, jobType, downloadUrl, deliverablesJson, title) {
@@ -1374,37 +1486,36 @@ function adminErrorText(prefixKey, raw) {
 }
 window.adminErrorText = adminErrorText;
 
-async function adminApproveSlip(reqId) {
+async function adminApproveSlip(reqId, btnEl) {
     haptic("medium");
-    showStudioConfirm(t("admin_confirm_approve"), async () => {
-        try {
-            const res = await fetch("/api/admin/approve-slip", {
-                method: "POST",
-                headers: getAuthHeaders(),
-                body: JSON.stringify({ request_id: reqId }),
-            });
-            const data = await res.json();
-            if (res.ok) {
-                showStudioToast(data.message || t("admin_done"), 'success');
-            } else {
-                showStudioToast(adminErrorText("admin_generic_err", data.detail || data.message), 'error');
-            }
-            admLoadedSections.payments = false;
-            loadAdminPendingSlips();
-            loadAdminOrders("");
-            loadAdminData();
-        } catch (e) {
-            showStudioToast(adminErrorText("admin_generic_err", e.message), 'error');
+    const slip = Array.isArray(window._lastAdminSlips)
+        ? window._lastAdminSlips.find(x => x && x.id === reqId)
+        : null;
+    const confirmMsg = slip
+        ? tf("admin_confirm_approve_detail", {
+            user: `${slip.user_name || ("ID " + (slip.user_id ?? ""))}${slip.username ? " (@" + slip.username + ")" : ""}`,
+            pkg: slip.package_name || slip.package_code || "—",
+            amount: admFmtMmk(slip.amount_mmk || 0),
+        })
+        : t("admin_confirm_approve");
+    showStudioConfirm(confirmMsg, async () => {
+        const r = await _admMutate("/api/admin/approve-slip", {
+            method: "POST",
+            body: { request_id: reqId },
+        }, btnEl);
+        if (r.ok) {
+            showStudioToast(r.data.message || t("admin_done"), "success");
         }
+        admLoadedSections.payments = false;
+        loadAdminPendingSlips();
+        loadAdminOrders("");
+        loadAdminData();
     });
 }
 window.adminApproveSlip = adminApproveSlip;
 
-async function adminRejectSlip(reqId) {
+async function adminRejectSlip(reqId, btnEl) {
     haptic("medium");
-    // Premium modal-with-input (mirrors the ban-reason pattern) — the
-    // native prompt dialog is gone from the Mini App. Same {request_id,
-    // reason} payload as before.
     showStudioInputModal({
         title: t("admin_reject_title"),
         placeholder: t("admin_reject_reason_ph"),
@@ -1412,24 +1523,16 @@ async function adminRejectSlip(reqId) {
         confirmLabel: t("admin_reject_btn"),
         onConfirm: async (reason) => {
             if (!reason) return;
-            try {
-                const res = await fetch("/api/admin/reject-slip", {
-                    method: "POST",
-                    headers: getAuthHeaders(),
-                    body: JSON.stringify({ request_id: reqId, reason: reason }),
-                });
-                const data = await res.json();
-                if (res.ok) {
-                    showStudioToast(data.message || t("admin_done"), 'success');
-                } else {
-                    showStudioToast(adminErrorText("admin_generic_err", data.detail || data.message), 'error');
-                }
-                loadAdminPendingSlips();
-                loadAdminOrders("");
-                loadAdminData();
-            } catch (e) {
-                showStudioToast(adminErrorText("admin_generic_err", e.message), 'error');
+            const r = await _admMutate("/api/admin/reject-slip", {
+                method: "POST",
+                body: { request_id: reqId, reason: reason },
+            }, btnEl);
+            if (r.ok) {
+                showStudioToast(r.data.message || t("admin_done"), "success");
             }
+            loadAdminPendingSlips();
+            loadAdminOrders("");
+            loadAdminData();
         },
     });
 }
@@ -1606,6 +1709,9 @@ async function loadAdminUsersRecent(append = false) {
 window.loadAdminUsersRecent = loadAdminUsersRecent;
 
 async function openAdminUserDetail(uid) {
+    if (admCurrentSection !== "users") {
+        showAdminSection("users");
+    }
     admCurrentUserId = uid;
     _admAdjustIdemKey = _newAdjustIdemKey();
     haptic("light");
@@ -1613,6 +1719,7 @@ async function openAdminUserDetail(uid) {
     const detail = document.getElementById("adm-user-detail");
     if (main) main.classList.add("hidden");
     if (detail) detail.classList.remove("hidden");
+    if (typeof syncTelegramBackButton === "function") syncTelegramBackButton();
     window.scrollTo({ top: 0, behavior: "smooth" });
     const nameEl = document.getElementById("adm-detail-name");
     if (nameEl) nameEl.innerText = t("admin_loading");
@@ -1952,6 +2059,7 @@ function closeAdminUserDetail() {
     const detail = document.getElementById("adm-user-detail");
     if (detail) detail.classList.add("hidden");
     if (main) main.classList.remove("hidden");
+    if (typeof syncTelegramBackButton === "function") syncTelegramBackButton();
 }
 window.closeAdminUserDetail = closeAdminUserDetail;
 
@@ -2058,25 +2166,20 @@ async function _adminBanCall(uid, ban) {
     if (ban && reason === null) return;
     const doCall = async () => {
         haptic("medium");
-        try {
-            const res = await fetch(`/api/admin/users/${uid}/${ban ? "ban" : "unban"}`, {
-                method: "POST",
-                headers: getAuthHeaders(),
-                body: JSON.stringify({ reason: reason || "" }),
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.detail || "Failed");
-            showStudioToast(data.message, "success");
-            if (ban) {
-                const reasonEl = document.getElementById("adm-ban-reason");
-                if (reasonEl) reasonEl.value = "";
-            }
-            if (admCurrentUserId === uid) openAdminUserDetail(uid);
-            loadAdminUsersRecent();
-            loadAdminData();
-        } catch (e) {
-            showStudioToast(adminErrorText("admin_generic_err", e.message), "error");
+        const banBtn = document.querySelector("#adm-detail-ban-zone button");
+        const r = await _admMutate(`/api/admin/users/${uid}/${ban ? "ban" : "unban"}`, {
+            method: "POST",
+            body: { reason: reason || "" },
+        }, banBtn);
+        if (!r.ok) return;
+        showStudioToast(r.data.message, "success");
+        if (ban) {
+            const reasonEl = document.getElementById("adm-ban-reason");
+            if (reasonEl) reasonEl.value = "";
         }
+        if (admCurrentUserId === uid) openAdminUserDetail(uid);
+        loadAdminUsersRecent();
+        loadAdminData();
     };
     showStudioConfirm(t(ban ? "admin_confirm_ban" : "adm_confirm_unban_user"), doCall);
 }
@@ -2122,19 +2225,12 @@ async function sendTestBroadcast() {
     const testBtn = document.getElementById("admp-bc-test-btn");
     const msg = (document.getElementById("adm-broadcast-text")?.value || "").trim();
     if (msg.length < 4) { showStudioToast(_admL("စာသား အနည်းဆုံး ၄ လုံး ရိုက်ပါ", "Minimum 4 characters"), "warning"); return; }
-    if (testBtn) testBtn.disabled = true;
-    try {
-        const res = await fetchWithTimeout("/api/admin/broadcast", {
-            method: "POST",
-            headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-            body: JSON.stringify({ message: msg, audience: _admProState.broadcastAudience, test_only: true }),
-        });
-        const d = await res.json().catch(() => ({}));
-        if (!res.ok) { showStudioToast(d.detail || "Test DM failed", "error"); return; }
-        showStudioToast(d.message || _admL("မိမိ DM သို့ အစမ်းပို့ပြီးပါပြီ", "Test DM sent"), "success");
-    } finally {
-        if (testBtn) testBtn.disabled = false;
-    }
+    const r = await _admMutate("/api/admin/broadcast", {
+        method: "POST",
+        body: { message: msg, audience: _admProState.broadcastAudience, test_only: true },
+    }, testBtn);
+    if (!r.ok) return;
+    showStudioToast(r.data.message || _admL("မိမိ DM သို့ အစမ်းပို့ပြီးပါပြီ", "Test DM sent"), "success");
 }
 window.sendTestBroadcast = sendTestBroadcast;
 
@@ -2328,23 +2424,17 @@ window.renderAdminFleetUI = renderAdminFleetUI;
 window.toggleVpsWorker = toggleVpsWorker;
 window.toggleRecapQueueRouting = toggleRecapQueueRouting;
 
-async function adminCancelJob(jobId) {
+async function adminCancelJob(jobId, btnEl) {
     showStudioConfirm(t("admin_confirm_cancel_job"), async () => {
         haptic("medium");
-        try {
-            const res = await fetch(`/api/admin/queue/${jobId}/cancel`, {
-                method: "POST",
-                headers: getAuthHeaders(),
-            });
-            const data = await res.json();
-            if (data.success) {
-                showStudioToast(data.refund && data.refund.refunded ? t("admin_cancel_refunded") : t("admin_cancel_done"), "success");
-                loadAdminJobs();
-            } else {
-                showStudioToast(adminErrorText("admin_cancel_err", data.detail || data.message), 'error');
-            }
-        } catch (e) {
-            showStudioToast(adminErrorText("admin_cancel_err", e.message), 'error');
+        const targetBtn = btnEl || document.querySelector(`#adm-actions-row-${jobId} .queue-act-btn.cancel`);
+        const r = await _admMutate(`/api/admin/queue/${jobId}/cancel`, {
+            method: "POST",
+            formatError: (m) => adminErrorText("admin_cancel_err", m),
+        }, targetBtn);
+        if (r.ok) {
+            showStudioToast(r.data.refund && r.data.refund.refunded ? t("admin_cancel_refunded") : t("admin_cancel_done"), "success");
+            loadAdminJobs();
         }
     });
 }
@@ -2529,7 +2619,6 @@ async function adminRetryJob(jobId) {
         const statusBox = document.getElementById(`retry-status-box-${jobId}`);
 
         if (retryBtn) {
-            retryBtn.disabled = true;
             retryBtn.innerText = t("admin_retry_starting");
         }
         if (itemEl) {
@@ -2548,30 +2637,18 @@ async function adminRetryJob(jobId) {
             `;
         }
 
-        try {
-            const res = await fetch(`/api/admin/queue/${jobId}/retry`, {
-                method: "POST",
-                headers: getAuthHeaders(),
-            });
-            const data = await res.json();
-            if (res.ok) {
-                loadAdminQueue(true);
-                if (admCurrentSection !== "jobs" || admJobsFilter.status !== "active") {
-                    pollAdminJobProgress(jobId);
-                }
-            } else {
-                showStudioToast(adminErrorText("admin_retry_err", data.detail || data.message), 'error');
-                if (retryBtn) {
-                    retryBtn.disabled = false;
-                    retryBtn.innerText = `🔄 ${t("admin_retry")}`;
-                }
+        const r = await _admMutate(`/api/admin/queue/${jobId}/retry`, {
+            method: "POST",
+            formatError: (m) => adminErrorText("admin_retry_err", m),
+        }, retryBtn);
+        if (r.ok) {
+            if (retryBtn) retryBtn.disabled = true;
+            loadAdminQueue(true);
+            if (admCurrentSection !== "jobs" || admJobsFilter.status !== "active") {
+                pollAdminJobProgress(jobId);
             }
-        } catch (e) {
-            showStudioToast(adminErrorText("admin_retry_err", e.message), 'error');
-            if (retryBtn) {
-                retryBtn.disabled = false;
-                retryBtn.innerText = `🔄 ${t("admin_retry")}`;
-            }
+        } else if (retryBtn) {
+            retryBtn.innerText = `🔄 ${t("admin_retry")}`;
         }
     });
 }
@@ -2726,31 +2803,24 @@ function pollAdminJobProgress(jobId) {
     }, 2500);
 }
 
-async function adminDeleteSingleJob(jobId) {
+async function adminDeleteSingleJob(jobId, btnEl) {
     showStudioConfirm(tf("admin_confirm_delete_job", { id: jobId.slice(0, 8) }), async () => {
         haptic("heavy");
-        try {
-            const res = await fetch("/api/admin/history/purge", {
-                method: "POST",
-                headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-                body: JSON.stringify({ mode: "single", job_id: jobId }),
-            });
-            const data = await res.json();
-            if (res.ok) {
-                const el = document.getElementById(`adm-job-item-${jobId}`);
-                if (el) el.remove();
-                loadAdminHistory();
-            } else {
-                showStudioToast(adminErrorText("admin_delete_err", data.detail || data.message), 'error');
-            }
-        } catch (e) {
-            showStudioToast(adminErrorText("admin_delete_err", e.message), 'error');
+        const r = await _admMutate("/api/admin/history/purge", {
+            method: "POST",
+            formatError: (m) => adminErrorText("admin_delete_err", m),
+            body: { mode: "single", job_id: jobId },
+        }, btnEl);
+        if (r.ok) {
+            const el = document.getElementById(`adm-job-item-${jobId}`);
+            if (el) el.remove();
+            loadAdminHistory();
         }
     });
 }
 window.adminDeleteSingleJob = adminDeleteSingleJob;
 
-async function adminPurgeHistory(mode) {
+async function adminPurgeHistory(mode, btnEl) {
     let confirmMsg = "";
     if (mode === "failed") confirmMsg = t("admin_confirm_purge_failed");
     else if (mode === "older_retention") confirmMsg = t("admin_confirm_purge_older");
@@ -2759,26 +2829,20 @@ async function adminPurgeHistory(mode) {
 
     showStudioConfirm(confirmMsg, async () => {
         haptic("heavy");
-        try {
-            const res = await fetch("/api/admin/history/purge", {
-                method: "POST",
-                headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-                body: JSON.stringify({
-                    mode: mode,
-                    timeframe: admJobsFilter.timeframe,
-                    status: admJobsFilter.status,
-                    job_type: admJobsFilter.job_type,
-                }),
-            });
-            const data = await res.json();
-            if (res.ok) {
-                showStudioToast(data.message || tf("admin_purged", { count: data.purged_count || 0 }), 'success');
-                loadAdminHistory();
-            } else {
-                showStudioToast(adminErrorText("admin_purge_err", data.detail || data.message), 'error');
-            }
-        } catch (e) {
-            showStudioToast(adminErrorText("admin_purge_err", e.message), 'error');
+        const targetBtn = btnEl || document.querySelector(`#adm-purge-details button[onclick*="'${mode}'"]`);
+        const r = await _admMutate("/api/admin/history/purge", {
+            method: "POST",
+            formatError: (m) => adminErrorText("admin_purge_err", m),
+            body: {
+                mode: mode,
+                timeframe: admJobsFilter.timeframe,
+                status: admJobsFilter.status,
+                job_type: admJobsFilter.job_type,
+            },
+        }, targetBtn);
+        if (r.ok) {
+            showStudioToast(r.data.message || tf("admin_purged", { count: r.data.purged_count || 0 }), "success");
+            loadAdminHistory();
         }
     });
 }
@@ -2858,7 +2922,10 @@ window.loadAdminAudit = loadAdminAudit;
 
 function mountSettingsAuxUi() {
     const banksBody = document.getElementById("admp-banks-body");
-    if (banksBody && !document.getElementById("admp-banks-list")) {
+    const curLangKey = _admIsMy() ? "my" : "en";
+    const formOpen = !!(document.getElementById("admp-bank-form-wrap") && !document.getElementById("admp-bank-form-wrap").classList.contains("hidden"));
+    if (banksBody && (!document.getElementById("admp-banks-list") || (banksBody.dataset?.mountedLang !== curLangKey && !formOpen))) {
+        if (banksBody.dataset) banksBody.dataset.mountedLang = curLangKey;
         banksBody.innerHTML = `
             <div class="admp-stack">
                 <button type="button" class="btn secondary-btn" id="admp-btn-add-bank">➕ ${escapeHtml(_admL("အကောင့်အသစ်ထည့်", "Add Account"))}</button>
@@ -2877,14 +2944,19 @@ function mountSettingsAuxUi() {
                     <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အကောင့် / ဖုန်းနံပါတ် *", "Account / Phone No *"))}</label><input type="text" id="admp-b-number" class="studio-input text-xs" placeholder="09xxx / 0012-3456-..."></div>
                     <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အကောင့်ပိုင်ရှင် အမည်", "Account Holder Name"))}</label><input type="text" id="admp-b-name" class="studio-input text-xs" placeholder="U / Daw ..."></div>
                     <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ဘဏ်ခွဲ · မထည့်လည်းရ", "Branch · Optional"))}</label><input type="text" id="admp-b-branch" class="studio-input text-xs" placeholder="Yangon Main"></div>
-                    <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အစဉ်လိုက် နံပါတ်", "Display Order"))}</label><input type="number" id="admp-b-order" class="studio-input text-xs" value="30" min="1" max="999"></div>
-                    <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ကတ် အရောင်", "Card Accent Color"))}</label><input type="color" id="admp-b-color" value="#1D4ED8" style="width:100%;height:36px;border:none;background:none;cursor:pointer"></div>
                     <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("မှတ်ချက် · မထည့်လည်းရ", "Payment Note · Optional"))}</label><input type="text" id="admp-b-note" class="studio-input text-xs" placeholder="${escapeHtml(_admL("ဥပမာ - ငွေလွှဲမှတ်ချက်တွင် Telegram ID ထည့်ပါ", "e.g. Put Telegram ID in remark"))}"></div>
+                    <details class="adm-bank-adv" id="admp-bank-adv">
+                        <summary class="adm-bank-adv-sum">${escapeHtml(t("adm_bank_adv_toggle"))}</summary>
+                        <div class="admp-stack mt-2">
+                            <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အစဉ်လိုက် နံပါတ်", "Display Order"))}</label><input type="number" id="admp-b-order" class="studio-input text-xs" value="30" min="1" max="999"></div>
+                            <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ကတ် အရောင်", "Card Accent Color"))}</label><input type="color" id="admp-b-color" value="#1D4ED8" style="width:100%;height:36px;border:none;background:none;cursor:pointer"></div>
+                        </div>
+                    </details>
                     <div class="admp-toggle-row">
                         <span class="input-label text-xs">${escapeHtml(_admL("အသုံးပြုသူများ မြင်အောင် ဖွင့်ထားမည်", "Active · Visible to Users"))}</span>
                         <label class="switch-luxury"><input type="checkbox" id="admp-b-active" checked><span class="slider round"></span></label>
                     </div>
-                    <button type="button" class="btn gold-btn" style="width:100%" id="admp-b-save">💾 ${escapeHtml(_admL("အကောင့် သိမ်းဆည်းမည်", "Save Account"))}</button>
+                    <button type="button" class="btn gold-gradient-btn" style="width:100%" id="admp-b-save">💾 ${escapeHtml(_admL("အကောင့် သိမ်းဆည်းမည်", "Save Account"))}</button>
                 </div>
             </div>
             <div id="admp-banks-list" class="mt-2"><p class="text-muted text-xs">${escapeHtml(_admL("ရယူနေသည်…", "Loading…"))}</p></div>
@@ -2893,6 +2965,7 @@ function mountSettingsAuxUi() {
         document.getElementById("admp-btn-refresh-banks").onclick = () => loadBankAccounts();
         document.getElementById("admp-bank-form-close").onclick = () => document.getElementById("admp-bank-form-wrap").classList.add("hidden");
         document.getElementById("admp-b-save").onclick = () => saveBankAccountForm();
+        if (window._banksLoaded) renderBankAccountsList();
     }
 
     const npWrap = document.getElementById("admp-new-plan-wrap");
@@ -2936,21 +3009,14 @@ function mountSettingsAuxUi() {
             );
             _admAskConfirm(confirmMsg, async () => {
                 const saveBtn = document.getElementById("admp-np-save");
-                if (saveBtn) saveBtn.disabled = true;
-                try {
-                    const res = await fetchWithTimeout("/api/admin/pricing", {
-                        method: "POST",
-                        headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-                        body: JSON.stringify(payload),
-                    });
-                    const data = await res.json().catch(() => ({}));
-                    if (!res.ok) { showStudioToast(data.detail || "Create plan failed", "error"); return; }
-                    showStudioToast(data.message || _admL("ဖန်တီးပြီးပါပြီ", "Created"), "success");
-                    document.getElementById("admp-np-body").classList.add("hidden");
-                    loadAdminPricing();
-                } finally {
-                    if (saveBtn) saveBtn.disabled = false;
-                }
+                const r = await _admMutate("/api/admin/pricing", {
+                    method: "POST",
+                    body: payload,
+                }, saveBtn);
+                if (!r.ok) return;
+                showStudioToast(r.data.message || _admL("ဖန်တီးပြီးပါပြီ", "Created"), "success");
+                document.getElementById("admp-np-body").classList.add("hidden");
+                loadAdminPricing();
             });
         };
     }
@@ -3004,6 +3070,8 @@ function openBankForm(acc) {
     document.getElementById("admp-b-order").value = acc ? (acc.sort_order ?? 30) : ((_admProState.accounts.length + 1) * 10);
     document.getElementById("admp-b-note").value = acc ? (acc.note || "") : "";
     document.getElementById("admp-b-active").checked = acc ? !!acc.is_active : true;
+    const advDet = document.getElementById("admp-bank-adv");
+    if (advDet) advDet.open = false;
     const box = document.getElementById("admp-bank-presets");
     if (box) {
         const list = _admProState.presets.length ? _admProState.presets : [
@@ -3028,8 +3096,79 @@ function openBankForm(acc) {
             };
         });
     }
+    if (typeof wrap.scrollIntoView === "function") {
+        wrap.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
 }
 window.openBankForm = openBankForm;
+
+function renderBankAccountsList() {
+    const box = document.getElementById("admp-banks-list");
+    if (!box) return;
+    if (!_admProState.accounts.length) {
+        box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(_admL("အကောင့် မရှိသေးပါ", "No accounts configured"))}</p>`;
+        return;
+    }
+    box.innerHTML = _admProState.accounts.map(acc => {
+        const col = /^#[0-9a-fA-F]{3,6}$/.test(acc.color || "") ? acc.color : "#0047BA";
+        const ic = acc.account_type === "bank" ? "🏦" : (acc.account_type === "crypto" ? "🪙" : "💳");
+        const stBadge = acc.is_active
+            ? `<span class="admp-badge admp-badge-ok">● ${escapeHtml(_admL("ဖွင့်ထားသည်", "Active"))}</span>`
+            : `<span class="admp-badge admp-badge-err">● ${escapeHtml(_admL("ပိတ်ထားသည်", "Disabled"))}</span>`;
+        const br = acc.bank_branch ? ` · ${escapeHtml(acc.bank_branch)}` : "";
+        const qrBadge = acc.has_qr ? `<span class="admp-badge admp-badge-ok">📷 QR ✓</span>` : "";
+        return `<div class="admp-card-item admp-bank-item" style="border-left-color:${col}">
+            <div class="admp-between">
+                <div><b>${ic} ${escapeHtml(acc.provider)}</b></div>
+                <div class="admp-row">${qrBadge}${stBadge}</div>
+            </div>
+            <div class="text-xs mt-1"><b>${escapeHtml(acc.number)}</b> · ${escapeHtml(acc.name || "—")}${br}</div>
+            ${acc.note ? `<div class="text-xs text-muted mt-1">💬 ${escapeHtml(acc.note)}</div>` : ""}
+            <div class="admp-bank-actions mt-2">
+                <button type="button" class="btn secondary-btn adm-bank-act-btn" data-bank-edit="${escapeHtml(acc.id)}">✏️ ${escapeHtml(_admL("ပြင်ဆင်မည်", "Edit"))}</button>
+                <button type="button" class="btn secondary-btn adm-bank-act-btn" data-bank-qr="${escapeHtml(acc.id)}">📷 ${escapeHtml(t("adm_bank_qr_btn"))}</button>
+                <button type="button" class="btn secondary-btn adm-bank-act-btn" data-bank-toggle="${escapeHtml(acc.id)}">${acc.is_active ? `⏸️ ${escapeHtml(_admL("ပိတ်မည်", "Disable"))}` : `▶️ ${escapeHtml(_admL("ဖွင့်မည်", "Enable"))}`}</button>
+                <button type="button" class="btn adm-bank-act-btn adm-bank-del-btn" data-bank-del="${escapeHtml(acc.id)}">🗑️ ${escapeHtml(t("adm_bank_del_btn"))}</button>
+            </div>
+        </div>`;
+    }).join("");
+    box.querySelectorAll("[data-bank-edit]").forEach(b => {
+        b.onclick = () => {
+            const a = _admProState.accounts.find(x => x.id === b.dataset.bankEdit);
+            if (a) openBankForm(a);
+        };
+    });
+    box.querySelectorAll("[data-bank-toggle]").forEach(b => {
+        b.onclick = () => {
+            const a = _admProState.accounts.find(x => x.id === b.dataset.bankToggle);
+            if (!a) return;
+            const confirmMsg = tf(
+                a.is_active ? "adm_bank_confirm_toggle_off" : "adm_bank_confirm_toggle_on",
+                { provider: a.provider, number: a.number }
+            );
+            _admAskConfirm(confirmMsg, async () => {
+                const r = await _admMutate(`/api/admin/payment-accounts/${encodeURIComponent(a.id)}`, {
+                    method: "PUT",
+                    body: { is_active: !a.is_active },
+                }, b);
+                if (!r.ok) return;
+                showStudioToast(r.data.message || t("admin_done"), "success");
+                await loadBankAccounts();
+                if (typeof refreshPlanPrices === "function") refreshPlanPrices();
+            });
+        };
+    });
+    box.querySelectorAll("[data-bank-qr]").forEach(b => {
+        b.onclick = () => triggerQrUpload(b.dataset.bankQr, b);
+    });
+    box.querySelectorAll("[data-bank-del]").forEach(b => {
+        b.onclick = () => {
+            const a = _admProState.accounts.find(x => x.id === b.dataset.bankDel);
+            if (a) confirmDeleteBank(a, b);
+        };
+    });
+}
+window.renderBankAccountsList = renderBankAccountsList;
 
 async function loadBankAccounts() {
     mountSettingsAuxUi();
@@ -3042,69 +3181,9 @@ async function loadBankAccounts() {
         window._banksLoaded = true;
         _admProState.accounts = data.accounts || [];
         _admProState.presets = data.presets || [];
-        if (!_admProState.accounts.length) {
-            box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(_admL("အကောင့် မရှိသေးပါ", "No accounts configured"))}</p>`;
-            return;
-        }
-        box.innerHTML = _admProState.accounts.map(acc => {
-            const col = /^#[0-9a-fA-F]{3,6}$/.test(acc.color || "") ? acc.color : "#0047BA";
-            const ic = acc.account_type === "bank" ? "🏦" : (acc.account_type === "crypto" ? "🪙" : "💳");
-            const stBadge = acc.is_active
-                ? `<span class="admp-badge admp-badge-ok">● ${escapeHtml(_admL("ဖွင့်ထားသည်", "Active"))}</span>`
-                : `<span class="admp-badge admp-badge-err">● ${escapeHtml(_admL("ပိတ်ထားသည်", "Disabled"))}</span>`;
-            const br = acc.bank_branch ? ` · ${escapeHtml(acc.bank_branch)}` : "";
-            const qrBadge = acc.has_qr ? `<span class="admp-badge admp-badge-ok">📷 QR ✓</span>` : "";
-            return `<div class="admp-card-item admp-bank-item" style="border-left-color:${col}">
-                <div class="admp-between">
-                    <div><b>${ic} ${escapeHtml(acc.provider)}</b> <span class="text-xs text-muted">(${escapeHtml(acc.account_type || "bank")})</span></div>
-                    <div class="admp-row">${qrBadge}${stBadge}</div>
-                </div>
-                <div class="text-xs mt-1"><b>${escapeHtml(acc.number)}</b> · ${escapeHtml(acc.name || "—")}${br}</div>
-                ${acc.note ? `<div class="text-xs text-muted mt-1">💬 ${escapeHtml(acc.note)}</div>` : ""}
-                <div class="admp-row mt-2">
-                    <button type="button" class="mini-chip" data-bank-edit="${escapeHtml(acc.id)}">✏️ ${escapeHtml(_admL("ပြင်ဆင်မည်", "Edit"))}</button>
-                    <button type="button" class="mini-chip" data-bank-qr="${escapeHtml(acc.id)}">📷 QR</button>
-                    <button type="button" class="mini-chip" data-bank-toggle="${escapeHtml(acc.id)}">${acc.is_active ? `⏸️ ${_admL("ပိတ်မည်", "Disable")}` : `▶️ ${_admL("ဖွင့်မည်", "Enable")}`}</button>
-                    <button type="button" class="mini-chip" style="color:#ef4444" data-bank-del="${escapeHtml(acc.id)}">🗑️</button>
-                </div>
-            </div>`;
-        }).join("");
-        box.querySelectorAll("[data-bank-edit]").forEach(b => {
-            b.onclick = () => {
-                const a = _admProState.accounts.find(x => x.id === b.dataset.bankEdit);
-                if (a) openBankForm(a);
-            };
-        });
-        box.querySelectorAll("[data-bank-toggle]").forEach(b => {
-            b.onclick = async () => {
-                const a = _admProState.accounts.find(x => x.id === b.dataset.bankToggle);
-                if (!a) return;
-                b.disabled = true;
-                try {
-                    const r = await fetchWithTimeout(`/api/admin/payment-accounts/${encodeURIComponent(a.id)}`, {
-                        method: "PUT",
-                        headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-                        body: JSON.stringify({ is_active: !a.is_active }),
-                    });
-                    if (!r.ok) { showStudioToast("Toggle failed", "error"); return; }
-                    await loadBankAccounts();
-                    if (typeof refreshPlanPrices === "function") refreshPlanPrices();
-                } finally {
-                    b.disabled = false;
-                }
-            };
-        });
-        box.querySelectorAll("[data-bank-qr]").forEach(b => {
-            b.onclick = () => triggerQrUpload(b.dataset.bankQr);
-        });
-        box.querySelectorAll("[data-bank-del]").forEach(b => {
-            b.onclick = () => {
-                const a = _admProState.accounts.find(x => x.id === b.dataset.bankDel);
-                if (a) confirmDeleteBank(a, b);
-            };
-        });
+        renderBankAccountsList();
     } catch (err) {
-        box.innerHTML = `<p class="text-xs text-danger">${escapeHtml(err.message)}</p>`;
+        admStateError(box, "loadBankAccounts()");
     }
 }
 window.loadBankAccounts = loadBankAccounts;
@@ -3130,24 +3209,23 @@ async function saveBankAccountForm() {
     const isEdit = !!_admProState.editingAccId;
     const url = isEdit ? `/api/admin/payment-accounts/${encodeURIComponent(_admProState.editingAccId)}` : "/api/admin/payment-accounts";
     const method = isEdit ? "PUT" : "POST";
-    const saveBtn = document.getElementById("admp-b-save");
-    if (saveBtn) saveBtn.disabled = true;
-    try {
-        const res = await fetchWithTimeout(url, {
+    const reqBody = isEdit ? payload : { account: payload };
+    const statusTxt = payload.is_active ? _admL("ဖွင့်ထားသည်", "Active") : _admL("ပိတ်ထားသည်", "Disabled");
+    const confirmMsg = tf("adm_bank_confirm_save", { provider, number, status: statusTxt });
+    _admAskConfirm(confirmMsg, async () => {
+        const saveBtn = document.getElementById("admp-b-save");
+        const r = await _admMutate(url, {
             method,
-            headers: { ...getAuthHeaders(), "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) { showStudioToast(data.detail || "Save failed", "error"); return; }
-        showStudioToast(data.message || _admL("သိမ်းဆည်းပြီးပါပြီ", "Saved"), "success");
+            body: reqBody,
+        }, saveBtn);
+        if (!r.ok) return;
+        showStudioToast(r.data.message || _admL("သိမ်းဆည်းပြီးပါပြီ", "Saved"), "success");
         document.getElementById("admp-bank-form-wrap").classList.add("hidden");
         await loadBankAccounts();
         if (typeof refreshPlanPrices === "function") refreshPlanPrices();
-    } finally {
-        if (saveBtn) saveBtn.disabled = false;
-    }
+    });
 }
+window.saveBankAccountForm = saveBankAccountForm;
 
 function confirmDeleteBank(acc, btnEl) {
     const msg = _admL(
@@ -3155,24 +3233,18 @@ function confirmDeleteBank(acc, btnEl) {
         `Delete payment account ${acc.provider} (${acc.number})?`
     );
     _admAskConfirm(msg, async () => {
-        if (btnEl) btnEl.disabled = true;
-        try {
-            const res = await fetchWithTimeout(`/api/admin/payment-accounts/${encodeURIComponent(acc.id)}`, {
-                method: "DELETE",
-                headers: getAuthHeaders(),
-            });
-            const data = await res.json().catch(() => ({}));
-            if (!res.ok) { showStudioToast(data.detail || "Cannot delete", "error"); return; }
-            showStudioToast(data.message || _admL("ဖျက်ပြီးပါပြီ", "Deleted"), "success");
-            await loadBankAccounts();
-            if (typeof refreshPlanPrices === "function") refreshPlanPrices();
-        } finally {
-            if (btnEl) btnEl.disabled = false;
-        }
+        const r = await _admMutate(`/api/admin/payment-accounts/${encodeURIComponent(acc.id)}`, {
+            method: "DELETE",
+        }, btnEl);
+        if (!r.ok) return;
+        showStudioToast(r.data.message || _admL("ဖျက်ပြီးပါပြီ", "Deleted"), "success");
+        await loadBankAccounts();
+        if (typeof refreshPlanPrices === "function") refreshPlanPrices();
     });
 }
+window.confirmDeleteBank = confirmDeleteBank;
 
-function triggerQrUpload(accId) {
+function triggerQrUpload(accId, btnEl) {
     const inp = document.createElement("input");
     inp.type = "file";
     inp.accept = "image/png,image/jpeg,image/webp";
@@ -3181,18 +3253,23 @@ function triggerQrUpload(accId) {
         if (!f) return;
         const fd = new FormData();
         fd.append("file", f);
-        const res = await fetchWithTimeout(`/api/admin/payment-accounts/${encodeURIComponent(accId)}/qr`, {
-            method: "POST",
-            headers: getAuthHeaders(false),
-            body: fd,
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) { showStudioToast(data.detail || "QR upload failed", "error"); return; }
-        showStudioToast(_admL("QR ပုံ တင်ပြီးပါပြီ", "QR image uploaded"), "success");
-        await loadBankAccounts();
+        const origLabel = btnEl ? btnEl.innerHTML : "";
+        if (btnEl) btnEl.textContent = `⏳ ${t("adm_bank_qr_uploading")}`;
+        try {
+            const r = await _admMutate(`/api/admin/payment-accounts/${encodeURIComponent(accId)}/qr`, {
+                method: "POST",
+                body: fd,
+            }, btnEl);
+            if (!r.ok) return;
+            showStudioToast(_admL("QR ပုံ တင်ပြီးပါပြီ", "QR image uploaded"), "success");
+            await loadBankAccounts();
+        } finally {
+            if (btnEl && btnEl.isConnected) btnEl.innerHTML = origLabel;
+        }
     };
     inp.click();
 }
+window.triggerQrUpload = triggerQrUpload;
 // ── Pricing, Analytics, Orders & Refunds ─────────────────────────────
 let _admPricingFilter = "all";
 function filterAdminPricing(cat) {
@@ -3259,7 +3336,7 @@ function renderAdminPricingList(plans) {
                     <input type="number" class="studio-input adm-price-input" id="adm-price-${safeCode}" value="${p.price_mmk}" min="100" step="100" aria-label="${escapeHtml(titleText)}">
                     <span class="adm-price-cur">MMK</span>
                 </div>
-                <button type="button" class="btn mini-btn gold-btn adm-price-save-btn" onclick="adminSavePrice('${safeCode}')">${escapeHtml(t("admin_pricing_save"))}</button>
+                <button type="button" class="btn mini-btn gold-btn adm-price-save-btn" onclick="adminSavePrice('${safeCode}', this)">${escapeHtml(t("admin_pricing_save"))}</button>
             </div>
         </div>`;
     }).join("");
@@ -3284,7 +3361,7 @@ async function loadAdminPricing() {
 }
 window.loadAdminPricing = loadAdminPricing;
 
-async function adminSavePrice(code) {
+async function adminSavePrice(code, btnEl) {
     const price = parseInt(document.getElementById("adm-price-" + code)?.value || "0", 10) || 0;
     const minutes = parseInt(document.getElementById("adm-min-" + code)?.value || "0", 10) || 0;
     const recap_credits = parseInt(document.getElementById("adm-cr-" + code)?.value || "0", 10) || 0;
@@ -3294,20 +3371,14 @@ async function adminSavePrice(code) {
     const is_active = !!(document.getElementById("adm-act-" + code)?.checked);
     showStudioConfirm(tf("admin_confirm_price", { code, price: price.toLocaleString() }), async () => {
         haptic("medium");
-        try {
-            const res = await fetch(`/api/admin/pricing/${encodeURIComponent(code)}`, {
-                method: "POST",
-                headers: getAuthHeaders(),
-                body: JSON.stringify({ price_mmk: price, minutes, recap_credits, validity_days, is_active }),
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.detail || "Failed");
-            showStudioToast(data.message, "success");
-            loadAdminPricing();
-            if (typeof refreshPlanPrices === "function") refreshPlanPrices();
-        } catch (e) {
-            showStudioToast(adminErrorText("admin_generic_err", e.message), "error");
-        }
+        const r = await _admMutate(`/api/admin/pricing/${encodeURIComponent(code)}`, {
+            method: "POST",
+            body: { price_mmk: price, minutes, recap_credits, validity_days, is_active },
+        }, btnEl);
+        if (!r.ok) return;
+        showStudioToast(r.data.message, "success");
+        loadAdminPricing();
+        if (typeof refreshPlanPrices === "function") refreshPlanPrices();
     });
 }
 window.adminSavePrice = adminSavePrice;
@@ -3378,25 +3449,19 @@ async function loadAdminRefunds() {
 }
 window.loadAdminRefunds = loadAdminRefunds;
 
-async function adminManualRefundJob(jobIdArg) {
+async function adminManualRefundJob(jobIdArg, btnEl) {
     const jid = (jobIdArg || document.getElementById("adm-refund-job-id")?.value || "").trim();
     if (!jid) return;
     showStudioConfirm(tf("adm_confirm_refund_job", { id: jid }), async () => {
-        try {
-            const res = await fetch(`/api/admin/refunds/job/${encodeURIComponent(jid)}`, {
-                method: "POST",
-                headers: getAuthHeaders(),
-                body: JSON.stringify({ reason: "Admin console manual refund" }),
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.detail || "Failed");
-            showStudioToast(data.message || "Refunded", "success");
-            loadAdminRefunds();
-            loadAdminQueue(true);
-            loadAdminAnalytics(30);
-        } catch (e) {
-            showStudioToast(adminErrorText("admin_generic_err", e.message), "error");
-        }
+        const r = await _admMutate(`/api/admin/refunds/job/${encodeURIComponent(jid)}`, {
+            method: "POST",
+            body: { reason: "Admin console manual refund" },
+        }, btnEl);
+        if (!r.ok) return;
+        showStudioToast(r.data.message || "Refunded", "success");
+        loadAdminRefunds();
+        loadAdminQueue(true);
+        loadAdminAnalytics(30);
     });
 }
 window.adminManualRefundJob = adminManualRefundJob;
@@ -3957,28 +4022,23 @@ async function saveAdminSettings() {
     const doSaveSettings = async () => {
         const saveBtn = document.getElementById("btn-save-admin-settings");
         const rtSaveBtn = document.getElementById("admp-rt-save");
-        if (saveBtn) saveBtn.disabled = true;
         if (rtSaveBtn) rtSaveBtn.disabled = true;
         try {
-            const res = await fetch("/api/admin/settings", {
+            const res = await _admMutate("/api/admin/settings", {
                 method: "POST",
-                headers: {
-                    ...getAuthHeaders(),
-                    "Content-Type": "application/json",
-                },
-                body: JSON.stringify(payload),
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.detail || "Failed");
+                errorKey: "admin_settings_save_err",
+                silentError: true,
+                body: payload,
+            }, saveBtn);
+            if (!res.ok) throw new Error((res.data && res.data.detail) || (res.error && res.error.message) || "Failed");
             adminSettingsDirty.clear();
             _snapshotAdminSettingsValues();
             updateAdminSettingsSaveBar(true);
-            showStudioToast(data.message || t("admin_settings_saved"), 'success');
+            showStudioToast((res.data && res.data.message) || t("admin_settings_saved"), "success");
             loadAdminSettings();
         } catch (e) {
-            showStudioToast(adminErrorText("admin_settings_save_err", e.message), 'error');
+            showStudioToast(adminErrorText("admin_settings_save_err", e.message), "error");
         } finally {
-            if (saveBtn) saveBtn.disabled = false;
             if (rtSaveBtn) rtSaveBtn.disabled = false;
         }
     };
@@ -4308,6 +4368,7 @@ function refreshAdminLanguageSurfaces() {
     mountSettingsAuxUi();
 }
 window.refreshAdminLanguageSurfaces = refreshAdminLanguageSurfaces;
+window.rerenderAdminLocaleSurfaces = refreshAdminLanguageSurfaces;
 window.admFmtSecs = admFmtSecs;
 window.admFmtCredits = admFmtCredits;
 window.admFmtMmk = admFmtMmk;

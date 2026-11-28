@@ -15101,23 +15101,53 @@ async def _cached_storage_bytes() -> Optional[int]:
     return val
 
 
+_BURMESE_MONTH_NAMES = {
+    1: "ဇန်နဝါရီ",
+    2: "ဖေဖော်ဝါရီ",
+    3: "မတ်",
+    4: "ဧပြီ",
+    5: "မေ",
+    6: "ဇွန်",
+    7: "ဇူလိုင်",
+    8: "ဩဂုတ်",
+    9: "စက်တင်ဘာ",
+    10: "အောက်တိုဘာ",
+    11: "နိုဝင်ဘာ",
+    12: "ဒီဇင်ဘာ",
+}
+
+
 @api_router.get("/admin/overview")
 async def get_admin_overview(
     admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db_session),
 ):
     """Return high-level operations statistics for Admin Console."""
+    import calendar as _calendar
     from sqlalchemy import case, union
     from app.models.enums import LedgerDirection, LedgerSource
+    from app.models.schema import PricingPlan, WalletGrant
+    from app.services.payments import get_plan_by_code
 
-    cutoff_24h = datetime.now(timezone.utc) - timedelta(hours=24)
+    _rangoon = timezone(timedelta(hours=6, minutes=30))
+    _today_start_utc, _since_7d, _since_30d = _income_window_bounds()
+    _now_utc = _since_7d + timedelta(days=7)
+    _today_ygn = _today_start_utc.astimezone(_rangoon)
+    cutoff_24h = _now_utc - timedelta(hours=24)
+    _month_start_utc = _today_ygn.replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    ).astimezone(timezone.utc)
+    _month_num = int(_today_ygn.month)
+    _month_name_my = _BURMESE_MONTH_NAMES.get(_month_num, str(_month_num))
+    _month_name_en = _calendar.month_name[_month_num]
 
-    # Single-pass User aggregate (collapses 6 separate COUNT queries into 1 scan; no func.sum)
+    # Single-pass User aggregate (collapses separate COUNT queries into 1 scan; no SQL SUM)
     u_agg = (
         await db.execute(
             select(
                 func.count(User.id),
                 func.count(case((User.account_category == AccountCategory.PURCHASED.value, 1))),
+                func.count(case((User.account_category == AccountCategory.FREE.value, 1))),
                 func.count(case((User.status == UserStatus.BLOCKED.value, 1))),
                 func.count(case((User.bot_blocked.is_(True), 1))),
                 func.count(
@@ -15132,17 +15162,29 @@ async def get_admin_overview(
                     )
                 ),
                 func.count(case((User.created_at >= cutoff_24h, 1))),
+                func.count(case((User.created_at >= _today_start_utc, 1))),
             )
         )
     ).one()
     (
         total_users,
         vip_users,
+        free_users,
         banned_by_admin,
         bot_blocked_users,
         banned_users,
         new_users_24h,
+        new_users_today,
     ) = (int(v or 0) for v in u_agg)
+
+    active_grants_count = int(
+        (
+            await db.execute(
+                select(func.count(WalletGrant.id)).where(WalletGrant.status == "ACTIVE")
+            )
+        ).scalar()
+        or 0
+    )
 
     # Batch X REAL users via single SQL UNION deduplication (returns 1 scalar instead of 3 ID sets)
     real_users_subq = union(
@@ -15208,13 +15250,15 @@ async def get_admin_overview(
     # computed per-row in Python — the codebase-wide convention for
     # this API (no SQL SUM under app/, pinned by the premium-round
     # D1 sweep test after the old Decimal-sum hazard).
-    _today_start_utc, _since_7d, _since_30d = _income_window_bounds()
     income = {
         "today_mmk": 0, "today_count": 0,
         "last_7d_mmk": 0, "last_7d_count": 0,
         "last_30d_mmk": 0, "last_30d_count": 0,
         "all_time_mmk": 0, "all_time_count": 0,
     }
+    month_income_mmk = 0
+    month_income_count = 0
+    _pkg_totals: dict[str, dict[str, int]] = {}
     # Batch BC-2: payments from test-flagged accounts are NOT income —
     # excluded read-side from every window (sums AND counts). The rows
     # themselves stay untouched; unflagging re-includes them.
@@ -15225,25 +15269,77 @@ async def get_admin_overview(
             PaymentRequest.created_at,
             PaymentRequest.amount_mmk,
             PaymentRequest.user_id,
+            PaymentRequest.package_code,
         ).where(PaymentRequest.status == PaymentStatus.APPROVED.value)
     )).all()
-    for _reviewed_at, _created_at, _amount, _payer_id in _approved_rows:
+    for _reviewed_at, _created_at, _amount, _payer_id, _pkg_code in _approved_rows:
         if _payer_id in _test_user_ids:
             continue
-        income["all_time_mmk"] += _amount
+        _amt = int(_amount or 0)
+        income["all_time_mmk"] += _amt
         income["all_time_count"] += 1
+        _code = str(_pkg_code or "").strip() or "unknown"
+        _slot = _pkg_totals.get(_code)
+        if _slot is None:
+            _pkg_totals[_code] = {"count": 1, "amount_mmk": _amt}
+        else:
+            _slot["count"] += 1
+            _slot["amount_mmk"] += _amt
         _bucket_ts = _payment_bucket_ts(_reviewed_at, _created_at)
         if _bucket_ts is None:
             continue
         if _bucket_ts >= _today_start_utc:
-            income["today_mmk"] += _amount
+            income["today_mmk"] += _amt
             income["today_count"] += 1
+        if _bucket_ts >= _month_start_utc:
+            month_income_mmk += _amt
+            month_income_count += 1
         if _bucket_ts >= _since_7d:
-            income["last_7d_mmk"] += _amount
+            income["last_7d_mmk"] += _amt
             income["last_7d_count"] += 1
         if _bucket_ts >= _since_30d:
-            income["last_30d_mmk"] += _amount
+            income["last_30d_mmk"] += _amt
             income["last_30d_count"] += 1
+
+    _db_plan_names: dict[str, tuple[str, str]] = {}
+    if _pkg_totals:
+        _plan_rows = (
+            await db.execute(
+                select(PricingPlan.code, PricingPlan.name, PricingPlan.category).where(
+                    PricingPlan.code.in_(list(_pkg_totals.keys()))
+                )
+            )
+        ).all()
+        _db_plan_names = {
+            str(c): (str(n or "").strip(), str(cat or "").strip())
+            for c, n, cat in _plan_rows
+            if c
+        }
+
+    def _resolve_top_plan_name(code: str) -> str:
+        db_name, db_cat = _db_plan_names.get(code, ("", ""))
+        cat_entry = get_plan_by_code(code, include_legacy=True) or {}
+        raw_name = db_name or str(cat_entry.get("name") or "").strip()
+        eff_cat = (db_cat or str(cat_entry.get("category") or "")).lower()
+        if raw_name and raw_name.isdigit():
+            if eff_cat == "voice":
+                return f"Voice {raw_name}m"
+            if eff_cat == "recap":
+                return f"Recap {raw_name} Credits"
+        return raw_name or code
+
+    top_plans = [
+        {
+            "package_code": code,
+            "name": _resolve_top_plan_name(code),
+            "count": vals["count"],
+            "amount_mmk": vals["amount_mmk"],
+        }
+        for code, vals in sorted(
+            _pkg_totals.items(),
+            key=lambda kv: (-kv[1]["amount_mmk"], -kv[1]["count"], kv[0]),
+        )[:5]
+    ]
 
     db_size_bytes = None
     try:
@@ -15320,7 +15416,9 @@ async def get_admin_overview(
         "real_users": real_users,
         "registered_users": total_users,
         "never_used_users": never_used_users,
+        "free_users": free_users,
         "vip_users": vip_users,
+        "active_grants_count": active_grants_count,
         "pending_slips": pending_slips,
         "queued_jobs": queued_jobs,
         "running_jobs": running_jobs,
@@ -15334,7 +15432,14 @@ async def get_admin_overview(
         "banned_by_admin": banned_by_admin,
         "bot_blocked_users": bot_blocked_users,
         "income": income,
+        "month_income_mmk": month_income_mmk,
+        "month_income_count": month_income_count,
+        "month_num": _month_num,
+        "month_name_my": _month_name_my,
+        "month_name_en": _month_name_en,
+        "top_plans": top_plans,
         "new_users_24h": new_users_24h,
+        "new_users_today": new_users_today,
         "db_size_bytes": db_size_bytes,
         "storage_bytes": storage_bytes,
         "disk": disk_info,
@@ -19379,6 +19484,48 @@ class AdminPaymentAccountsBulkPayload(BaseModel):
     account: Optional[AdminPaymentAccountPayload] = None
 
 
+class AdminPaymentAccountPatchPayload(BaseModel):
+    id: Optional[str] = None
+    provider: Optional[str] = None
+    account_type: Optional[str] = None
+    number: Optional[str] = None
+    name: Optional[str] = None
+    bank_branch: Optional[str] = None
+    note: Optional[str] = None
+    color: Optional[str] = None
+    qr_url: Optional[str] = None
+    is_active: Optional[bool] = None
+    sort_order: Optional[int] = None
+
+
+async def _persist_payment_accounts_with_audit(
+    db: AsyncSession, raw_list: list[dict], admin_id: int
+) -> dict:
+    from app.services.payments import save_payment_accounts
+
+    saved = await save_payment_accounts(db, raw_list, admin_id=admin_id)
+    db.add(
+        AuditLog(
+            admin_id=admin_id,
+            action="settings.payment_accounts_update",
+            target_type="bot_setting",
+            target_id="payment_accounts_json",
+            details_json=json.dumps(
+                {
+                    "count": len(saved),
+                    "active": sum(1 for a in saved if a.get("is_active")),
+                }
+            ),
+        )
+    )
+    await db.commit()
+    return {
+        "success": True,
+        "accounts": saved,
+        "message": "ငွေလွှဲ Bank / Wallet အကောင့်များ သိမ်းပြီးပါပြီ",
+    }
+
+
 @api_router.get("/admin/payment-accounts")
 async def get_admin_payment_accounts(
     admin: User = Depends(require_admin),
@@ -19398,7 +19545,7 @@ async def upsert_admin_payment_accounts(
     db: AsyncSession = Depends(get_db_session),
 ):
     """Add/update a single bank/wallet account OR save an ordered list of accounts."""
-    from app.services.payments import list_payment_accounts, save_payment_accounts
+    from app.services.payments import list_payment_accounts
 
     try:
         if payload.accounts is not None:
@@ -19427,18 +19574,45 @@ async def upsert_admin_payment_accounts(
         else:
             raise HTTPException(status_code=400, detail="Provide 'account' or 'accounts'")
 
-        saved = await save_payment_accounts(db, raw_list, admin_id=admin.id)
-        db.add(AuditLog(
-            admin_id=admin.id,
-            action="settings.payment_accounts_update",
-            target_type="bot_setting",
-            target_id="payment_accounts_json",
-            details_json=json.dumps({"count": len(saved), "active": sum(1 for a in saved if a.get("is_active"))}),
-        ))
-        await db.commit()
+        return await _persist_payment_accounts_with_audit(db, raw_list, admin.id)
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
-    return {"success": True, "accounts": saved, "message": "ငွေလွှဲ Bank / Wallet အကောင့်များ သိမ်းပြီးပါပြီ"}
+
+
+@api_router.put("/admin/payment-accounts/{account_id}")
+async def update_admin_payment_account(
+    account_id: str,
+    payload: AdminPaymentAccountPatchPayload,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """Update or toggle a single payment/bank account in place without replacing siblings."""
+    from app.services.payments import list_payment_accounts
+
+    existing = await list_payment_accounts(db, include_inactive=True)
+    target_idx = next(
+        (i for i, cur in enumerate(existing) if cur.get("id") == account_id),
+        None,
+    )
+    if target_idx is None:
+        raise HTTPException(status_code=404, detail=f"Payment account '{account_id}' not found")
+
+    patch = payload.model_dump(exclude_unset=True)
+    patch.pop("id", None)
+    merged = dict(existing[target_idx])
+    for field_name, val in patch.items():
+        if field_name == "sort_order" and val is None:
+            continue
+        if field_name == "qr_url" and not val and merged.get("qr_url"):
+            continue
+        merged[field_name] = val
+    merged["id"] = account_id
+    existing[target_idx] = merged
+
+    try:
+        return await _persist_payment_accounts_with_audit(db, existing, admin.id)
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve))
 
 
 @api_router.delete("/admin/payment-accounts/{account_id}")

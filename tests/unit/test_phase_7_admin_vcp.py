@@ -329,4 +329,4 @@ def test_admin_design_pass_i18n_parity_and_user_detail_completeness():
         assert key in my and my[key], f"missing my.{key}"
         assert key in en and en[key], f"missing en.{key}"
 
-    assert INDEX_HTML.count("20261125_admin_r23") == 5
+    assert INDEX_HTML.count("20261129_admin_r4a") == 5

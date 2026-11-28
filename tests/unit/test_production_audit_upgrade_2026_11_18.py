@@ -242,7 +242,7 @@ def test_frontend_p2_and_assets_p3_contracts():
     assert "212.28.177.252" not in index_html
     assert '<span class="acc-num" id="kpay-num">—</span>' in index_html
     assert '<span class="acc-num" id="wave-num">—</span>' in index_html
-    assert index_html.count("?v=20261125_admin_r23") == 5
+    assert index_html.count("?v=20261129_admin_r4a") == 5
 
     my_part = i18n_js.split("    my: {", 1)[1].split("    en: {", 1)[0]
     en_part = i18n_js.split("    en: {", 1)[1]

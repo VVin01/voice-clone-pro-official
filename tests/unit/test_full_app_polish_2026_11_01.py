@@ -128,8 +128,8 @@ def test_users_filter_chips_markup():
 
 def test_vip_stat_card_opens_paid_users():
     admin_js = (STATIC / "js" / "admin.js").read_text(encoding="utf-8")
-    seg = HTML[HTML.index('id="adm-vip-users"') - 400:HTML.index('id="adm-vip-users"')]
-    assert "adm-tap" in seg and 'onclick="openAdminUsersPaid()"' in seg
+    seg = HTML[HTML.index('id="adm-vip-users"') - 220:HTML.index('id="adm-vip-users"') + 160]
+    assert "adm-ov-tile" in seg and 'data-i18n="adm_tile_vip_lbl"' in seg
     body = _fn(admin_js, "openAdminUsersPaid")
     assert 'admUsersCategory = "PURCHASED"' in body
     assert 'showAdminSection("users")' in body

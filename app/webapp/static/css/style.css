@@ -11798,3 +11798,264 @@ html[data-theme="dark"] #tab-recap .recap-output-caption.recap-output-caption-ca
     width: 100%;
     margin-top: 2px;
 }
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   ADMIN CONSOLE ROUND 4A (2026-11-29) — Light-mode modals, 6-tile Overview,
+   full-width action rows, and WCAG AA contrast fixes (APPEND-ONLY)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* Part 2 (F-04): .admp-modal light-mode tokens + dark-theme variant */
+.admp-modal-backdrop {
+    background: rgba(15, 23, 42, 0.56);
+    padding: 16px;
+}
+.admp-modal {
+    background: var(--surface-1, #ffffff);
+    color: var(--text, #0f172a);
+    border: 1px solid var(--border-glass, rgba(15, 23, 42, 0.14));
+    box-shadow: 0 20px 50px rgba(15, 23, 42, 0.24);
+}
+html[data-theme="dark"] .admp-modal {
+    background: var(--surface-1, #0f172a);
+    color: var(--text, #f8fafc);
+    border-color: rgba(148, 163, 184, 0.22);
+    box-shadow: 0 24px 56px rgba(0, 0, 0, 0.68);
+}
+
+/* Part 4 (F-11): Display-only 2-column Overview stat tiles + Top Plans + Ops strip */
+#tab-admin .adm-ov-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+#tab-admin .adm-ov-tiles-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+#tab-admin .adm-ov-tile {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 4px;
+    padding: 12px;
+    border-radius: 14px;
+    background: var(--surface-1, #ffffff);
+    border: 1px solid var(--border-glass, rgba(15, 23, 42, 0.10));
+    box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+    min-width: 0;
+}
+html[data-theme="dark"] #tab-admin .adm-ov-tile {
+    background: rgba(15, 23, 42, 0.72);
+    border-color: rgba(148, 163, 184, 0.16);
+    box-shadow: none;
+}
+#tab-admin .adm-ov-tile-lbl {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.5;
+    color: var(--text-muted, #475569);
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: break-word;
+}
+#tab-admin .adm-ov-tile-num {
+    font-size: clamp(15px, 4.4vw, 20px);
+    font-weight: 800;
+    line-height: 1.3;
+    font-variant-numeric: tabular-nums;
+    color: var(--text, #0f172a);
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    word-break: break-word;
+}
+html[data-theme="dark"] #tab-admin .adm-ov-tile-num {
+    color: var(--text, #f8fafc);
+}
+#tab-admin .adm-ov-tile-num.text-gold {
+    color: #92400e;
+}
+html[data-theme="dark"] #tab-admin .adm-ov-tile-num.text-gold {
+    color: #fbbf24;
+}
+#tab-admin .adm-ov-tile-sub {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-muted, #475569);
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+}
+#tab-admin .adm-ov-tile-sub:empty {
+    display: none;
+}
+#tab-admin .adm-top-plans-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+#tab-admin .adm-top-plan-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.035);
+    border: 1px solid rgba(15, 23, 42, 0.07);
+}
+html[data-theme="dark"] #tab-admin .adm-top-plan-row {
+    background: rgba(255, 255, 255, 0.04);
+    border-color: rgba(148, 163, 184, 0.14);
+}
+#tab-admin .adm-top-plan-left {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+}
+#tab-admin .adm-top-plan-rank {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-muted, #475569);
+    font-variant-numeric: tabular-nums;
+}
+#tab-admin .adm-top-plan-name {
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.45;
+    color: var(--text, #0f172a);
+}
+html[data-theme="dark"] #tab-admin .adm-top-plan-name {
+    color: var(--text, #f8fafc);
+}
+#tab-admin .adm-top-plan-cnt {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted, #475569);
+    font-variant-numeric: tabular-nums;
+}
+#tab-admin .adm-top-plan-amt {
+    font-size: 13px;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    white-space: nowrap;
+    flex-shrink: 0;
+    color: var(--text, #0f172a);
+}
+html[data-theme="dark"] #tab-admin .adm-top-plan-amt {
+    color: var(--text, #f8fafc);
+}
+#tab-admin .adm-ov-ops-strip {
+    border-radius: 14px;
+    overflow: hidden;
+}
+/* Neutralize retired .stat-mini-card.adm-kpi-card rules (style.css:9178-9197) */
+.stat-mini-card.adm-kpi-card {
+    background: none;
+    border: 0;
+    box-shadow: none;
+}
+
+/* Part 3c & Part 5 (F-02, F-06 partial): Full-width >=44px action rows */
+#tab-admin .adm-slip-actions,
+#tab-admin .admp-bank-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+}
+#tab-admin .adm-slip-act-btn,
+#tab-admin .adm-bank-act-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 14px;
+    font-size: 13.5px;
+    font-weight: 700;
+    line-height: 1.5;
+    border-radius: 12px;
+    text-align: center;
+}
+#tab-admin .adm-slip-reject-btn,
+#tab-admin .adm-bank-del-btn {
+    margin-top: 4px;
+    background: rgba(220, 38, 38, 0.08);
+    color: #b91c1c;
+    border: 1px solid rgba(220, 38, 38, 0.32);
+}
+html[data-theme="dark"] #tab-admin .adm-slip-reject-btn,
+html[data-theme="dark"] #tab-admin .adm-bank-del-btn {
+    background: rgba(239, 68, 68, 0.14);
+    color: #fca5a5;
+    border-color: rgba(248, 113, 113, 0.36);
+}
+#tab-admin .adm-bank-adv {
+    border: 1px dashed var(--border-glass, rgba(15, 23, 42, 0.18));
+    border-radius: 10px;
+    padding: 8px 10px;
+}
+#tab-admin .adm-bank-adv-sum {
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.5;
+    color: var(--text-muted, #475569);
+    user-select: none;
+}
+
+/* Part 5 (F-10): WCAG AA >=4.5:1 contrast & layout overrides inside #tab-admin */
+#tab-admin .gold-gradient-btn {
+    background-color: #0369a1;
+    background-image: linear-gradient(135deg, #1d4ed8 0%, #0369a1 100%);
+    color: #ffffff !important;
+    border-color: rgba(3, 105, 161, 0.45);
+    text-shadow: none;
+}
+#tab-admin #cnt-active {
+    color: #0369a1 !important;
+}
+html[data-theme="dark"] #tab-admin #cnt-active {
+    color: #38bdf8 !important;
+}
+#tab-admin .badge-studio.gold {
+    background: #fef3c7;
+    color: #78350f;
+    border: 1px solid rgba(180, 83, 9, 0.35);
+    font-size: 11.5px;
+    font-weight: 800;
+    line-height: 1.35;
+}
+html[data-theme="dark"] #tab-admin .badge-studio.gold {
+    background: #78350f;
+    color: #fef3c7;
+    border-color: rgba(251, 191, 36, 0.45);
+}
+#tab-admin #adm-nav .adm-nav-btn {
+    font-size: 13px;
+    line-height: 1.5;
+    min-height: 44px;
+    padding: 8px 6px;
+}
+#tab-admin .adm-user-sub {
+    display: flex;
+    flex-wrap: wrap;
+    row-gap: 2px;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+}
+@media (min-width: 1024px) {
+    #tab-admin #adm-nav {
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+}

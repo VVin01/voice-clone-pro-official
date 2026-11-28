@@ -151,7 +151,9 @@ def _mock_payloads() -> dict:
             "real_users": 185,
             "registered_users": 420,
             "never_used_users": 235,
+            "free_users": 396,
             "vip_users": 24,
+            "active_grants_count": 28,
             "pending_slips": 3,
             "queued_jobs": 2,
             "running_jobs": 1,
@@ -168,6 +170,15 @@ def _mock_payloads() -> dict:
             "banned_by_admin": 2,
             "bot_blocked_users": 3,
             "new_users_24h": 7,
+            "new_users_today": 5,
+            "month_income_mmk": 450000,
+            "month_income_count": 30,
+            "month_num": 11,
+            "month_name_my": "နိုဝင်ဘာ",
+            "month_name_en": "November",
+            "top_plans": [
+                {"package_code": "pkg_starter", "name": "Starter", "count": 20, "amount_mmk": 298000},
+            ],
             "income": {
                 "today_mmk": 30000,
                 "today_count": 2,
@@ -415,7 +426,7 @@ def _mock_payloads() -> dict:
 
 
 def test_cache_bust_token_is_r150():
-    assert INDEX_HTML.count("20261125_admin_r23") == 5
+    assert INDEX_HTML.count("20261129_admin_r4a") == 5
     assert "20261114_r149" not in INDEX_HTML
 
 
@@ -544,9 +555,10 @@ def test_playwright_admin_polish_overview_and_i18n_sweep():
             page.evaluate("document.querySelector('[data-tab=\"tab-admin\"]').click()")
             page.wait_for_function("document.getElementById('adm-total-users').innerText.trim() === '185'")
 
-            # Item 3 in MY (Round 1 F2: real_users headline, total_users in split)
+            # Item 3 in MY (Round 4A: 6-tile Overview with real_users headline & Yangon today/month sub-lines)
             assert page.locator("#adm-total-users").inner_text().strip() == "185"
-            assert page.locator("#adm-total-users-split").inner_text().strip() == "စုစုပေါင်း စာရင်းဝင် 420 · တစ်ခါမှ မသုံးသူ 235"
+            assert page.locator("#adm-tile-users-sub").inner_text().strip() == "ဒီနေ့ အသစ် +5"
+            assert page.locator("#adm-tile-month-lbl").inner_text().strip() == "ဒီလ ဝင်ငွေ · နိုဝင်ဘာ"
 
             # Root-cause fix (Item 2.1): late switch to 'en' after loadAdminData
             page.evaluate("setLanguage('en')")
@@ -558,8 +570,9 @@ def test_playwright_admin_polish_overview_and_i18n_sweep():
 
             # Item 3 in EN
             assert page.locator("#adm-total-users").inner_text().strip() == "185"
-            assert page.locator("#adm-total-users-split").inner_text().strip() == "Total registered 420 · never used 235"
-            users_lbl = page.locator(".adm-kpi-users .stat-lbl").inner_text().strip()
+            assert page.locator("#adm-tile-users-sub").inner_text().strip() == "New today +5"
+            assert page.locator("#adm-tile-month-lbl").inner_text().strip() == "Monthly Revenue · November"
+            users_lbl = page.locator('[data-i18n="adm_tile_users_lbl"]').inner_text().strip()
             assert users_lbl == "Active Users", f"Unexpected EN headline label: {users_lbl!r}"
 
             # Item 1: open Key Health & inspect fixed-rhythm rows + 20+ char ellipsis at 360px
@@ -696,8 +709,8 @@ def test_playwright_admin_polish_overview_and_i18n_sweep():
             page.wait_for_timeout(100)
             page.evaluate("showAdminSection('overview')")
             page.wait_for_timeout(100)
-            assert page.locator(".adm-kpi-users .stat-lbl").inner_text().strip() == "အမှန်တကယ် သုံးစွဲသူများ"
-            assert page.locator("#adm-total-users-split").inner_text().strip() == "စုစုပေါင်း စာရင်းဝင် 420 · တစ်ခါမှ မသုံးသူ 235"
+            assert page.locator('[data-i18n="adm_tile_users_lbl"]').inner_text().strip() == "စုစုပေါင်း အသုံးပြုသူ"
+            assert page.locator("#adm-tile-users-sub").inner_text().strip() == "ဒီနေ့ အသစ် +5"
 
             # Verify no console pageerror occurred
             assert not page_errors, f"Uncaught JS page errors: {page_errors}"

@@ -92,7 +92,7 @@ def _user(uid: int, **kw) -> User:
 # ── Statics token ───────────────────────────────────────────────────
 
 def test_statics_token_r38():
-    assert HTML.count("?v=20261125_admin_r23") == 5
+    assert HTML.count("?v=20261129_admin_r4a") == 5
     assert "20261102_r37" not in HTML
 
 
@@ -124,9 +124,9 @@ async def test_overview_endpoint_returns_real_counts(db_session):
 
 def test_overview_cards_ship_dash_not_zero():
     for el_id in (
-        "adm-total-users", "adm-vip-users", "adm-pending-slips",
-        "adm-queued-jobs", "adm-failed-24h", "adm-banned-users",
-        "adm-new-24h",
+        "adm-total-users", "adm-income-all", "adm-free-users",
+        "adm-vip-users", "adm-income-month", "adm-income-today",
+        "adm-failed-24h", "adm-banned-users",
     ):
         assert f'id="{el_id}">—</span>' in HTML, el_id
         assert f'id="{el_id}">0</span>' not in HTML, el_id

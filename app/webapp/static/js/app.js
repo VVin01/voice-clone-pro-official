@@ -934,6 +934,8 @@ function closeTopmostOverlay() {
     if (confirmModal) { confirmModal.remove(); return true; }
     const inputModal = document.getElementById("studio-input-modal");
     if (inputModal) { inputModal.remove(); return true; }
+    const admpModal = document.getElementById("admp-edit-slip-modal") || document.getElementById("admp-grant-ext-modal");
+    if (admpModal) { admpModal.remove(); syncTelegramBackButton(); return true; }
     const openSheets = document.querySelectorAll(".vcp-sheet-backdrop.is-open");
     if (openSheets.length > 0) {
         closeVcpSheet(openSheets[openSheets.length - 1]);
@@ -964,6 +966,7 @@ window.closeTopmostOverlay = closeTopmostOverlay;
 
 function hasOpenOverlay() {
     if (document.getElementById("studio-confirm-modal") || document.getElementById("studio-input-modal")) return true;
+    if (document.getElementById("admp-edit-slip-modal") || document.getElementById("admp-grant-ext-modal")) return true;
     if (document.querySelector(".vcp-sheet-backdrop.is-open")) return true;
     const ids = ["recap-lang-sheet-backdrop", "open-via-telegram-modal", "live-jobs-sheet", "income-detail-sheet", "slip-modal", "tts-key-prompt-modal", "admin-media-modal", "adm-user-detail", "payment-box"];
     return ids.some(id => {
@@ -3567,7 +3570,7 @@ function ensureAdminConsoleScript() {
     window.__adminJsPromise = new Promise((resolve) => {
         const s = document.createElement("script");
         const appSrc = document.querySelector('script[src*="/static/js/app.js"]')?.src || "";
-        const _av = (appSrc.match(/[?&]v=([^&]+)/) || [])[1] || "20261125_admin_r23";
+        const _av = (appSrc.match(/[?&]v=([^&]+)/) || [])[1] || "20261129_admin_r4a";
         s.src = "/static/js/admin.js?v=" + _av;
         s.defer = true;
         s.onload = () => { window.__adminJsLoaded = true; resolve(true); };
