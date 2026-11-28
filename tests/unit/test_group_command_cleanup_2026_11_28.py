@@ -3,8 +3,10 @@
 Covers:
 1. Pure `foreign_command_kind` classifier table:
    - Targets: `/start`, `/start <payload>`, `/start@voiceclonepro_bot` (case-insensitive) -> `"start"`;
-     `/start@VoiceCloneProMM_Bot`, `/help@OtherBot`, multiline foreign commands -> `"foreign_mention"`.
+     `/start@VoiceCloneProMM_Bot`, `/help@OtherBot`, multiline foreign commands -> `"foreign_mention"`;
+     `/credit@voiceclonepro_bot`, `/balance@voiceclonepro_bot`, `/help@voiceclonepro_bot` -> `"own_mention"`.
    - Never-targets: `/mute`, `/unmute`, `/ban`, `/unban` (bare or `@voiceclonepro_bot`),
+     bare non-start commands (`/credit`, `/help`),
      paths `/storage/emulated/0/x.mp3`, fractions `/10`, comments `// note`, plain text, empty/None.
 2. Notice copy invariants: anonymous, female Senior-Admin persona, zero emoji.
 3. Dynamic setting plumbing: `group_command_cleanup_enabled` in `SETTING_TYPES` / `CONFIG_SETTING_KEYS`,
@@ -136,10 +138,16 @@ async def _enable_group_ai(db_session, *, cleanup_enabled: bool = True) -> None:
         # Targets -> "foreign_mention"
         ("/start@VoiceCloneProMM_Bot", "foreign_mention"),
         ("/start@VoiceCloneProMM_Bot payload", "foreign_mention"),
+        ("/start@otherbot", "foreign_mention"),
         ("/help@OtherBot", "foreign_mention"),
         ("/mute@OtherAdminBot 1h", "foreign_mention"),
         ("/settings@some_bot\nextra line", "foreign_mention"),
-        # Never-targets -> None (moderation commands, paths, numbers, notes, plain text)
+        # Targets -> "own_mention"
+        ("/credit@voiceclonepro_bot", "own_mention"),
+        ("/balance@voiceclonepro_bot", "own_mention"),
+        ("/CREDIT@VoiceClonePro_Bot extra", "own_mention"),
+        ("/help@voiceclonepro_bot", "own_mention"),
+        # Never-targets -> None (moderation commands, bare non-start commands, paths, numbers, notes, plain text)
         ("/mute", None),
         ("/mute 1h", None),
         ("/unmute", None),
@@ -150,8 +158,9 @@ async def _enable_group_ai(db_session, *, cleanup_enabled: bool = True) -> None:
         ("/ban@voiceclonepro_bot", None),
         ("/unmute@voiceclonepro_bot", None),
         ("/unban@voiceclonepro_bot 12345", None),
+        ("/credit", None),
+        ("/balance", None),
         ("/help", None),
-        ("/help@voiceclonepro_bot", None),
         ("/storage/emulated/0/x.mp3", None),
         ("/etc/hosts", None),
         ("/10", None),
@@ -171,7 +180,11 @@ def test_foreign_command_kind_table(text, expected):
 
 def test_foreign_command_kind_custom_bot_username_with_leading_at():
     assert gai.foreign_command_kind("/start@MyCustom_Bot", bot_username="@mycustom_bot") == "start"
-    assert gai.foreign_command_kind("/ping@MyCustom_Bot", bot_username="@mycustom_bot") is None
+    assert (
+        gai.foreign_command_kind("/ping@MyCustom_Bot", bot_username="@mycustom_bot")
+        == "own_mention"
+    )
+    assert gai.foreign_command_kind("/mute@MyCustom_Bot", bot_username="@mycustom_bot") is None
     assert (
         gai.foreign_command_kind("/ping@Foreign_Bot", bot_username="@mycustom_bot")
         == "foreign_mention"
@@ -440,3 +453,67 @@ async def test_gates_own_start_non_admin_mute_and_voice_site2_guard(db_session, 
 
     body = inspect.getsource(ga_mod.handle_group_message)
     assert body.count("_cleanup_foreign_group_command(") == 1
+
+
+@pytest.mark.asyncio
+async def test_handler_own_mention_command_cleanup_telemetry_and_exclusions(
+    db_session, monkeypatch, caplog
+):
+    monkeypatch.setattr(settings, "admin_ids_raw", str(ADMIN_ID))
+    await _enable_group_ai(db_session, cleanup_enabled=True)
+
+    clock = {"t": 20_000.0}
+    monkeypatch.setattr(ga_mod, "_monotonic", lambda: clock["t"])
+
+    scheduled_deletes: list[tuple] = []
+
+    def _spy_schedule(bot, chat_id, message_id, delay_seconds=60):
+        scheduled_deletes.append((chat_id, message_id, delay_seconds))
+        return None
+
+    monkeypatch.setattr(gm_mod, "_schedule_message_deletion", _spy_schedule)
+
+    bot = _fake_bot()
+
+    # 1. `/credit@voiceclonepro_bot` -> deleted + notice + 60s TTL + reason=own_mention
+    m1 = _fake_group_message("/credit@voiceclonepro_bot", message_id=1268, bot=bot)
+    with caplog.at_level(logging.INFO, logger="app.handlers.group_admin"):
+        await ga_mod.handle_group_message(m1, state=_fake_state(), session=db_session, bot=bot)
+
+    bot.delete_message.assert_awaited_once_with(chat_id=GROUP_ID, message_id=1268)
+    bot.send_message.assert_awaited_once_with(
+        GROUP_ID,
+        gai.COMMAND_CLEANUP_NOTICE_TEXT,
+        parse_mode=None,
+    )
+    assert scheduled_deletes == [(GROUP_ID, 9501, gm_mod.GROUP_NOTICE_TTL_SECONDS)]
+    assert "decision=command_cleanup" in caplog.text
+    assert "reason=own_mention" in caplog.text
+    assert "/credit@voiceclonepro_bot" not in caplog.text
+
+    # 2. `/balance@voiceclonepro_bot` 60s later -> deleted, notice throttled (within 30m)
+    clock["t"] += 60.0
+    m2 = _fake_group_message("/balance@voiceclonepro_bot", message_id=1269, bot=bot)
+    await ga_mod.handle_group_message(m2, state=_fake_state(), session=db_session, bot=bot)
+    assert bot.delete_message.await_count == 2
+    bot.delete_message.assert_awaited_with(chat_id=GROUP_ID, message_id=1269)
+    assert bot.send_message.await_count == 1
+
+    # 3. Bare `/credit` + all 4 own-mention moderation commands -> NOT deleted, NO notice
+    ga_mod.reset_command_cleanup_throttle()
+    for mid, cmd in (
+        (1270, "/credit"),
+        (1271, "/mute@voiceclonepro_bot"),
+        (1272, "/unmute@voiceclonepro_bot"),
+        (1273, "/ban@voiceclonepro_bot"),
+        (1274, "/unban@voiceclonepro_bot"),
+    ):
+        bot_skip = _fake_bot()
+        await ga_mod.handle_group_message(
+            _fake_group_message(cmd, message_id=mid, bot=bot_skip),
+            state=_fake_state(),
+            session=db_session,
+            bot=bot_skip,
+        )
+        bot_skip.delete_message.assert_not_awaited()
+        bot_skip.send_message.assert_not_awaited()

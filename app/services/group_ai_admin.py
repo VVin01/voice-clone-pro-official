@@ -488,6 +488,7 @@ async def is_command_cleanup_enabled(session: Any = None) -> bool:
 
 
 _SLASH_COMMAND_RE = re.compile(r"^/([a-zA-Z0-9_]{1,32})(?:@([a-zA-Z0-9_]{3,32}))?$")
+_GROUP_MODERATION_COMMANDS = frozenset({"mute", "unmute", "ban", "unban"})
 
 
 def foreign_command_kind(text: str | None, bot_username: str = BOT_USERNAME) -> str | None:
@@ -506,6 +507,10 @@ def foreign_command_kind(text: str | None, bot_username: str = BOT_USERNAME) -> 
         return "foreign_mention"
     if cmd == "start":
         return "start"
+    if mention and mention == own:
+        if cmd in _GROUP_MODERATION_COMMANDS:
+            return None
+        return "own_mention"
     return None
 
 
