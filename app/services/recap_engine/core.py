@@ -44,6 +44,14 @@ except ImportError:  # core.py loaded standalone (recap_engine dir on sys.path)
     from app.services.number_words import normalize_numbers_for_speech
 
 try:
+    from app.services.voice_chunking import BURMESE_SYLLABLE_BREAK
+except ImportError:  # core.py loaded standalone (recap_engine dir on sys.path)
+    _ROOT = _HERE.parents[2]
+    if str(_ROOT) not in sys.path:
+        sys.path.insert(0, str(_ROOT))
+    from app.services.voice_chunking import BURMESE_SYLLABLE_BREAK
+
+try:
     from app.services.recap_engine import png_subtitles as _png_subs
 except ImportError:  # core.py loaded standalone (recap_engine dir on sys.path)
     import png_subtitles as _png_subs  # type: ignore[no-redef]
@@ -638,9 +646,149 @@ def normalize_segments(plan: dict[str, Any]) -> list[dict[str, Any]]:
     if not out:
         raise ValueError("အသုံးပြုလို့ရတဲ့ narration + timestamp segments မရှိပါ။")
     out.sort(key=lambda x: (x["video_start"], x["video_end"]))
+    out = merge_micro_segments(out)
     for i, seg in enumerate(out, 1):
         seg["segment_id"] = i
     return out
+
+
+MICRO_MIN_SPEAKABLE_CHARS = 8
+MICRO_MIN_SYLLABLES = 3
+MAX_MERGED_WINDOW_SEC = 24.0
+_SPACE_BRACKET_STRIP_RE = re.compile(r"\[.*?\]|\(.*?\)")
+_LATIN_OR_MYANMAR_DIGIT_TOKEN_RE = re.compile(r"[A-Za-z0-9\u1040-\u1049]+")
+_ENDS_SENT_RE = re.compile(r"[။.?!…][”’\"')]?\s*$")
+_LEFT_SEAM_PUNCT_RE = re.compile(r"[။.?!…]+([”’\"')]?)\s*$")
+
+
+def _is_micro_narration(narration: str) -> bool:
+    eff = _SPACE_BRACKET_STRIP_RE.sub(" ", spoken_text(narration)).strip()
+    speakable_chars = sum(
+        1 for ch in eff if unicodedata.category(ch)[0] in ("L", "M", "N")
+    )
+    if speakable_chars < MICRO_MIN_SPEAKABLE_CHARS:
+        return True
+    syllables = len(BURMESE_SYLLABLE_BREAK.findall(eff)) + len(
+        _LATIN_OR_MYANMAR_DIGIT_TOKEN_RE.findall(eff)
+    )
+    return syllables < MICRO_MIN_SYLLABLES
+
+
+def join_merged_narration(left: str, right: str) -> str:
+    """Join adjacent narrations while softening terminal [။.?!…]+ on *left* to ၊
+    so session_space/app.py keeps the merged text inside one generate() call."""
+    left_clean = _LEFT_SEAM_PUNCT_RE.sub(r"၊\1", str(left or "").strip())
+    right_clean = str(right or "").strip()
+    if not left_clean:
+        return right_clean
+    if not right_clean:
+        return left_clean
+    return f"{left_clean} {right_clean}"
+
+
+def _merged_window(
+    left: dict[str, Any], right: dict[str, Any], *, into_prev: bool
+) -> tuple[float, float]:
+    left_s = float(left["video_start"])
+    left_e = float(left["video_end"])
+    right_s = float(right["video_start"])
+    right_e = float(right["video_end"])
+    gap = round(right_s - left_e, 6)
+    if gap <= 0.5:
+        return round(max(0.0, left_s), 3), round(max(0.0, right_e), 3)
+    if into_prev:
+        micro_dur = max(0.0, right_e - right_s)
+        return round(max(0.0, left_s), 3), round(min(right_e, left_e + micro_dur), 3)
+    micro_dur = max(0.0, left_e - left_s)
+    return round(max(left_s, right_s - micro_dur), 3), round(max(0.0, right_e), 3)
+
+
+def _merge_pair(
+    left: dict[str, Any], right: dict[str, Any], *, into_prev: bool
+) -> dict[str, Any]:
+    start, end = _merged_window(left, right, into_prev=into_prev)
+    left_indices = list(left.get("merged_source_indices") or [int(left["source_index"])])
+    right_indices = list(right.get("merged_source_indices") or [int(right["source_index"])])
+    merged_indices = [*left_indices, *right_indices]
+    return {
+        "segment_id": int(left["segment_id"]),
+        "source_index": merged_indices[0],
+        "merged_source_indices": merged_indices,
+        "video_start": start,
+        "video_end": end,
+        "narration": join_merged_narration(left["narration"], right["narration"]),
+    }
+
+
+def merge_micro_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Iteratively fold micro-segments (<8 speakable chars or <3 syllables) into
+    a neighbour before TTS/render. Returns *segments* untouched when none match."""
+    if len(segments) <= 1:
+        return segments
+    out = segments
+    copied = False
+    while len(out) > 1:
+        micro_idx = -1
+        for idx, seg in enumerate(out):
+            if _is_micro_narration(seg["narration"]):
+                micro_idx = idx
+                break
+        if micro_idx < 0:
+            break
+        if not copied:
+            out = list(out)
+            copied = True
+        if micro_idx == 0:
+            into_prev = False
+        elif micro_idx == len(out) - 1:
+            into_prev = True
+        else:
+            prev_seg = out[micro_idx - 1]
+            curr_seg = out[micro_idx]
+            next_seg = out[micro_idx + 1]
+            gap_prev = round(float(curr_seg["video_start"]) - float(prev_seg["video_end"]), 6)
+            gap_next = round(float(next_seg["video_start"]) - float(curr_seg["video_end"]), 6)
+            prev_contig = gap_prev <= 0.05
+            next_contig = gap_next <= 0.05
+            if prev_contig != next_contig:
+                into_prev = prev_contig
+            else:
+                ps, pe = _merged_window(prev_seg, curr_seg, into_prev=True)
+                ns, ne = _merged_window(curr_seg, next_seg, into_prev=False)
+                prev_fits = round(pe - ps, 6) <= MAX_MERGED_WINDOW_SEC
+                next_fits = round(ne - ns, 6) <= MAX_MERGED_WINDOW_SEC
+                if prev_fits != next_fits:
+                    into_prev = prev_fits
+                elif not _ENDS_SENT_RE.search(str(prev_seg["narration"])):
+                    into_prev = True
+                elif not _ENDS_SENT_RE.search(str(curr_seg["narration"])):
+                    into_prev = False
+                else:
+                    into_prev = True
+        if into_prev:
+            merged = _merge_pair(out[micro_idx - 1], out[micro_idx], into_prev=True)
+            out[micro_idx - 1 : micro_idx + 1] = [merged]
+        else:
+            merged = _merge_pair(out[micro_idx], out[micro_idx + 1], into_prev=False)
+            out[micro_idx : micro_idx + 2] = [merged]
+    return out
+
+
+def prune_checkpoint_to_segments(
+    checkpoint: dict[str, Any], segments: list[dict[str, Any]]
+) -> bool:
+    """Drop stale audio/video checkpoint entries whose basename is not in *segments*."""
+    valid_bases = {segment_basename(s) for s in segments}
+    changed = False
+    for key in ("audio", "video"):
+        bucket = checkpoint.get(key)
+        if isinstance(bucket, dict):
+            stale = [k for k in bucket if k not in valid_bases]
+            if stale:
+                for k in stale:
+                    del bucket[k]
+                changed = True
+    return changed
 
 
 def _stamp(seconds: float) -> str:
@@ -657,20 +805,59 @@ def segment_basename(seg: dict[str, Any]) -> str:
 
 # English glosses in brackets ("ဂူ (Gu)") are not read by the Burmese voice (2026-10-12).
 _GLOSS_RE = re.compile(r"\s*\((?=[^)]*[A-Za-z])[^)]*\)")
+_BRACKET_GROUP_RE = re.compile(r"\(([^()]*)\)|\[([^\[\]]*)\]")
 _LATIN_RUN_RE = re.compile(r"[A-Za-z][A-Za-z'\u2019\-]*")
 
 
+def _has_non_latin_text(inner: str) -> bool:
+    for ch in inner:
+        if ord(ch) <= 127:
+            continue
+        if unicodedata.category(ch)[0] in ("L", "M", "N") and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    return False
+
+
+def _unwrap_non_latin_brackets(text: str) -> str:
+    if "(" not in text and "[" not in text:
+        return text
+    cur = text
+    unwrapped_any = False
+    while True:
+        changed_pass = False
+
+        def _repl(match: re.Match[str]) -> str:
+            nonlocal changed_pass
+            inner = match.group(1) if match.group(1) is not None else match.group(2)
+            if inner is not None and _has_non_latin_text(inner):
+                changed_pass = True
+                return f" {inner.strip()} "
+            return match.group(0)
+
+        nxt = _BRACKET_GROUP_RE.sub(_repl, cur)
+        if not changed_pass:
+            break
+        unwrapped_any = True
+        cur = nxt
+    if not unwrapped_any:
+        return text
+    cur = re.sub(r"\s+([\u104A\u104B])", r"\1", cur)
+    return re.sub(r"\s+", " ", cur).strip()
+
+
 def spoken_text(text: str) -> str:
-    """The narration as the voice should say it: Latin-letter glosses in ( ) dropped.
+    """The narration as the voice should say it: non-Latin bracketed text unwrapped,
+    Latin-letter glosses in ( ) dropped.
 
     The line is canonicalized first (mark order, orthography) so every
     TTS engine -- Edge, Gemini, VoxCPM -- speaks the corrected text,
     not the raw planner output."""
     value = canonicalize_burmese_text(str(text or ""))
-    bare = _GLOSS_RE.sub("", value)
-    if bare != value and any(ch.isalpha() for ch in bare):
+    unwrapped = _unwrap_non_latin_brackets(value)
+    bare = _GLOSS_RE.sub("", unwrapped)
+    if bare != unwrapped and any(ch.isalpha() for ch in bare):
         return re.sub(r"\s+", " ", bare).strip()
-    return value
+    return unwrapped
 
 
 def without_english(text: str) -> str:
@@ -8646,6 +8833,8 @@ class EdgeSmartSync:
         checkpoint = self._checkpoint_load(paths)
         checkpoint.setdefault("audio", {})
         checkpoint.setdefault("video", {})
+        if prune_checkpoint_to_segments(checkpoint, segments):
+            atomic_write_json(paths.checkpoint, checkpoint)
         # Batch DP: adopt a persisted owner choice when the caller
         # passed none, and persist an explicit one, so the mode
         # survives the park/resume boundary inside the job directory

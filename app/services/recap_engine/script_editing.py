@@ -100,13 +100,23 @@ def list_script_segments(plan: dict[str, Any]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     rows = plan.get("segments") or []
     for seg in normalize_segments(plan):
+        indices = seg.get("merged_source_indices") or [int(seg["source_index"])]
         row = rows[int(seg["source_index"])]
+        if len(indices) > 1:
+            source_parts = [
+                str(rows[int(si)].get("source_text") or "").strip()
+                for si in indices
+                if 0 <= int(si) < len(rows) and str(rows[int(si)].get("source_text") or "").strip()
+            ]
+            source_text = " ".join(source_parts)
+        else:
+            source_text = str(row.get("source_text") or "")
         out.append({
             "index": int(seg["segment_id"]),
             "start": float(seg["video_start"]),
             "end": float(seg["video_end"]),
             "timestamp": str(row.get("timestamp") or ""),
-            "source_text": str(row.get("source_text") or ""),
+            "source_text": source_text,
             "narration": str(seg["narration"]),
         })
     return out
@@ -124,9 +134,9 @@ def apply_script_edits(
     line — callers turn that into an HTTP 400 and write nothing.
     Returns ``{"updated": n, "warnings": {index: [problems...]}}``.
     """
-    by_index: dict[int, int] = {}
+    by_index: dict[int, dict[str, Any]] = {}
     for seg in normalize_segments(plan):
-        by_index[int(seg["segment_id"])] = int(seg["source_index"])
+        by_index[int(seg["segment_id"])] = seg
 
     # Validate everything first: a bad edit anywhere in the batch must
     # leave the plan completely untouched.
@@ -153,11 +163,28 @@ def apply_script_edits(
     warnings: dict[int, list[str]] = {}
     updated = 0
     for index, text in prepared:
-        row = rows[by_index[index]]
-        if str(row.get("narration") or "") == text:
+        seg = by_index[index]
+        primary_si = int(seg["source_index"])
+        merged_indices = list(seg.get("merged_source_indices") or [primary_si])
+        row = rows[primary_si]
+        if str(seg.get("narration") or "") == text:
             continue
         row["narration"] = text
         row["translation"] = text
+        if len(merged_indices) > 1:
+            row["video_start"] = float(seg["video_start"])
+            row["video_end"] = float(seg["video_end"])
+            merged_src = [
+                str(rows[int(si)].get("source_text") or "").strip()
+                for si in merged_indices
+                if 0 <= int(si) < len(rows) and str(rows[int(si)].get("source_text") or "").strip()
+            ]
+            if merged_src:
+                row["source_text"] = " ".join(merged_src)
+            for extra_si in merged_indices[1:]:
+                if 0 <= int(extra_si) < len(rows) and isinstance(rows[int(extra_si)], dict):
+                    rows[int(extra_si)]["narration"] = ""
+                    rows[int(extra_si)]["translation"] = ""
         updated += 1
         problems = narration_problems(text)
         if problems:
