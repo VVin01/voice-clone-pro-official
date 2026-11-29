@@ -297,7 +297,7 @@ async def create_tts_job(
     the same text, and the per-user row lock serialises the
     concurrency + cap + referral-draw checks (the AN/claim discipline).
     """
-    from app.services.myanmar_text import convert_zawgyi_to_unicode
+    from app.services.myanmar_text import normalize_myanmar_intake_text
 
     engine = str(engine or "").strip().lower()
     if engine not in TTS_ENGINES:
@@ -328,10 +328,18 @@ async def create_tts_job(
         return None, "USER_BLOCKED"
     is_admin = settings.is_admin(user_id)
 
-    converted = convert_zawgyi_to_unicode(text or "")
-    if converted != (text or ""):
-        logger.info("TTS: Zawgyi input converted to Unicode for user %s", user_id)
-    text = converted
+    intake_res = normalize_myanmar_intake_text(text or "")
+    if intake_res.fired:
+        logger.info(
+            "myanmar_intake_repair user=%s path=%s zawgyi_converted=%s mark_reordered=%s drift_sites_detected=%d drift_mode=%s",
+            user_id,
+            "tts.create_tts_job",
+            intake_res.zawgyi_converted,
+            intake_res.mark_reordered,
+            intake_res.drift_sites_detected,
+            intake_res.drift_mode,
+        )
+    text = intake_res.text
     if not text.strip():
         return None, "EMPTY_TEXT"
     if len(text) > tts_character_limit(user, is_admin=is_admin):

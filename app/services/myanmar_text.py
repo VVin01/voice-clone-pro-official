@@ -63,6 +63,7 @@ correctly-written text passes through byte-identical.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import re
 
 # ---------------------------------------------------------------------------
@@ -121,24 +122,55 @@ _PREPOSED_RA_RE = re.compile(
 # end of the syllable), but exactly how the Zawgyi medial YA combines.
 _YA_POSITION_RE = re.compile(r"\u103A(?=[\u102B-\u1034\u1036\u103B-\u103E])")
 
+# Genuine Unicode proof guards (2026-11-29 intake self-corruption fix):
+# 1) Post-posed closed e-vowel (consonant + optional stack/medials + U+1031
+#    closed by aa/tone/punctuation/whitespace/end). Zawgyi stores U+1031
+#    strictly BEFORE its consonant, so this shape never occurs in Zawgyi.
+# 2) Unicode-only killed coda: U+103A after consonants that cannot take
+#    Zawgyi medial YA (nga, ca, ja, nya, nnya, tta..na, ya, ra, la, wa),
+#    when not followed by a vowel/medial.
+# NOTE: _VALID_STACK_RE is deliberately NOT used as Unicode proof against
+# _PREPOSED_RA_RE / _PREPOSED_E_RE because Zawgyi coda asat (U+1039) +
+# following syllable onset matches [1000-102A] 1039 [1000-102A] (e.g. ZG
+# "မြန်မာ" = 103B 1019 1014 1039 1019 102C).
+_POSTPOSED_CLOSED_E_RE = re.compile(
+    r"[\u1000-\u1021](?:\u1039[\u1000-\u1021])?[\u103B-\u103E]*\u1031"
+    r"(?=[\u102B\u102C\u1037\u1038\u104A\u104B\s]|$)"
+)
+_UNICODE_ONLY_CODA_RE = re.compile(
+    r"[\u1004\u1005\u1007\u1009\u100A\u100B-\u1014\u101A-\u101D]\u1037?\u103A"
+    r"(?![\u102B-\u1034\u1036\u103B-\u103E])"
+)
+
 
 def is_probably_zawgyi(text: str) -> bool:
     """Conservative Zawgyi detector.
 
     Returns True only on patterns that valid Unicode Burmese cannot
     produce (see the pattern comments above). Proper Unicode -- even a
-    single kinzi fragment -- returns False.
+    single kinzi fragment, or genuine Unicode prose with an isolated
+    visual-IME pre-posed e glitch -- returns False.
     """
     if not text or len(_MY_BLOCK_RE.findall(text)) < 2:
         return False
     if _ZAWGYI_ONLY_RE.search(text):
         return True
-    if (
-        _PREPOSED_E_RE.search(text)
-        or _PREPOSED_RA_RE.search(text)
-        or _YA_POSITION_RE.search(text)
-    ):
+    if _YA_POSITION_RE.search(text):
         return True
+
+    has_true_unicode_proof = bool(
+        _POSTPOSED_CLOSED_E_RE.search(text)
+        or _UNICODE_ONLY_CODA_RE.search(text)
+    )
+
+    if _PREPOSED_E_RE.search(text) or _PREPOSED_RA_RE.search(text):
+        # Genuine Unicode with an isolated visual-IME pre-posed e
+        # (e.g. "ရှိနေ\u200cေပး", "ကိုေရွ့") or already-converted mojibake
+        # ("ော့ျကို", "မတေျတာ") has Unicode-only proof and no Zawgyi U+1039 asat.
+        if has_true_unicode_proof and not _ASAT_POSITION_RE.search(text):
+            return False
+        return True
+
     # The asat-position signal is the weakest one: distrust it when the
     # text also proves it can write genuine Unicode stacks (see
     # _VALID_STACK_RE). A real Zawgyi document's stacks are single
@@ -557,3 +589,319 @@ def repair_burmese_mark_order(text: str) -> str:
     if pending_e:
         out.append(_REPAIR_E_VOWEL)
     return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Cross-syllable impossible-U+1031 drift repair & unified intake choke point
+# ---------------------------------------------------------------------------
+# When external converters (or historical double-conversion) treat open -e
+# Unicode syllables as Zawgyi pre-posed e, U+1031 drifts rightward onto the
+# following syllable. Whenever that landing syllable already carries an
+# incompatible vowel sign ({ိ, ီ, ု, ူ, ဲ, ံ}) or a second U+1031 (ေေ), the
+# resulting vowel-slot collision is orthographically impossible in valid
+# Burmese/Pali Unicode. We conservatively re-attach only those provably
+# impossible excess U+1031s leftward into an adjacent open bare syllable
+# within the same contiguous Myanmar run (never crossing spaces, newlines,
+# punctuation, ZWNJ, or non-Myanmar characters).
+
+_DRIFT_CONFLICT_WITH_E = frozenset("\u102D\u102E\u102F\u1030\u1032\u1036")
+
+_IMPOSSIBLE_E_SYLLABLE_RE = re.compile(
+    r"\u1031(?:[\u102B-\u1038\u103A-\u103E]|[\u1000-\u102A]\u1037?\u103A)*[\u102D-\u1032\u1036]"
+    r"|[\u102D-\u1030\u1032\u1036](?:[\u102B-\u1038\u103A-\u103E]|[\u1000-\u102A]\u1037?\u103A)*\u1031"
+)
+
+MYANMAR_DRIFT_REPAIR_MODES: tuple[str, ...] = ("repair", "log_only", "off")
+
+
+@dataclass
+class _DriftSyllable:
+    raw: str
+    prefix: str
+    onset: str
+    body: str
+    e_count: int
+    rest: str
+    has_conflict: bool
+    added_e: int = 0
+    removed_e: int = 0
+
+    def render(self) -> str:
+        if self.added_e == 0 and self.removed_e == 0:
+            return self.raw
+        if self.added_e > 0:
+            return self.raw + ("\u1031" * self.added_e)
+        return self.prefix + self.onset + self.body.replace("\u1031", "", self.removed_e)
+
+
+def _parse_canonical_syllable(text: str, start: int) -> tuple[_DriftSyllable, int]:
+    n = len(text)
+    i = start
+    prefix = ""
+    if _repair_is_kinzi_at(text, i):
+        prefix = text[i:i + 3]
+        i += 3
+    onset_start = i
+    i += 1
+    while i + 1 < n and text[i] == _REPAIR_STACKER and _repair_is_base(text[i + 1]):
+        i += 2
+    onset = text[onset_start:i]
+    body_start = i
+
+    e_count = 0
+    rest_parts: list[str] = []
+    has_coda = False
+    has_conflict = False
+    aa_seen = False
+    tone_seen = False
+
+    while i < n:
+        ch = text[i]
+        if ch in _REPAIR_MARK_CHARS:
+            if ch == _REPAIR_E_VOWEL:
+                if (
+                    has_coda or has_conflict or (aa_seen and tone_seen)
+                ) and _repair_starts_cluster(text, i + 1):
+                    break
+                e_count += 1
+                i += 1
+                continue
+            if ch in _REPAIR_MEDIALS and e_count == 0 and not rest_parts:
+                i += 1
+                continue
+            rest_parts.append(ch)
+            if ch in _DRIFT_CONFLICT_WITH_E:
+                has_conflict = True
+            elif ch in _REPAIR_AA_SIGNS:
+                aa_seen = True
+            elif ch in _REPAIR_TONES:
+                tone_seen = True
+            elif ch == _REPAIR_ASAT:
+                has_coda = True
+            i += 1
+            continue
+        if _repair_is_base(ch):
+            if _repair_is_kinzi_at(text, i):
+                break
+            if i + 1 < n and text[i + 1] == _REPAIR_ASAT:
+                rest_parts.append(text[i:i + 2])
+                has_coda = True
+                i += 2
+                continue
+            if (
+                i + 2 < n
+                and text[i + 1] == _REPAIR_DOT_BELOW
+                and text[i + 2] == _REPAIR_ASAT
+            ):
+                rest_parts.append(text[i:i + 3])
+                has_coda = True
+                i += 3
+                continue
+            break
+        break
+
+    return (
+        _DriftSyllable(
+            raw=text[start:i],
+            prefix=prefix,
+            onset=onset,
+            body=text[body_start:i],
+            e_count=e_count,
+            rest="".join(rest_parts),
+            has_conflict=has_conflict,
+        ),
+        i,
+    )
+
+
+def _repair_myanmar_run_once(run_text: str) -> tuple[str, int]:
+    run: list[_DriftSyllable] = []
+    i, n = 0, len(run_text)
+    while i < n and _repair_starts_cluster(run_text, i):
+        syl, i = _parse_canonical_syllable(run_text, i)
+        run.append(syl)
+    tail = run_text[i:]
+
+    repaired_sites = 0
+    for k in range(1, len(run)):
+        syl = run[k]
+        if syl.e_count == 0:
+            continue
+        legal_e = 0 if syl.has_conflict else min(1, syl.e_count)
+        excess = syl.e_count - legal_e
+        if excess <= 0:
+            continue
+
+        target = k - 1
+        while excess > 0 and target >= 0:
+            cand = run[target]
+            if cand.e_count == 0 and cand.rest == "":
+                cand.e_count = 1
+                cand.added_e += 1
+                syl.e_count -= 1
+                syl.removed_e += 1
+                excess -= 1
+                repaired_sites += 1
+            elif cand.rest != "":
+                break
+            target -= 1
+
+    if repaired_sites == 0:
+        return run_text, 0
+    return "".join(s.render() for s in run) + tail, repaired_sites
+
+
+def count_impossible_e_drift_sites(text: str) -> int:
+    """Count provably impossible excess U+1031 signs across all syllables."""
+    if not text or "\u1031" not in text:
+        return 0
+    if not _IMPOSSIBLE_E_SYLLABLE_RE.search(text):
+        return 0
+    total = 0
+    i, n = 0, len(text)
+    while i < n:
+        if not _repair_starts_cluster(text, i):
+            i += 1
+            continue
+        syl, i = _parse_canonical_syllable(text, i)
+        if syl.e_count == 0:
+            continue
+        legal_e = 0 if syl.has_conflict else min(1, syl.e_count)
+        excess = syl.e_count - legal_e
+        if excess > 0:
+            total += excess
+    return total
+
+
+def repair_burmese_syllable_drift_with_count(text: str) -> tuple[str, int]:
+    """Re-attach provably impossible U+1031 vowel-slot collisions leftward
+    into contiguous open bare syllables; return ``(repaired_text, repaired_count)``.
+
+    Valid Burmese/Pali/English/mixed Unicode never satisfies the impossible
+    collision gate and returns ``(text, 0)`` byte-identically.
+    """
+    if not text or "\u1031" not in text:
+        return text, 0
+    if not _IMPOSSIBLE_E_SYLLABLE_RE.search(text):
+        return text, 0
+
+    out: list[str] = []
+    total_repaired = 0
+    i, n = 0, len(text)
+    while i < n:
+        if not _repair_starts_cluster(text, i):
+            out.append(text[i])
+            i += 1
+            continue
+        run_start = i
+        while i < n and _repair_starts_cluster(text, i):
+            _, i = _parse_canonical_syllable(text, i)
+        cur = text[run_start:i]
+        for _ in range(len(cur) + 1):
+            nxt, cnt = _repair_myanmar_run_once(cur)
+            if cnt == 0:
+                break
+            total_repaired += cnt
+            cur = nxt
+        out.append(cur)
+
+    if total_repaired == 0:
+        return text, 0
+    return "".join(out), total_repaired
+
+
+def repair_burmese_syllable_drift(text: str) -> str:
+    """Return ``text`` with impossible U+1031 cross-syllable drift repaired."""
+    return repair_burmese_syllable_drift_with_count(text)[0]
+
+
+@dataclass(frozen=True)
+class MyanmarIntakeResult:
+    text: str
+    zawgyi_converted: bool
+    mark_reordered: bool
+    drift_sites_detected: int
+    drift_sites_repaired: int
+    drift_mode: str
+
+    @property
+    def fired(self) -> bool:
+        return (
+            self.zawgyi_converted
+            or self.mark_reordered
+            or self.drift_sites_detected > 0
+        )
+
+
+def _resolve_myanmar_drift_repair_mode(mode: str | None = None) -> str:
+    if mode is not None:
+        raw = str(mode).strip().lower()
+    else:
+        from app.config.settings import settings as _settings
+
+        raw = str(
+            getattr(_settings, "myanmar_drift_repair_mode", "repair") or "repair"
+        ).strip().lower()
+    return raw if raw in MYANMAR_DRIFT_REPAIR_MODES else "repair"
+
+
+def normalize_myanmar_intake_text(
+    text: str | MyanmarIntakeResult | None,
+    *,
+    mode: str | None = None,
+) -> MyanmarIntakeResult:
+    """Unified Myanmar intake choke point (Voice Clone + TTS).
+
+    Pass order:
+      1) ``convert_zawgyi_to_unicode`` (hardened Unicode-proof detector => idempotent)
+      2) ``repair_burmese_mark_order`` (intra-syllable & pre-posed e mark canonicalisation)
+      3) ``repair_burmese_syllable_drift_with_count`` when the impossible-collision
+         gate matches, governed by ``myanmar_drift_repair_mode`` (``repair | log_only | off``).
+    """
+    if text is None:
+        raw = ""
+    elif isinstance(text, MyanmarIntakeResult):
+        raw = text.text
+    else:
+        raw = str(text)
+
+    eff_mode = _resolve_myanmar_drift_repair_mode(mode)
+    if not raw:
+        return MyanmarIntakeResult(
+            text=raw,
+            zawgyi_converted=False,
+            mark_reordered=False,
+            drift_sites_detected=0,
+            drift_sites_repaired=0,
+            drift_mode=eff_mode,
+        )
+
+    after_zg = convert_zawgyi_to_unicode(raw)
+    zawgyi_converted = after_zg != raw
+
+    after_mark = repair_burmese_mark_order(after_zg)
+    mark_reordered = after_mark != after_zg
+
+    if eff_mode == "off":
+        detected = 0
+        repaired = 0
+        final_text = after_mark
+    elif eff_mode == "log_only":
+        detected = count_impossible_e_drift_sites(after_mark)
+        repaired = 0
+        final_text = after_mark
+    else:
+        detected = count_impossible_e_drift_sites(after_mark)
+        if detected > 0:
+            final_text, repaired = repair_burmese_syllable_drift_with_count(after_mark)
+        else:
+            final_text, repaired = after_mark, 0
+
+    return MyanmarIntakeResult(
+        text=final_text,
+        zawgyi_converted=zawgyi_converted,
+        mark_reordered=mark_reordered,
+        drift_sites_detected=detected,
+        drift_sites_repaired=repaired,
+        drift_mode=eff_mode,
+    )

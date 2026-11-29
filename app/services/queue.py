@@ -123,9 +123,20 @@ async def create_voice_clone_job(
     # text that will actually be spoken, and the Job row stores the
     # Unicode form. Genuine Unicode passes through byte-identical;
     # this is the single choke point shared by the bot and Mini App.
-    from app.services.myanmar_text import convert_zawgyi_to_unicode
+    from app.services.myanmar_text import normalize_myanmar_intake_text
 
-    text = convert_zawgyi_to_unicode(text or "")
+    intake_res = normalize_myanmar_intake_text(text or "")
+    if intake_res.fired:
+        logger.info(
+            "myanmar_intake_repair user=%s path=%s zawgyi_converted=%s mark_reordered=%s drift_sites_detected=%d drift_mode=%s",
+            user_id,
+            "queue.create_voice_clone_job",
+            intake_res.zawgyi_converted,
+            intake_res.mark_reordered,
+            intake_res.drift_sites_detected,
+            intake_res.drift_mode,
+        )
+    text = intake_res.text
 
     # Invariant (X1 follow-up, hunt #3 E4): preset_voice is stored on
     # the Job row and rendered in the admin Mini App, so only curated

@@ -386,6 +386,8 @@ class Settings(BaseSettings):
 
     # Versioned AI Prompt Registry profile ("v2" upgraded default, "v1" instant rollback)
     ai_prompt_profile: str = Field(default="v2", alias="AI_PROMPT_PROFILE")
+    # Myanmar intake impossible-collision syllable drift repair mode ("repair" | "log_only" | "off")
+    myanmar_drift_repair_mode: str = Field(default="repair", alias="MYANMAR_DRIFT_REPAIR_MODE")
 
     # Payment accounts
     payment_kpay_number: str = ""

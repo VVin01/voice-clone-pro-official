@@ -157,6 +157,7 @@ SETTING_TYPES: dict[str, type] = {
     "hf_daily_calibration_enabled": bool,
     "hf_expiring_quota_first_enabled": bool,
     "ai_prompt_profile": str,
+    "myanmar_drift_repair_mode": str,
     "voxcpm_timeout": int,
     "groq_whisper_model": str,
     "recap_on_queue": bool,

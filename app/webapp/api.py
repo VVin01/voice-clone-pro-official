@@ -44,7 +44,7 @@ from app.models.schema import User, Job, VoiceModel, MinuteBalance, MinuteLedger
 from app.services.dynamic_settings import get_dynamic_setting
 from app.services.i18n import t
 from app.services.models import get_authorized_model, get_available_models_for_user, is_displayable_model
-from app.services.myanmar_text import convert_zawgyi_to_unicode
+from app.services.myanmar_text import convert_zawgyi_to_unicode, normalize_myanmar_intake_text
 from app.services.download_names import branded_download_filename
 from app.services.curated_voices import list_curated_voices, get_curated_voice
 from app.services import hf_pool_ledger as _hf_ledger
@@ -4650,10 +4650,21 @@ async def create_voice_job(
     _gate: User = Depends(require_gate_verified),
 ):
     """Submit a voice clone generation job from Mini App."""
-    # Encoding repair before the length check below (hunt #4 A1):
-    # Zawgyi-typed text becomes Unicode so the counted length is the
-    # spoken length; create_voice_clone_job converts again idempotently.
-    clean_text = convert_zawgyi_to_unicode(req.text.strip())
+    # Encoding & visual-mark/drift repair before the length check below
+    # (hunt #4 A1 + 2026-11-29 intake fix): normalize once so counted length
+    # matches spoken length; create_voice_clone_job normalizes idempotently.
+    intake_res = normalize_myanmar_intake_text(req.text.strip())
+    if intake_res.fired:
+        logger.info(
+            "myanmar_intake_repair user=%s path=%s zawgyi_converted=%s mark_reordered=%s drift_sites_detected=%d drift_mode=%s",
+            user.id,
+            "api.create_voice_job",
+            intake_res.zawgyi_converted,
+            intake_res.mark_reordered,
+            intake_res.drift_sites_detected,
+            intake_res.drift_mode,
+        )
+    clean_text = intake_res.text
     if not clean_text:
         raise HTTPException(status_code=400, detail="စာသား ရိုက်ထည့်ပေးပါ")
 
@@ -4858,9 +4869,20 @@ async def create_voice_job_with_audio(
     _gate: User = Depends(require_gate_verified),
 ):
     """Submit a voice clone generation job with uploaded Reference Audio from Mini App."""
-    # Encoding repair before the length check below (hunt #4 A1), same
-    # as the JSON endpoint above.
-    clean_text = convert_zawgyi_to_unicode(text.strip())
+    # Encoding & visual-mark/drift repair before the length check below
+    # (hunt #4 A1 + 2026-11-29 intake fix), same as the JSON endpoint above.
+    intake_res = normalize_myanmar_intake_text(text.strip())
+    if intake_res.fired:
+        logger.info(
+            "myanmar_intake_repair user=%s path=%s zawgyi_converted=%s mark_reordered=%s drift_sites_detected=%d drift_mode=%s",
+            user.id,
+            "api.create_voice_job_with_audio",
+            intake_res.zawgyi_converted,
+            intake_res.mark_reordered,
+            intake_res.drift_sites_detected,
+            intake_res.drift_mode,
+        )
+    clean_text = intake_res.text
     if not clean_text:
         raise HTTPException(status_code=400, detail="စာသား ရိုက်ထည့်ပေးပါ")
 
