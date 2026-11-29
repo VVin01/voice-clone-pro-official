@@ -205,7 +205,6 @@ def test_six_gap_settings_and_tts_chain_controls_in_html_and_js():
         "adm-tts-lite-custom",
         "adm-tts-fb2",
         "adm-tts-fb2-custom",
-        "btn-save-gemini-tts-chain",
     ):
         assert f'id="{el_id}"' in admin_html, el_id
 
@@ -329,4 +328,4 @@ def test_admin_design_pass_i18n_parity_and_user_detail_completeness():
         assert key in my and my[key], f"missing my.{key}"
         assert key in en and en[key], f"missing en.{key}"
 
-    assert INDEX_HTML.count("20261129_admin_r4a") == 5
+    assert INDEX_HTML.count("20261129_admin_r4b") == 5

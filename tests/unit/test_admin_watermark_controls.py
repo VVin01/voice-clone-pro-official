@@ -403,7 +403,6 @@ def test_admin_ui_and_i18n_wiring():
         "adm-wm-position",
         "adm-wm-opacity",
         "adm-wm-size",
-        "btn-save-watermark-settings",
     ):
         assert elem_id in INDEX_HTML, elem_id
 

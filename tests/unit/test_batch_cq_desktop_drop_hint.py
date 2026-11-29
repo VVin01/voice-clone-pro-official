@@ -52,4 +52,4 @@ def test_cp_overlay_untouched():
 
 
 def test_cache_token_r113():
-    assert INDEX.count("20261129_admin_r4a") == 5
+    assert INDEX.count("20261129_admin_r4b") == 5

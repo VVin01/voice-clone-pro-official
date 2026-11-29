@@ -158,7 +158,66 @@ function loadDiagPanel(which) {
 }
 window.loadDiagPanel = loadDiagPanel;
 
+function _bindAdminTabA11yAndSearch() {
+    const pane = document.getElementById("tab-admin");
+    if (pane && !pane.dataset?.admA11yBound) {
+        if (pane.dataset) pane.dataset.admA11yBound = "1";
+        pane.addEventListener("keydown", (e) => {
+            if (e.key !== "Enter" && e.key !== " ") return;
+            const tEl = e.target;
+            if (!tEl || tEl.tagName === "BUTTON" || tEl.tagName === "INPUT" || tEl.tagName === "TEXTAREA" || tEl.tagName === "SELECT" || tEl.tagName === "SUMMARY" || tEl.tagName === "A") return;
+            const roleBtn = tEl.getAttribute && tEl.getAttribute("role") === "button" ? tEl : (tEl.closest ? tEl.closest('[role="button"]') : null);
+            if (roleBtn && typeof roleBtn.click === "function") {
+                e.preventDefault();
+                roleBtn.click();
+            }
+        });
+    }
+    const ttsOpt = typeof document.querySelector === "function"
+        ? document.querySelector('#adm-hist-type-sel option[value="TTS"]')
+        : null;
+    if (ttsOpt) {
+        ttsOpt.setAttribute("data-i18n", "adm_opt_tts_type");
+        ttsOpt.textContent = t("adm_opt_tts_type");
+    }
+    const jobIdEl = document.getElementById("adm-hist-jobid");
+    if (jobIdEl && !jobIdEl.dataset?.admEnterBound) {
+        if (jobIdEl.dataset) jobIdEl.dataset.admEnterBound = "1";
+        jobIdEl.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                adminSearchJobId();
+            }
+        });
+    }
+    const uSearch = document.getElementById("adm-user-search-q");
+    if (uSearch && !uSearch.dataset?.admBound) {
+        if (uSearch.dataset) uSearch.dataset.admBound = "1";
+        let uTimer = null;
+        uSearch.addEventListener("input", () => {
+            clearTimeout(uTimer);
+            uTimer = setTimeout(() => loadAdminUsersRecent(false), 350);
+        });
+        uSearch.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                clearTimeout(uTimer);
+                loadAdminUsersRecent(false);
+            }
+        });
+    }
+}
+
+function admHandleBackButton() {
+    if (admCurrentSection && admCurrentSection !== "overview") {
+        showAdminSection("overview");
+        return true;
+    }
+    return false;
+}
+window.admHandleBackButton = admHandleBackButton;
+
 function showAdminSection(name) {
+    _bindAdminTabA11yAndSearch();
     if (name === "activity" || name === "keys") {
         const panel = name === "keys" ? "keys" : "audit";
         const targetId = name === "keys" ? "adm-settings-keys-details" : "adm-settings-activity-details";
@@ -180,6 +239,9 @@ function showAdminSection(name) {
     document.querySelectorAll("#adm-nav .adm-nav-btn").forEach(b => {
         const active = b.getAttribute("data-adm-section") === name;
         b.classList.toggle("active", active);
+        if (typeof b.setAttribute === "function") {
+            b.setAttribute("aria-selected", active ? "true" : "false");
+        }
     });
     ADM_SECTIONS.forEach(s => {
         const el = document.getElementById("adm-screen-" + s);
@@ -197,7 +259,7 @@ function showAdminSection(name) {
             loadAdminData();
         } else {
             const aDet = document.getElementById("adm-analytics-card");
-            if (aDet && aDet.open) loadAdminAnalytics(30);
+            if (aDet && aDet.open) loadAdminAnalytics(window._admAnalyticsDays ?? 30);
         }
     }
     if (name === "payments") {
@@ -235,8 +297,10 @@ function showAdminSection(name) {
                 if (c) c.innerText = ta.value.length;
             });
         }
+        _syncBroadcastSubtitle();
         loadBroadcastPreview();
-        loadBroadcastHistory();
+        const bcHistDet = document.getElementById("adm-bc-history-details");
+        if (bcHistDet && bcHistDet.open && !window._bcHistoryLoaded) loadBroadcastHistory();
     }
     scheduleAdminQueuePoll();
 }
@@ -248,6 +312,7 @@ function openAdminAuditShortcut() {
 window.openAdminAuditShortcut = openAdminAuditShortcut;
 
 function onAdminTabEntered() {
+    _bindAdminTabA11yAndSearch();
     loadAdminData();
     if (admCurrentSection === "payments") loadAdminPendingSlips();
     if (admCurrentSection === "jobs") loadAdminJobs();
@@ -256,8 +321,10 @@ function onAdminTabEntered() {
         admLoadedSections.users = true;
     }
     if (admCurrentSection === "broadcast") {
+        _syncBroadcastSubtitle();
         loadBroadcastPreview();
-        loadBroadcastHistory();
+        const bcHistDet = document.getElementById("adm-bc-history-details");
+        if (bcHistDet && bcHistDet.open) loadBroadcastHistory();
     }
     if (admCurrentSection === "settings") {
         mountSettingsAuxUi();
@@ -488,12 +555,7 @@ function openAdminJobsFailed() {
     admJobsFilter.status = "FAILED";
     admJobsFilter.timeframe = "24h";
     showAdminSection("jobs");
-    document.querySelectorAll("#adm-jobs-status-filters .filter-pill").forEach(btn => {
-        btn.classList.toggle("active", btn.getAttribute("data-jstatus") === "FAILED");
-    });
-    document.querySelectorAll('.filter-chip[data-filter-type="timeframe"]').forEach(c => {
-        c.classList.toggle("active", c.getAttribute("data-val") === "24h");
-    });
+    _syncAdminJobsFilterUi();
     loadAdminJobs();
 }
 window.openAdminJobsFailed = openAdminJobsFailed;
@@ -506,9 +568,8 @@ function openAdminUsersBanned() {
     admLoadedSections.users = true;
     showAdminSection("users");
     syncAdminUsersChips();
-    document.querySelectorAll("#admp-users-extra-row [data-u-flt]").forEach(b => {
-        b.classList.toggle("active", b.dataset.uFlt === "BANNED");
-    });
+    const flagSel = document.getElementById("adm-users-flag-sel");
+    if (flagSel) flagSel.value = "BANNED";
     loadAdminUsersRecent(false);
 }
 window.openAdminUsersBanned = openAdminUsersBanned;
@@ -751,7 +812,7 @@ function paintOverviewOpsFromStats(ov) {
     const infraEl = document.getElementById("admp-infra-body");
     if (!diskEl || !ov) return;
     const titleEl = document.getElementById("admp-ops-health-title");
-    if (titleEl) titleEl.textContent = "🩺 " + _admL("ဆာဗာ သိုလှောင်မှုနှင့် Bot API", "Server Storage & Bot API");
+    if (titleEl) titleEl.textContent = "🩺 " + _admL("ဆာဗာ သိုလှောင်မှုနှင့် API", "Server Storage & Bot API");
     const probeBtn = document.getElementById("admp-lba-probe");
     if (probeBtn) probeBtn.textContent = "🔌 " + _admL("API စမ်းမည်", "Probe API");
     const d = ov.disk || {};
@@ -762,23 +823,23 @@ function paintOverviewOpsFromStats(ov) {
         const badge = d.low
             ? `<span class="admp-badge admp-badge-err">⚠️ ${escapeHtml(_admL("နေရာနည်းနေသည်", "LOW DISK"))}</span>`
             : `<span class="admp-badge admp-badge-ok">✅ ${escapeHtml(_admL("ကောင်းမွန်သည်", "Healthy"))}</span>`;
-        diskEl.innerHTML = `<div class="admp-between"><span>💾 Disk: <b>${pct}%</b> · <b>${freeGb} GB</b> ${escapeHtml(_admL("လွတ်သည်", "free"))} / ${totGb} GB</span>${badge}</div><div class="admp-bar-bg"><div class="admp-bar-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>`;
+        diskEl.innerHTML = `<div class="admp-between"><span>💾 ${escapeHtml(_admL("သိုလှောင်မှု", "Disk"))}: <b>${pct}%</b> · <b>${freeGb} GB</b> ${escapeHtml(_admL("လွတ်သည်", "free"))} / ${totGb} GB</span>${badge}</div><div class="admp-bar-bg"><div class="admp-bar-fill" style="width:${Math.min(100, Number(pct))}%"></div></div>`;
     } else {
-        diskEl.textContent = _admL("💾 Disk အချက်အလက် မရနိုင်ပါ", "💾 Disk telemetry unavailable");
+        diskEl.textContent = _admL("💾 သိုလှောင်မှု အချက်အလက် မရနိုင်ပါ", "💾 Disk telemetry unavailable");
     }
     if (infraEl) {
         const lba = ov.local_bot_api || {};
-        const sh = ov.bandwidth_shield || {};
         const lbaCls = lba.active ? "admp-badge-ok" : (lba.configured ? "admp-badge-warn" : "");
+        const maxGbOrMb = Number(lba.max_upload_mb || 0) >= 1000
+            ? `${(Number(lba.max_upload_mb) / 1000).toFixed(1).replace(/\.0$/, "")} GB`
+            : `${escapeHtml(String(lba.max_upload_mb || 50))} ${_admL("မဂ္ဂါဘိုက်", "MB")}`;
         const lbaTxt = lba.active
-            ? `🚀 Local Bot API: ${escapeHtml(String(lba.max_upload_mb || 2000))} MB`
+            ? `🚀 ${escapeHtml(_admL("ကိုယ်ပိုင် Telegram API", "Local Bot API"))} · ${maxGbOrMb}`
             : (lba.configured
-                ? `⚠️ Bot API (${escapeHtml(String(lba.max_upload_mb || 50))} MB)`
-                : `📡 Official Bot API (${escapeHtml(String(lba.max_upload_mb || 50))} MB)`);
-        const shTxt = `🛡️ GZip · 429:${escapeHtml(String(sh.blocked_static_flood_429 || 0))}`;
+                ? `⚠️ Telegram API · ${maxGbOrMb}`
+                : `📡 Telegram API · ${maxGbOrMb}`);
         infraEl.innerHTML = `<div class="admp-row">
             <span class="admp-badge ${lbaCls}" title="${escapeHtml(lba.last_error || lba.url || "")}">${lbaTxt}</span>
-            <span class="admp-badge admp-badge-ok">${shTxt}</span>
         </div>`;
         if (lba.configured && !lba.active) {
             const actBtn = document.createElement("button");
@@ -960,7 +1021,7 @@ function openEditApproveModal(slip) {
     bd.setAttribute("role", "dialog");
     bd.setAttribute("aria-modal", "true");
     bd.innerHTML = `<div class="admp-modal">
-        <div class="admp-between mb-2"><strong>✏️ ${escapeHtml(_admL("ပမာဏ ပြင်ဆင်ပြီး အတည်ပြုရန်", "Edit & Approve Slip"))}</strong><button type="button" class="mini-chip" id="admp-es-close">✕</button></div>
+        <div class="admp-between mb-2"><strong>✏️ ${escapeHtml(_admL("ပမာဏ ပြင်ဆင်ပြီး အတည်ပြုရန်", "Edit & Approve Slip"))}</strong><button type="button" class="mini-chip" id="admp-es-close" aria-label="${escapeHtml(t("toast_close"))}">✕</button></div>
         <p class="text-xs text-muted">${escapeHtml(slip.user_name)} · ${escapeHtml(slip.package_name || slip.package_code)} (${escapeHtml(admFmtMmk(slip.amount_mmk || 0))})</p>
         <div class="admp-field mt-2">
             <label class="input-label text-xs">${escapeHtml(_admL("အပိုဆု ပရိုမို အမြန်ရွေးရန်", "Promo Bonus Presets"))}</label>
@@ -1041,6 +1102,9 @@ function openEditApproveModal(slip) {
             showStudioToast(r.data.message || _admL("အတည်ပြုပြီးပါပြီ", "Approved"), "success");
             closeModal();
             await loadAdminPendingSlips();
+            if (document.getElementById("adm-orders-details")?.open) {
+                loadAdminOrders(_admProState.orderStatus);
+            }
             loadAdminData();
         });
     };
@@ -1072,16 +1136,17 @@ async function loadAdminOrders(status) {
         listEl.innerHTML = rows.map(o => {
             const bCls = o.status === "APPROVED" ? "admp-badge-ok" : (o.status === "REJECTED" ? "admp-badge-err" : "admp-badge-warn");
             const slipBtn = (o.status === "PENDING" && o.slip_url)
-                ? `<button type="button" class="mini-chip" onclick="typeof openSlipModal==='function'&&openSlipModal('${escapeHtml(o.slip_url)}')">🖼️ Slip</button>`
+                ? `<button type="button" class="mini-chip" onclick="typeof openSlipModal==='function'&&openSlipModal('${escapeHtml(o.slip_url)}')">🖼️ ${escapeHtml(_admL("ပြေစာ", "Slip"))}</button>`
                 : "";
-            const refTxt = o.payment_reference ? ` · Ref: <code>${escapeHtml(o.payment_reference)}</code>` : "";
+            const refTxt = o.payment_reference ? ` · <code>${escapeHtml(o.payment_reference)}</code>` : "";
             const rejTxt = o.rejection_reason ? `<div class="text-xs text-danger">❌ ${escapeHtml(o.rejection_reason)}</div>` : "";
             const dt = admFmtYangon(o.created_at);
             const vTxt = (o.validity_days === 0) ? _admL("သက်တမ်းမကုန်", "No Expiry") : `${o.validity_days ?? 30} ${_admL("ရက်", "d")}`;
+            const stDisp = typeof admOrderStatusText === "function" ? admOrderStatusText(o.status) : o.status;
             return `<div class="admp-card-item">
                 <div class="admp-between">
                     <div><strong class="text-xs">${escapeHtml(o.package_name || o.package_code)}</strong> · <b>${escapeHtml(admFmtMmk(o.amount_mmk || 0))}</b></div>
-                    <span class="admp-badge ${bCls}">${escapeHtml(o.status)}</span>
+                    <span class="admp-badge ${bCls}">${escapeHtml(stDisp)}</span>
                 </div>
                 <div class="admp-between text-xs text-muted mt-1">
                     <span><a href="javascript:void(0)" onclick="admFillUser(${Number(o.user_id)})" style="color:#d4af37">${escapeHtml(o.user_name)}</a> (${escapeHtml(String(o.user_id))}) · ${admFmtSecs(Number(o.minutes || 0) * 60)} / ${admFmtCredits(o.recap_credits)} Credit / ${escapeHtml(vTxt)}${refTxt}</span>
@@ -1170,9 +1235,9 @@ async function loadExpiringWatchlist() {
                 <div class="admp-between text-xs text-muted mt-1">
                     <span>${escapeHtml(pkgLabel)} · ${escapeHtml(admFmtYangon(g.expires_at))}</span>
                     <div class="admp-row">
-                        <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.grant_id))}" data-days="7" data-g-user="${escapeHtml(g.user_name)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+7d</button>
-                        <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.grant_id))}" data-days="30" data-g-user="${escapeHtml(g.user_name)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+30d</button>
-                        <button type="button" class="mini-chip" style="color:#ef4444" data-g-rev="${escapeHtml(String(g.grant_id))}" data-g-user="${escapeHtml(g.user_name)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-rem="${escapeHtml(remTxt)}">🚫</button>
+                        <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.grant_id))}" data-days="7" data-g-user="${escapeHtml(g.user_name)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+${escapeHtml(_admL("၇ ရက်", "7d"))}</button>
+                        <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.grant_id))}" data-days="30" data-g-user="${escapeHtml(g.user_name)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+${escapeHtml(_admL("၃၀ ရက်", "30d"))}</button>
+                        <button type="button" class="mini-chip" style="color:#ef4444" aria-label="${escapeHtml(_admL("ရုပ်သိမ်းမည်", "Revoke"))}" data-g-rev="${escapeHtml(String(g.grant_id))}" data-g-user="${escapeHtml(g.user_name)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-rem="${escapeHtml(remTxt)}">🚫 ${escapeHtml(_admL("ရုပ်သိမ်း", "Revoke"))}</button>
                     </div>
                 </div>
             </div>`;
@@ -1199,7 +1264,7 @@ function openGrantExtendModal(meta, addDays, onDone) {
     bd.setAttribute("role", "dialog");
     bd.setAttribute("aria-modal", "true");
     bd.innerHTML = `<div class="admp-modal">
-        <div class="admp-between mb-2"><strong>⏳ ${escapeHtml(_admL("သက်တမ်း တိုးရန် အတည်ပြုချက်", "Confirm Grant Extension"))}</strong><button type="button" class="mini-chip" id="admp-ge-close">✕</button></div>
+        <div class="admp-between mb-2"><strong>⏳ ${escapeHtml(_admL("သက်တမ်း တိုးရန် အတည်ပြုချက်", "Confirm Grant Extension"))}</strong><button type="button" class="mini-chip" id="admp-ge-close" aria-label="${escapeHtml(t("toast_close"))}">✕</button></div>
         <p class="text-xs"><b>${escapeHtml(meta.userName || "")}</b> · ${escapeHtml(meta.pkgLabel || "")}</p>
         <p class="text-xs text-muted mt-1">+${addDays} ${_admL("ရက်", "d")} → <b>${escapeHtml(admFmtYangon(newExpIso))}</b></p>
         <label class="text-xs mt-2" style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="admp-ge-notify" checked> ${escapeHtml(_admL("သုံးစွဲသူထံ Telegram စာ ပို့ အသိပေးမည်", "Notify user via Telegram"))}</label>
@@ -1403,7 +1468,7 @@ function openAdminMediaModal(jobId, jobType, downloadUrl, deliverablesJson, titl
 // x');alert(1);// broke straight out of the single-quoted argument.
 function wireAdminMediaButtons(root) {
     if (!root) return;
-    root.querySelectorAll(".adm-media-open-btn").forEach(btn => {
+    root.querySelectorAll(".adm-media-open-btn, .adm-ujob-play-btn").forEach(btn => {
         btn.addEventListener("click", () => {
             openAdminMediaModal(
                 btn.dataset.jobId,
@@ -1508,7 +1573,9 @@ async function adminApproveSlip(reqId, btnEl) {
         }
         admLoadedSections.payments = false;
         loadAdminPendingSlips();
-        loadAdminOrders("");
+        if (document.getElementById("adm-orders-details")?.open) {
+            loadAdminOrders(_admProState.orderStatus);
+        }
         loadAdminData();
     });
 }
@@ -1531,7 +1598,9 @@ async function adminRejectSlip(reqId, btnEl) {
                 showStudioToast(r.data.message || t("admin_done"), "success");
             }
             loadAdminPendingSlips();
-            loadAdminOrders("");
+            if (document.getElementById("adm-orders-details")?.open) {
+                loadAdminOrders(_admProState.orderStatus);
+            }
             loadAdminData();
         },
     });
@@ -1585,13 +1654,13 @@ function admUserRowHtml(u) {
     const segs = [];
     if (u.username) segs.push(`@${escapeHtml(u.username)}`);
     segs.push(`ID: ${u.id}`);
-    segs.push(escapeHtml(u.account_category || "FREE"));
+    segs.push(escapeHtml(u.account_category === "PURCHASED" ? "VIP" : (typeof _admL === "function" ? _admL("အခမဲ့", "FREE") : ((typeof currentLang !== "undefined" && currentLang === "en") ? "FREE" : "အခမဲ့"))));
     segs.push(`\u23f1 ${balFmt}${pendingBadge}`);
-    segs.push(`\ud83c\udfac ${admFmtCredits(u.recap_credits ?? 0)}`);
+    segs.push(`\ud83c\udfac ${admFmtCredits(u.recap_credits ?? 0)} Credit`);
     if (u.is_banned) segs.push("\ud83d\udeab");
     const subHtml = segs.map(s => `<span class="adm-sub-seg">${s}</span>`).join("");
     // Two-line row (full-app audit A-3/A-4/A-6): line 1 is the name
-    return `<div class="adm-user-row adm-tap" onclick="openAdminUserDetail(${u.id})">
+    return `<div class="adm-user-row adm-tap" role="button" tabindex="0" onclick="openAdminUserDetail(${u.id})">
         <div class="adm-avatar">${initial}</div>
         <div class="adm-user-main">
             <div class="adm-user-line1">
@@ -1621,6 +1690,8 @@ function syncAdminUsersChips() {
     document.querySelectorAll("#adm-users-filter-chips .adm-users-filter-chip").forEach(btn => {
         btn.classList.toggle("active", (btn.getAttribute("data-cat") || "") === admUsersCategory);
     });
+    const flagSel = document.getElementById("adm-users-flag-sel");
+    if (flagSel) flagSel.value = admUsersFilter || "";
 }
 
 function setAdminUsersCategory(cat) {
@@ -1631,14 +1702,17 @@ function setAdminUsersCategory(cat) {
 }
 window.setAdminUsersCategory = setAdminUsersCategory;
 
-function toggleAdminUserFlag(flag, btn) {
-    const next = admUsersFilter === flag ? "" : flag;
-    admUsersFilter = next;
-    document.querySelectorAll("#admp-users-extra-row [data-u-flt]").forEach(b => {
-        b.classList.toggle("active", b.dataset.uFlt === next);
-    });
+function setAdminUsersFlag(flag) {
+    admUsersFilter = flag || "";
+    const flagSel = document.getElementById("adm-users-flag-sel");
+    if (flagSel) flagSel.value = admUsersFilter;
     admUsersOffset = 0;
     loadAdminUsersRecent(false);
+}
+window.setAdminUsersFlag = setAdminUsersFlag;
+
+function toggleAdminUserFlag(flag) {
+    setAdminUsersFlag(admUsersFilter === flag ? "" : flag);
 }
 window.toggleAdminUserFlag = toggleAdminUserFlag;
 
@@ -1719,6 +1793,16 @@ async function openAdminUserDetail(uid) {
     const detail = document.getElementById("adm-user-detail");
     if (main) main.classList.add("hidden");
     if (detail) detail.classList.remove("hidden");
+    [
+        "adm-detail-breakdown-fold",
+        "adm-detail-jobs-fold",
+        "adm-detail-payments-fold",
+        "adm-detail-ledger-fold",
+        "adm-detail-chats-fold",
+    ].forEach(fid => {
+        const fEl = document.getElementById(fid);
+        if (fEl) fEl.open = false;
+    });
     if (typeof syncTelegramBackButton === "function") syncTelegramBackButton();
     window.scrollTo({ top: 0, behavior: "smooth" });
     const nameEl = document.getElementById("adm-detail-name");
@@ -1751,17 +1835,17 @@ function renderAdminUserDetail(u) {
     if (meta) {
         const activeJobs = Number(u.jobs_active || 0);
         meta.innerHTML = `
-            <span class="mini-tag">${u.account_category === "PURCHASED" ? "👑 VIP" : "FREE"}</span>
+            <span class="mini-tag">${u.account_category === "PURCHASED" ? "👑 VIP" : escapeHtml(_admL("အခမဲ့", "FREE"))}</span>
             <span class="mini-tag">${t("admin_joined")}: ${admFmtDate(u.created_at)}</span>
             ${u.language_code ? `<span class="mini-tag">${escapeHtml(u.language_code.toUpperCase())}</span>` : ""}
             ${u.is_test_account ? `<span class="mini-tag">${t("admin_badge_test_acct")}</span>` : ""}
             ${activeJobs > 0 ? `<span class="mini-tag">${t("admin_badge_active_jobs")}: ${activeJobs}</span>` : ""}`;
     }
     set("adm-detail-balance", admFmtSecs(u.balance_seconds || 0));
-    set("adm-detail-credits", admFmtCredits(u.recap_credits ?? 0));
+    set("adm-detail-credits", admFmtCredits(u.recap_credits ?? 0) + " Credit");
     set("adm-detail-jobs", `${u.jobs_total ?? 0} (${u.jobs_success ?? 0}✓ / ${u.jobs_failed ?? 0}✗)`);
     set("adm-detail-lastjob", admFmtDate(u.last_job_at));
-    ["adm-adj-minutes", "adm-adj-seconds", "adm-adj-credits"].forEach(id => {
+    ["adm-adj-minutes", "adm-adj-credits"].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.value = 0;
     });
@@ -1819,6 +1903,30 @@ window.admFmtMmk = admFmtMmk;
 
 // Batch CD Item 1: render the completed-detail sections (balance
 
+function _admSafeLocal(my, en) {
+    if (typeof _admL === "function") return _admL(my, en);
+    return (typeof currentLang !== "undefined" && currentLang === "en") ? en : my;
+}
+
+function admOrderStatusText(st) {
+    const u = String(st || "").toUpperCase();
+    if (u === "APPROVED") return _admSafeLocal("အတည်ပြုပြီး", "Approved");
+    if (u === "REJECTED") return _admSafeLocal("ငြင်းပယ်ပြီး", "Rejected");
+    if (u === "PENDING") return _admSafeLocal("စောင့်ဆိုင်းဆဲ", "Pending");
+    return String(st || "—");
+}
+window.admOrderStatusText = admOrderStatusText;
+
+function admGrantStatusText(st) {
+    const u = String(st || "").toUpperCase();
+    if (u === "ACTIVE") return _admSafeLocal("သက်တမ်းရှိ", "Active");
+    if (u === "EXPIRED") return _admSafeLocal("သက်တမ်းကုန်", "Expired");
+    if (u === "REVOKED") return _admSafeLocal("ရုပ်သိမ်းပြီး", "Revoked");
+    if (u === "DEPLETED") return _admSafeLocal("ကုန်ဆုံးပြီး", "Depleted");
+    return String(st || "—");
+}
+window.admGrantStatusText = admGrantStatusText;
+
 function renderUserDetailGrantsCard(u) {
     const gEl = document.getElementById("adm-detail-grants");
     if (!gEl) return;
@@ -1832,43 +1940,79 @@ function renderUserDetailGrantsCard(u) {
     gEl.innerHTML = grants.map(g => {
         const parts = [];
         if (Number(g.remaining_voice_minutes || 0) > 0 || Number(g.initial_voice_minutes || 0) > 0) parts.push(`🎙️ ${admFmtSecs(Number(g.remaining_voice_minutes || 0) * 60)}`);
-        if (Number(g.remaining_recap_credits || 0) > 0 || Number(g.initial_recap_credits || 0) > 0) parts.push(`🎬 ${admFmtCredits(g.remaining_recap_credits)} Cr`);
+        if (Number(g.remaining_recap_credits || 0) > 0 || Number(g.initial_recap_credits || 0) > 0) parts.push(`🎬 ${admFmtCredits(g.remaining_recap_credits)} Credit`);
         const remTxt = parts.join(" · ") || "0m";
         const pkgLabel = g.package_name || g.package_code || g.source_type || "Grant";
         const expTxt = g.never_expires
             ? (g.source_type === "LEGACY_GRANDFATHER" ? t("vip_grant_legacy") : t("vip_grant_no_expiry"))
-            : (g.status === "EXPIRED" ? t("vip_grant_expired") : `${admFmtDate(g.expires_at)} (${g.days_left ?? 0}${_admL(" ရက်", "d")})`);
+            : (g.status === "EXPIRED" ? t("vip_grant_expired") : `${admFmtDate(g.expires_at)} · ${g.days_left ?? 0}${_admSafeLocal(" ရက်", "d")}`);
         const isActive = String(g.status || "").toUpperCase() === "ACTIVE";
         const actions = (isActive && g.id) ? `<div class="admp-row mt-1">
-            <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.id))}" data-days="7" data-g-user="${escapeHtml(uName)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+7d</button>
-            <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.id))}" data-days="30" data-g-user="${escapeHtml(uName)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+30d</button>
-            <button type="button" class="mini-chip" style="color:#ef4444" data-g-rev="${escapeHtml(String(g.id))}" data-g-user="${escapeHtml(uName)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-rem="${escapeHtml(remTxt)}">🚫</button>
+            <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.id))}" data-days="7" data-g-user="${escapeHtml(uName)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+${escapeHtml(_admSafeLocal("၇ ရက်", "7d"))}</button>
+            <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.id))}" data-days="30" data-g-user="${escapeHtml(uName)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+${escapeHtml(_admSafeLocal("၃၀ ရက်", "30d"))}</button>
+            <button type="button" class="mini-chip" style="color:#ef4444" aria-label="${escapeHtml(_admSafeLocal("ရုပ်သိမ်းမည်", "Revoke"))}" data-g-rev="${escapeHtml(String(g.id))}" data-g-user="${escapeHtml(uName)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-rem="${escapeHtml(remTxt)}">🚫 ${escapeHtml(_admSafeLocal("ရုပ်သိမ်း", "Revoke"))}</button>
         </div>` : "";
         return `<div class="admp-card-item">
             <div class="admp-between">
                 <div><b>${escapeHtml(pkgLabel)}</b><br><span class="text-xs text-muted">${escapeHtml(expTxt)}</span></div>
-                <div style="text-align:right"><b>${escapeHtml(remTxt)}</b><br><span class="badge-status ${String(g.status || "").toLowerCase()}">${escapeHtml(g.status || "")}</span></div>
+                <div style="text-align:right"><b>${escapeHtml(remTxt)}</b><br><span class="badge-status ${String(g.status || "").toLowerCase()}">${escapeHtml(admGrantStatusText(g.status))}</span></div>
             </div>${actions}
         </div>`;
     }).join("");
-    bindGrantActionButtons(gEl, () => openAdminUserDetail(uid));
+    if (typeof bindGrantActionButtons === "function") {
+        bindGrantActionButtons(gEl, () => openAdminUserDetail(uid));
+    }
+}
+
+function _admUserDetailJobRowHtml(j) {
+    const stLower = String(j.status || "").toLowerCase();
+    const statusLabel = typeof jobStatusText === "function" ? jobStatusText(j.status) : String(j.status || "");
+    const titleStr = j.input_snippet || j.preset_voice || j.job_type || "—";
+    const delivAttr = escapeHtml(JSON.stringify(j.deliverables || {}));
+    const titleAttr = escapeHtml(titleStr);
+    let acts = "";
+    if (!j.is_expired && j.download_url) {
+        acts += `<button type="button" class="btn secondary-btn adm-job-act-btn adm-ujob-play-btn" data-job-id="${escapeHtml(j.id)}" data-job-type="${escapeHtml(j.job_type)}" data-download-url="${escapeHtml(j.download_url)}" data-deliverables="${delivAttr}" data-title="${titleAttr}">${escapeHtml(t("adm_btn_play"))}</button>`;
+    }
+    if ((stLower === "success" || stLower === "failed") && j.id) {
+        acts += `<button type="button" class="btn secondary-btn adm-job-act-btn" onclick="adminManualRefundJob('${escapeHtml(j.id)}', this)">${escapeHtml(t("adm_btn_refund_job"))}</button>`;
+    }
+    return `<div class="admp-card-item mt-1">
+        <div class="adm-job-mini">
+            <span class="history-item-badge ${j.job_type === 'RECAP' ? 'badge-recap' : j.job_type === 'TTS' ? 'badge-tts' : 'badge-voice'}">${j.job_type === 'RECAP' ? '🎬' : j.job_type === 'TTS' ? '🎧' : '🎙️'}</span>
+            <span class="adm-job-mini-main">${escapeHtml(titleStr)} · ${escapeHtml(statusLabel)}</span>
+            <span class="text-muted text-xs">${admFmtDate(j.created_at)} · ${admFmtSecs(j.seconds_consumed || j.seconds_estimated || 0)}</span>
+        </div>
+        ${acts ? `<div class="queue-actions-row mt-2">${acts}</div>` : ""}
+    </div>`;
 }
 
 function renderAdminDetailExtras(u) {
+    const setCnt = (id, n) => {
+        const el = document.getElementById(id);
+        if (el) el.innerText = String(n ?? 0);
+    };
     const row = (label, val) => `<div class="adm-bc-row"><span>${label}</span><strong>${val}</strong></div>`;
     const bb = u.balance_breakdown || {};
     const dailyPending = Number(bb.daily_free_pending_seconds || 0);
     const dailyVal = dailyPending > 0
         ? `${admFmtSecs(bb.daily_free_seconds, false)} · ${admFmtSecs(dailyPending, false)} (${escapeHtml(t("admin_daily_free_pending"))})`
         : admFmtSecs(bb.daily_free_seconds, false);
+    const bdRows = [
+        row(t("admin_bal_daily"), dailyVal),
+        row(t("admin_bal_welcome"), admFmtSecs(bb.welcome_seconds, false)),
+        row(t("admin_bal_referral_voice"), admFmtSecs(bb.referral_voice_seconds, false)),
+    ];
+    if (Number(bb.referral_seconds || 0) > 0) {
+        bdRows.push(row(t("admin_bal_referral"), admFmtSecs(bb.referral_seconds, false)));
+    }
+    bdRows.push(row(t("admin_bal_purchased"), admFmtSecs(bb.purchased_seconds, false)));
+    if (Number(bb.consumed_seconds || 0) > 0) {
+        bdRows.push(row(t("admin_bal_consumed"), admFmtSecs(bb.consumed_seconds, false)));
+    }
+    setCnt("adm-cnt-detail-breakdown", bdRows.length);
     const bd = document.getElementById("adm-detail-breakdown");
-    if (bd) bd.innerHTML =
-        row(t("admin_bal_daily"), dailyVal) +
-        row(t("admin_bal_welcome"), admFmtSecs(bb.welcome_seconds, false)) +
-        row(t("admin_bal_referral_voice"), admFmtSecs(bb.referral_voice_seconds, false)) +
-        row(t("admin_bal_referral"), admFmtSecs(bb.referral_seconds, false)) +
-        row(t("admin_bal_purchased"), admFmtSecs(bb.purchased_seconds, false)) +
-        row(t("admin_bal_consumed"), admFmtSecs(bb.consumed_seconds, false));
+    if (bd) bd.innerHTML = bdRows.join("");
     renderUserDetailGrantsCard(u);
     const tt = u.tts_today || {};
     const ttsEl = document.getElementById("adm-detail-tts");
@@ -1908,56 +2052,58 @@ function renderAdminDetailExtras(u) {
     }
     // 1 Jobs list (#adm-user-jobs)
     const jobs = u.recent_jobs || [];
+    setCnt("adm-cnt-detail-jobs", jobs.length);
     const jEl = document.getElementById("adm-user-jobs");
     if (jEl) {
         window._lastAdminUserJobs = jobs;
-        jEl.innerHTML = jobs.length ? jobs.map(j => `
-            <div class="adm-job-mini">
-                <span class="history-item-badge ${j.job_type === 'RECAP' ? 'badge-recap' : j.job_type === 'TTS' ? 'badge-tts' : 'badge-voice'}">${j.job_type === 'RECAP' ? '🎬' : j.job_type === 'TTS' ? '🎧' : '🎙️'}</span>
-                <span class="adm-job-mini-main">${escapeHtml(j.input_snippet || j.preset_voice || j.job_type || "—")} · ${escapeHtml(j.status || "")}</span>
-                <span class="text-muted text-xs">${admFmtDate(j.created_at)} · ${admFmtSecs(j.seconds_consumed || j.seconds_estimated || 0)}</span>
-            </div>`).join("") : `<p class="text-muted">${t("admin_user_jobs_empty")}</p>`;
+        jEl.innerHTML = jobs.length ? jobs.map(_admUserDetailJobRowHtml).join("") : `<p class="text-muted">${t("admin_user_jobs_empty")}</p>`;
+        if (typeof wireAdminMediaButtons === "function") wireAdminMediaButtons(jEl);
     }
 
     // Payments
     const pays = u.payments || [];
+    setCnt("adm-cnt-detail-payments", pays.length);
     const pEl = document.getElementById("adm-detail-payments");
     if (pEl) pEl.innerHTML = pays.length ? pays.map(p => `
         <div class="adm-job-mini">
             <span class="adm-job-mini-main">${escapeHtml(p.plan || "")}</span>
-            <span class="history-item-badge status-${(p.status || "").toLowerCase()}">${escapeHtml(p.status || "")}</span>
+            <span class="history-item-badge status-${(p.status || "").toLowerCase()}">${escapeHtml(admOrderStatusText(p.status))}</span>
             <span class="text-muted text-xs">${admFmtMmk(p.amount_mmk || 0)} · ${admFmtDate(p.created_at)}</span>
         </div>`).join("") : `<p class="text-muted">${t("admin_payments_empty")}</p>`;
     const ptEl = document.getElementById("adm-detail-payments-total");
     if (ptEl) ptEl.innerHTML = row(t("admin_payments_total"), admFmtMmk(u.payments_total_mmk || 0));
 
     // 1 Unified Wallet Ledger (#adm-detail-ledger)
+    const wtx = u.wallet_transactions_recent || [];
     const lEl = document.getElementById("adm-detail-ledger");
-    if (lEl) {
-        const wtx = u.wallet_transactions_recent || [];
-        if (wtx.length) {
+    if (wtx.length) {
+        setCnt("adm-cnt-detail-ledger", wtx.length);
+        if (lEl) {
             lEl.innerHTML = wtx.map(tx => {
                 const bits = [];
-                if (tx.voice_minutes_delta) bits.push(`${tx.voice_minutes_delta > 0 ? "+" : ""}${tx.voice_minutes_delta}m`);
-                if (tx.recap_credits_delta) bits.push(`${tx.recap_credits_delta > 0 ? "+" : ""}${tx.recap_credits_delta} Cr`);
+                if (tx.voice_minutes_delta) bits.push(`${tx.voice_minutes_delta > 0 ? "+" : "-"}${admFmtSecs(Math.abs(Number(tx.voice_minutes_delta)) * 60)}`);
+                if (tx.recap_credits_delta) bits.push(`${tx.recap_credits_delta > 0 ? "+" : "-"}${admFmtCredits(Math.abs(Number(tx.recap_credits_delta)))} Credit`);
                 return `<div class="adm-job-mini">
-                    <span class="adm-job-mini-main"><b>${escapeHtml(tx.tx_type)}</b> (${escapeHtml(tx.service_type || "")})${tx.note ? " · " + escapeHtml(tx.note) : ""}</span>
-                    <span class="text-muted text-xs">${escapeHtml(bits.join(" ") || "0")} · ${admFmtDate(tx.created_at)}</span>
+                    <span class="adm-job-mini-main"><b>${escapeHtml(tx.tx_type)}</b>${tx.service_type ? " · " + escapeHtml(tx.service_type) : ""}${tx.note ? " · " + escapeHtml(tx.note) : ""}</span>
+                    <span class="text-muted text-xs">${escapeHtml(bits.join(" · ") || "0")} · ${admFmtDate(tx.created_at)}</span>
                 </div>`;
             }).join("");
-        } else {
-            const unified = [];
-            (u.ledger_recent || []).forEach(e => unified.push({
-                label: (e.kind || "Voice") + (e.reason ? " · " + e.reason : ""),
-                deltaTxt: (e.delta >= 0 ? "+" : "-") + admFmtSecs(Math.abs(e.delta || 0)),
-                ts: e.created_at || "",
-            }));
-            (u.recap_ledger_recent || []).forEach(e => unified.push({
-                label: "🎬 " + (e.kind || "Recap") + (e.reason ? " · " + e.reason : ""),
-                deltaTxt: (e.delta >= 0 ? "+" : "-") + admFmtCredits(Math.abs(e.delta || 0)) + " Cr",
-                ts: e.created_at || "",
-            }));
-            unified.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+        }
+    } else {
+        const unified = [];
+        (u.ledger_recent || []).forEach(e => unified.push({
+            label: (e.kind || _admSafeLocal("အသံ", "Voice")) + (e.reason ? " · " + e.reason : ""),
+            deltaTxt: (e.delta >= 0 ? "+" : "-") + admFmtSecs(Math.abs(e.delta || 0)),
+            ts: e.created_at || "",
+        }));
+        (u.recap_ledger_recent || []).forEach(e => unified.push({
+            label: "🎬 " + (e.kind || "Credit") + (e.reason ? " · " + e.reason : ""),
+            deltaTxt: (e.delta >= 0 ? "+" : "-") + admFmtCredits(Math.abs(e.delta || 0)) + " Credit",
+            ts: e.created_at || "",
+        }));
+        unified.sort((a, b) => String(b.ts).localeCompare(String(a.ts)));
+        setCnt("adm-cnt-detail-ledger", unified.length);
+        if (lEl) {
             lEl.innerHTML = unified.length ? unified.slice(0, 20).map(e => `
                 <div class="adm-job-mini">
                     <span class="adm-job-mini-main">${escapeHtml(e.label)}</span>
@@ -1967,6 +2113,7 @@ function renderAdminDetailExtras(u) {
     }
 
     const chats = u.ai_chats || [];
+    setCnt("adm-cnt-detail-chats", chats.length);
     const cEl = document.getElementById("adm-detail-ai-chats");
     if (cEl) cEl.innerHTML = chats.length ? chats.map(m => `
         <div class="adm-chat-row ${m.direction === "user" ? "adm-chat-user" : "adm-chat-ai"}">
@@ -2074,11 +2221,10 @@ window.admFillUser = admFillUser;
 
 function adminAdjustPreset(minutes, seconds, credits, tier) {
     const m = document.getElementById("adm-adj-minutes");
-    const s = document.getElementById("adm-adj-seconds");
     const c = document.getElementById("adm-adj-credits");
     const tEl = document.getElementById("adm-adj-tier");
-    if (m) m.value = minutes;
-    if (s) s.value = seconds;
+    const totalMinutes = (Number(minutes) || 0) + (seconds ? (Number(seconds) || 0) / 60 : 0);
+    if (m) m.value = totalMinutes;
     if (c) c.value = credits;
     if (tEl && tier !== undefined) tEl.value = tier;
     haptic("light");
@@ -2089,7 +2235,7 @@ async function adminApplyAdjust() {
     const uid = admCurrentUserId;
     if (!uid) { showStudioToast(t("admin_no_user"), "warning"); return; }
     const minutes = parseFloat(document.getElementById("adm-adj-minutes")?.value || "0") || 0;
-    const seconds = parseInt(document.getElementById("adm-adj-seconds")?.value || "0", 10) || 0;
+    const seconds = 0;
     const credits = parseFloat(document.getElementById("adm-adj-credits")?.value || "0") || 0;
     const tier = document.getElementById("adm-adj-tier")?.value || "";
     if (!tier && minutes === 0 && seconds === 0 && credits === 0) {
@@ -2192,18 +2338,32 @@ function renderAdminUserJobsList(jobs) {
     const box = document.getElementById("adm-user-jobs");
     if (!box) return;
     window._lastAdminUserJobs = Array.isArray(jobs) ? jobs : [];
+    const cntEl = document.getElementById("adm-cnt-detail-jobs");
+    if (cntEl) cntEl.innerText = String(window._lastAdminUserJobs.length);
     if (!window._lastAdminUserJobs.length) { admStateEmpty(box, "admin_user_jobs_empty"); return; }
-    box.innerHTML = window._lastAdminUserJobs.map(j => `
-        <div class="adm-job-mini">
-            <span class="history-item-badge ${j.job_type === 'RECAP' ? 'badge-recap' : j.job_type === 'TTS' ? 'badge-tts' : 'badge-voice'}">${j.job_type === 'RECAP' ? '🎬' : j.job_type === 'TTS' ? '🎧' : '🎙️'}</span>
-            <span class="adm-job-mini-main">${escapeHtml(j.input_snippet || j.preset_voice || j.job_type || "—")}</span>
-            <span class="history-item-badge status-${(j.status || "").toLowerCase()}">${escapeHtml(jobStatusText(j.status))}</span>
-            <span class="text-muted text-xs">${admFmtDate(j.created_at)}</span>
-        </div>`).join("");
+    box.innerHTML = window._lastAdminUserJobs.map(_admUserDetailJobRowHtml).join("");
+    if (typeof wireAdminMediaButtons === "function") wireAdminMediaButtons(box);
 }
 // ── Broadcast ────────────────────────────────────────────────────────
+function _syncBroadcastSubtitle() {
+    const subEl = document.getElementById("adm-broadcast-sub");
+    if (!subEl) return;
+    const keyMap = {
+        all: "adm_bc_note_all",
+        paid: "adm_bc_note_paid",
+        free: "adm_bc_note_free",
+        expiring_7d: "adm_bc_note_exp",
+        active_30d: "adm_bc_note_act",
+    };
+    const k = keyMap[_admProState.broadcastAudience || "all"] || "adm_bc_note_all";
+    if (typeof subEl.setAttribute === "function") subEl.setAttribute("data-i18n", k);
+    subEl.innerText = t(k);
+}
+
 function setBroadcastAudience(aud) {
     _admProState.broadcastAudience = aud || "all";
+    _admProState.broadcastDeliverable = null;
+    _syncBroadcastSubtitle();
     loadBroadcastPreview();
 }
 window.setBroadcastAudience = setBroadcastAudience;
@@ -2241,6 +2401,7 @@ async function loadBroadcastHistory() {
         const res = await fetchWithTimeout("/api/admin/broadcast/history?limit=15", { headers: getAuthHeaders() });
         if (!res.ok) return;
         const data = await res.json();
+        window._bcHistoryLoaded = true;
         const list = data.campaigns || [];
         if (!list.length) {
             box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(_admL("မှတ်တမ်း မရှိသေးပါ", "No past campaigns yet"))}</p>`;
@@ -2265,10 +2426,12 @@ async function adminSendBroadcast() {
     const msg = textEl ? textEl.value.trim() : "";
     if (!msg) { showStudioToast(t("admin_broadcast_empty"), "info"); return; }
     const audLabel = document.getElementById("admp-bc-aud")?.selectedOptions?.[0]?.textContent || _admProState.broadcastAudience;
-    const nTxt = _admProState.broadcastDeliverable != null ? `${_admProState.broadcastDeliverable}` : "?";
+    const hasCount = _admProState.broadcastDeliverable != null;
+    const recipMy = hasCount ? `${_admProState.broadcastDeliverable} ဦး` : "အရေအတွက် မသိရသေးပါ";
+    const recipEn = hasCount ? `${_admProState.broadcastDeliverable} recipients` : "recipient count unavailable";
     const confirmMsg = _admL(
-        `📢 Broadcast ပို့ရန် အတည်ပြုချက်\n\n• ပစ်မှတ်: ${audLabel}\n• ပို့မည့်သူ: ${nTxt} ဦး\n• စာသား: "${msg.slice(0, 80)}${msg.length > 80 ? "…" : ""}"`,
-        `Send broadcast to ${nTxt} recipients (${audLabel})?`
+        `📢 ထုတ်လွှင့်မှု ပို့ရန် အတည်ပြုချက်\n\n• ပစ်မှတ်: ${audLabel}\n• ပို့မည့်သူ: ${recipMy}\n• စာသား: "${msg.slice(0, 80)}${msg.length > 80 ? "…" : ""}"`,
+        `Send broadcast (${recipEn} · ${audLabel})?`
     );
     haptic("heavy");
     showStudioConfirm(confirmMsg, async () => {
@@ -2312,7 +2475,10 @@ async function adminSendBroadcast() {
                 const c = document.getElementById("adm-broadcast-count");
                 if (c) c.innerText = "0";
             }
-            loadBroadcastHistory();
+            window._bcHistoryLoaded = false;
+            if (document.getElementById("adm-bc-history-details")?.open) {
+                loadBroadcastHistory();
+            }
         } catch (e) {
             if (reportBox) reportBox.innerHTML = `<div class="adm-state adm-state-error"><span>❌ ${escapeHtml(e.message)}</span></div>`;
             showStudioToast(adminErrorText("admin_generic_err", e.message), "error");
@@ -2336,16 +2502,23 @@ function renderAdminFleetUI(data) {
     const recapQueueLabel = document.getElementById("adm-recap-queue-label");
 
     if (badge) {
-        badge.textContent = vps.status_code || "OFFLINE";
+        const sc = String(vps.status_code || "OFFLINE").toUpperCase();
+        const statusMap = {
+            ONLINE: _admL("အွန်လိုင်း", "ONLINE"),
+            PAUSED: _admL("ခေတ္တရပ်ထား", "PAUSED"),
+            STANDBY: _admL("အသင့်စောင့်", "STANDBY"),
+            OFFLINE: _admL("အော့ဖ်လိုင်း", "OFFLINE"),
+        };
+        badge.textContent = statusMap[sc] || sc;
         badge.className = "badge-mini-gold";
-        if (vps.status_code === "ONLINE") badge.classList.add("text-green");
-        else if (vps.status_code === "PAUSED") badge.classList.add("text-gold");
-        else if (vps.status_code === "STANDBY") badge.classList.add("text-cyan");
+        if (sc === "ONLINE") badge.classList.add("text-green");
+        else if (sc === "PAUSED") badge.classList.add("text-gold");
+        else if (sc === "STANDBY") badge.classList.add("text-cyan");
         else badge.classList.add("text-danger");
     }
-    if (hostLbl) hostLbl.textContent = `(${vps.host || t("adm_fleet_vps_host_default")})`;
-    if (engLbl) engLbl.textContent = vps.engine || "VOXCPM";
-    if (seenLbl) seenLbl.textContent = vps.last_seen_ago || "Never";
+    if (hostLbl) hostLbl.textContent = `· ${vps.host || t("adm_fleet_vps_host_default")}`;
+    if (engLbl) engLbl.textContent = vps.engine || "VoxCPM";
+    if (seenLbl) seenLbl.textContent = vps.last_seen_ago || _admL("မရှိသေး", "Never");
 
     const isPaused = vps.status_code === "PAUSED";
     if (btnToggleIcon) btnToggleIcon.textContent = isPaused ? "▶️" : "⏸️";
@@ -2448,22 +2621,31 @@ const admJobsFilter = {
     job_id: "",
 };
 
-function setAdminJobsStatus(status) {
-    admJobsFilter.status = status || "active";
+function _syncAdminJobsFilterUi() {
     document.querySelectorAll("#adm-jobs-status-filters .filter-pill").forEach(btn => {
         btn.classList.toggle("active", btn.getAttribute("data-jstatus") === admJobsFilter.status);
     });
+    const tfChips = document.getElementById("adm-hist-timeframe-chips");
+    if (tfChips) {
+        tfChips.classList.toggle("hidden", admJobsFilter.status === "active");
+    }
+    document.querySelectorAll('.filter-chip[data-filter-type="timeframe"]').forEach(c => {
+        c.classList.toggle("active", c.getAttribute("data-val") === admJobsFilter.timeframe);
+    });
+    const selType = document.getElementById("adm-hist-type-sel");
+    if (selType && selType.value !== admJobsFilter.job_type) selType.value = admJobsFilter.job_type;
+}
+
+function setAdminJobsStatus(status) {
+    admJobsFilter.status = status || "active";
+    _syncAdminJobsFilterUi();
     loadAdminJobs();
 }
 window.setAdminJobsStatus = setAdminJobsStatus;
 
 function setAdminHistFilter(key, val) {
     if (key) admJobsFilter[key] = val;
-    document.querySelectorAll('.filter-chip[data-filter-type="timeframe"]').forEach(c => {
-        c.classList.toggle("active", c.getAttribute("data-val") === admJobsFilter.timeframe);
-    });
-    const selType = document.getElementById("adm-hist-type-sel");
-    if (selType && selType.value !== admJobsFilter.job_type) selType.value = admJobsFilter.job_type;
+    _syncAdminJobsFilterUi();
     loadAdminJobs();
 }
 window.setAdminHistFilter = setAdminHistFilter;
@@ -2528,22 +2710,22 @@ function renderAdminJobsData(data) {
 
         let actionsHtml = "";
         if (stLower === "failed" || stLower === "cancelled") {
-            actionsHtml += `<button class="queue-act-btn retry" id="btn-retry-${j.id}" onclick="adminRetryJob('${j.id}')">🔄 ${t("admin_retry")}</button>`;
+            actionsHtml += `<button type="button" class="btn secondary-btn queue-act-btn retry adm-job-act-btn" id="btn-retry-${j.id}" onclick="adminRetryJob('${j.id}')">🔄 ${escapeHtml(t("admin_retry"))}</button>`;
         } else if (stLower === "queued" || stLower === "running" || stLower === "waiting_choice") {
-            actionsHtml += `<button class="queue-act-btn cancel" onclick="adminCancelJob('${j.id}')">⏹️ ${t("admin_cancel_job")}</button>`;
+            actionsHtml += `<button type="button" class="btn secondary-btn queue-act-btn cancel adm-job-act-btn" onclick="adminCancelJob('${j.id}', this)">⏹️ ${escapeHtml(t("admin_cancel_job"))}</button>`;
         }
         if (stLower === "success" || stLower === "failed") {
-            actionsHtml += `<button class="queue-act-btn" onclick="adminManualRefundJob('${escapeHtml(j.id)}')">↩️</button>`;
+            actionsHtml += `<button type="button" class="btn secondary-btn queue-act-btn adm-job-act-btn" onclick="adminManualRefundJob('${escapeHtml(j.id)}', this)">${escapeHtml(t("adm_btn_refund_job"))}</button>`;
         }
         if (j.is_expired) {
-            actionsHtml += `<span class="badge-expired text-xs">⌛ ${t("admin_expired")}</span>`;
-            actionsHtml += `<button class="queue-act-btn retry" id="btn-retry-${j.id}" onclick="adminRetryJob('${j.id}')">🔄 ${t("admin_regen")}</button>`;
+            actionsHtml += `<span class="badge-expired text-xs">⌛ ${escapeHtml(t("admin_expired"))}</span>`;
+            actionsHtml += `<button type="button" class="btn secondary-btn queue-act-btn retry adm-job-act-btn" id="btn-retry-${j.id}" onclick="adminRetryJob('${j.id}')">🔄 ${escapeHtml(t("admin_regen"))}</button>`;
         } else if (j.download_url) {
-            actionsHtml += `<button class="queue-act-btn uid adm-media-open-btn" data-job-id="${escapeHtml(j.id)}" data-job-type="${escapeHtml(j.job_type)}" data-download-url="${escapeHtml(j.download_url)}" data-deliverables="${escapeHtml(JSON.stringify(j.deliverables || {}))}" data-title="${escapeHtml(titleStr)}">${escapeHtml(t("adm_btn_play"))}</button>`;
-            actionsHtml += `<a href="${signedAdminHref(j.download_url)}" target="_blank" rel="noopener" data-open-url="${escapeHtml(j.download_url)}" class="queue-act-btn uid" title="${escapeHtml(t("adm_open_stream_title"))}">↗️</a>`;
+            actionsHtml += `<button type="button" class="btn secondary-btn queue-act-btn uid adm-job-act-btn adm-media-open-btn" data-job-id="${escapeHtml(j.id)}" data-job-type="${escapeHtml(j.job_type)}" data-download-url="${escapeHtml(j.download_url)}" data-deliverables="${escapeHtml(JSON.stringify(j.deliverables || {}))}" data-title="${escapeHtml(titleStr)}">${escapeHtml(t("adm_btn_play"))}</button>`;
+            actionsHtml += `<a href="${signedAdminHref(j.download_url)}" target="_blank" rel="noopener" data-open-url="${escapeHtml(j.download_url)}" class="btn secondary-btn queue-act-btn uid adm-job-act-btn" title="${escapeHtml(t("adm_open_stream_title"))}">${escapeHtml(t("adm_btn_open_stream"))}</a>`;
         }
         if (stLower !== "queued" && stLower !== "running" && stLower !== "waiting_choice") {
-            actionsHtml += `<button class="queue-act-btn" onclick="adminDeleteSingleJob('${j.id}')">🗑️</button>`;
+            actionsHtml += `<button type="button" class="btn queue-act-btn adm-job-act-btn adm-bank-del-btn" onclick="adminDeleteSingleJob('${j.id}', this)">${escapeHtml(t("adm_btn_delete_job"))}</button>`;
         }
         const hasRealPct = typeof j.progress_percent === "number" && Number.isFinite(j.progress_percent) && j.progress_percent > 0;
         const realProgressHtml = (stLower === "running" && hasRealPct)
@@ -2552,29 +2734,26 @@ function renderAdminJobsData(data) {
         const stageLine = (stLower === "running" || stLower === "queued" || stLower === "waiting_choice")
             ? `<div class="text-xs text-muted mt-1">${escapeHtml(j.progress_label || jobStatusText(j.status))}</div>${realProgressHtml}`
             : "";
-        const userLabel = j.user_name || (j.first_name || (j.username && j.username !== "Unknown" ? "@" + j.username : "User " + j.user_id));
+        const userLabel = j.user_name || (j.first_name || (j.username && j.username !== "Unknown" ? "@" + j.username : "ID " + j.user_id));
         return `<div class="queue-item vcp-job-card" id="adm-job-item-${j.id}">
             <div class="queue-item-header vcp-job-badges">
                 <div class="queue-badges-left">
                     <span class="badge-status ${stLower}">${escapeHtml(jobStatusText(j.status))}</span>
                     <span class="badge-engine ${engineLower}">${escapeHtml(engineLabel)}</span>
                     <span class="mini-tag">${escapeHtml(j.voice_display || j.preset_voice || j.engine)}</span>
-                    ${j.job_type === "TTS" ? `<span class="mini-tag">${escapeHtml(t("job_badge_tts"))}</span>` : ""}
+                    ${j.job_type === "TTS" ? `<span class="history-item-badge badge-tts">${escapeHtml(t("job_badge_tts"))}</span>` : ""}
                 </div>
                 <span class="queue-timing">${escapeHtml(durBit + createdLabel)}</span>
             </div>
             <div class="queue-item-meta">
-                <span class="queue-user-pill" onclick="admFillUser(${j.user_id})">👤 ${escapeHtml(userLabel)}${j.username && j.username !== "Unknown" ? ` (@${escapeHtml(j.username)})` : ""} • ID: ${j.user_id}</span>
+                <span class="queue-user-pill" role="button" tabindex="0" onclick="admFillUser(${j.user_id})">👤 ${escapeHtml(userLabel)}${j.username && j.username !== "Unknown" ? ` (@${escapeHtml(j.username)})` : ""} • ID: ${j.user_id}</span>
                 <span>#${escapeHtml(String(j.id).slice(0, 8))}</span>
             </div>
             <div class="queue-item-body">${escapeHtml(j.input_snippet || t("adm_task_content_fallback"))}</div>
             ${stageLine}
             <div id="retry-status-box-${j.id}"></div>
             ${errText ? `<div class="queue-item-error">⚠️ ${escapeHtml(errText.slice(0, 200))}</div>` : ""}
-            <div class="queue-item-footer vcp-job-footer-row">
-                <span class="queue-timing">${escapeHtml(j.created_ago || j.time_ago || "")}</span>
-                <div class="queue-actions-row" id="adm-actions-row-${j.id}">${actionsHtml}</div>
-            </div>
+            ${actionsHtml ? `<div class="queue-item-footer vcp-job-footer-row"><div class="queue-actions-row" id="adm-actions-row-${j.id}">${actionsHtml}</div></div>` : ""}
         </div>`;
     }).join("");
     wireAdminMediaButtons(container);
@@ -2585,16 +2764,18 @@ window.renderAdminHistoryData = renderAdminJobsData;
 
 async function loadAdminJobs(isSilent = false) {
     if (!state.user?.is_admin) return;
+    _syncAdminJobsFilterUi();
     const container = document.getElementById("admin-queue-list");
     if (!container) return;
     if (!isSilent && container.children.length === 0) admStateLoading(container);
     try {
-        const tfVal = admJobsFilter.status === "active" ? "all" : (admJobsFilter.timeframe || "24h");
+        const isActive = (admJobsFilter.status || "active") === "active";
+        const tfVal = isActive ? "all" : (admJobsFilter.timeframe || "24h");
         const params = new URLSearchParams({
             timeframe: tfVal,
             status: admJobsFilter.status || "active",
             job_type: admJobsFilter.job_type || "all",
-            limit: "100",
+            limit: isActive ? "30" : "50",
         });
         if (admJobsFilter.job_id) params.set("job_id", admJobsFilter.job_id);
         const res = await fetchWithTimeout(`/api/admin/history?${params.toString()}`, { headers: getAuthHeaders() });
@@ -2623,10 +2804,10 @@ async function adminRetryJob(jobId) {
         }
         if (itemEl) {
             itemEl.className = "history-item border-running-dim";
-            const badge = itemEl.querySelector('.history-item-badge[class*="status-"]');
+            const badge = itemEl.querySelector('.history-item-badge[class*="status-"], .badge-status');
             if (badge) {
-                badge.className = "history-item-badge status-running";
-                badge.innerText = "QUEUED";
+                badge.className = "badge-status queued";
+                badge.innerText = jobStatusText("QUEUED");
             }
         }
         if (statusBox) {
@@ -2708,7 +2889,7 @@ function pollAdminJobProgress(jobId) {
                     const goneRetryBtn = document.getElementById(`btn-retry-${jobId}`);
                     if (goneRetryBtn) {
                         goneRetryBtn.disabled = false;
-                        goneRetryBtn.innerText = "🔄 Retry";
+                        goneRetryBtn.innerText = `🔄 ${t("admin_retry")}`;
                     }
                     showStudioToast(t("poll_job_gone"), 'error', 6000);
                 }
@@ -2719,22 +2900,25 @@ function pollAdminJobProgress(jobId) {
 
             const data = await res.json();
             const statusBox = document.getElementById(`retry-status-box-${jobId}`);
-            const badge = itemEl ? itemEl.querySelector('.history-item-badge[class*="status-"]') : null;
+            const badge = itemEl ? itemEl.querySelector('.history-item-badge[class*="status-"], .badge-status') : null;
             const actionsRow = document.getElementById(`adm-actions-row-${jobId}`);
             const retryBtn = document.getElementById(`btn-retry-${jobId}`);
 
             if (data.status === "RUNNING" || data.status === "QUEUED") {
                 if (badge) {
-                    badge.className = "history-item-badge status-running";
-                    badge.innerText = data.status;
+                    badge.className = `badge-status ${String(data.status).toLowerCase()}`;
+                    badge.innerText = jobStatusText(data.status);
                 }
                 if (statusBox) {
-                    let label = data.progress_label || (data.status === "QUEUED" ? t("admin_retry_status_waiting") : t("admin_retry_status_running"));
-                    const step = data.progress_step ? `[${data.progress_step}] ` : '';
-                    const pct = data.progress_percent || (data.status === "RUNNING" ? 50 : 10);
+                    const label = data.progress_label || jobStatusText(data.status);
+                    const step = data.progress_step ? `${escapeHtml(String(data.progress_step))} · ` : "";
+                    const realPct = (typeof data.progress_percent === "number" && Number.isFinite(data.progress_percent) && data.progress_percent > 0)
+                        ? ` · ${Math.round(data.progress_percent)}%`
+                        : "";
                     statusBox.innerHTML = `
-                        <div class="text-xs mt-1 p-2" style="background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 8px; color: #38bdf8;">
-                            ⏳ <strong>${step}${escapeHtml(label)}</strong> (${pct}%)
+                        <div class="text-xs mt-1 p-2" style="background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 8px; color: #0284c7;">
+                            <div>⏳ <strong>${step}${escapeHtml(label)}${realPct}</strong></div>
+                            <div class="vcp-job-progress is-indeterminate mt-1" aria-hidden="true"><div class="vcp-job-progress-fill"></div></div>
                         </div>
                     `;
                 }
@@ -2744,8 +2928,8 @@ function pollAdminJobProgress(jobId) {
 
                 if (itemEl) itemEl.className = "history-item border-success-dim";
                 if (badge) {
-                    badge.className = "history-item-badge status-success";
-                    badge.innerText = "SUCCESS";
+                    badge.className = "badge-status success";
+                    badge.innerText = jobStatusText("SUCCESS");
                 }
                 if (statusBox) {
                     statusBox.innerHTML = `
@@ -2863,6 +3047,128 @@ function setAdminAuditFilter(prefix) {
 }
 window.setAdminAuditFilter = setAdminAuditFilter;
 
+function admAuditActionLabel(action) {
+    const a = String(action || "").trim();
+    const map = {
+        "payment.approve": _admL("ပြေစာ အတည်ပြု", "Approve Slip"),
+        "payment.edit_approve": _admL("ပြင်ဆင်ပြီး အတည်ပြု", "Edit & Approve Slip"),
+        "payment.reject": _admL("ပြေစာ ငြင်းပယ်", "Reject Slip"),
+        "settings.payment_accounts_update": _admL("ငွေလက်ခံ အကောင့် သိမ်းဆည်း", "Save Payment Account"),
+        "settings.payment_account_delete": _admL("ငွေလက်ခံ အကောင့် ဖျက်", "Delete Payment Account"),
+        "settings.update": _admL("ဆက်တင် ပြင်ဆင်မှု", "Settings Update"),
+        "user.adjust": _admL("လက်ကျန် ပြင်ဆင်မှု", "Balance Adjustment"),
+        "user.ban": _admL("အကောင့် ပိတ်မှု", "Ban User"),
+        "user.unban": _admL("အကောင့် ပြန်ဖွင့်မှု", "Unban User"),
+        "user.message": _admL("စာ ပေးပို့မှု", "Direct Message"),
+        "user.test_flag": _admL("စမ်းသပ်အကောင့် သတ်မှတ်မှု", "Test Flag"),
+        "pricing.update": _admL("ဈေးနှုန်း ပြင်ဆင်မှု", "Price Update"),
+        "pricing.create_plan": _admL("ပက်ကေ့ချ် အသစ် ဖန်တီးမှု", "Create Plan"),
+        "grant.extend": _admL("သက်တမ်း တိုးပေးမှု", "Extend Grant"),
+        "grant.revoke": _admL("ပက်ကေ့ချ် ရုပ်သိမ်းမှု", "Revoke Grant"),
+        "job.admin_retry": _admL("အလုပ် ပြန်စမ်းမှု", "Retry Job"),
+        "job.cancel": _admL("အလုပ် ရပ်တန့်မှု", "Cancel Job"),
+        "job.refund": _admL("အလုပ် ပြန်အမ်းငွေ", "Job Refund"),
+        "job.stale_recovery": _admL("ရပ်တန့်အလုပ် ပြန်စမှု", "Stale Job Recovery"),
+        "broadcast.send_webapp": _admL("ထုတ်လွှင့်မှု ပေးပို့ခြင်း", "Send Broadcast"),
+        "history.purge": _admL("မှတ်တမ်း ရှင်းလင်းမှု", "Purge History"),
+        "orders.export_dm": _admL("မှတ်တမ်း CSV ပေးပို့မှု", "Export Orders CSV"),
+    };
+    if (map[a]) return map[a];
+    if (a.startsWith("group_mod.")) return _admL("အုပ်စု စီမံမှု", "Group Moderation") + " · " + a.slice("group_mod.".length);
+    return a || "—";
+}
+window.admAuditActionLabel = admAuditActionLabel;
+
+function admFormatAuditDetails(raw) {
+    if (raw == null || raw === "") return "";
+    let obj = raw;
+    if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (!trimmed || trimmed === "{}" || trimmed === "[]" || trimmed === "null") return "";
+        try {
+            obj = JSON.parse(trimmed);
+        } catch (e) {
+            return trimmed.length > 180 ? trimmed.slice(0, 177) + "…" : trimmed;
+        }
+    }
+    if (!obj || typeof obj !== "object") return "";
+    if (Array.isArray(obj)) {
+        const nonEmpty = obj.filter(x => x != null && x !== "");
+        if (!nonEmpty.length) return "";
+        const s = nonEmpty.map(x => String(x)).join(", ");
+        return s.length > 180 ? s.slice(0, 177) + "…" : s;
+    }
+    const keyLabels = {
+        reason: _admL("အကြောင်းပြချက်", "Reason"),
+        amount_mmk: _admL("ပမာဏ", "Amount"),
+        price_mmk: _admL("ဈေးနှုန်း", "Price"),
+        package_code: _admL("ပက်ကေ့ချ်", "Package"),
+        code: _admL("ကုဒ်", "Code"),
+        name: _admL("အမည်", "Name"),
+        provider: _admL("အကောင့်", "Provider"),
+        number: _admL("နံပါတ်", "Number"),
+        add_minutes: _admL("အသံချိန်", "Voice"),
+        minutes: _admL("အသံချိန်", "Voice"),
+        corrected_minutes: _admL("အသံချိန်", "Voice"),
+        add_seconds: _admL("စက္ကန့်", "Seconds"),
+        duration_seconds: _admL("ကြာချိန်", "Duration"),
+        add_recap_credits: "Credit",
+        recap_credits: "Credit",
+        corrected_recap_credits: "Credit",
+        validity_days: _admL("သက်တမ်း", "Validity"),
+        add_days: _admL("တိုးရက်", "Added Days"),
+        account_category: _admL("အဆင့်", "Tier"),
+        is_test_account: _admL("စမ်းသပ်အကောင့်", "Test Account"),
+        is_active: _admL("အခြေအနေ", "Active"),
+        mode: _admL("ပုံစံ", "Mode"),
+        purged_count: _admL("ရှင်းလင်းပြီး", "Purged"),
+        audience: _admL("ပစ်မှတ်", "Audience"),
+        sent_count: _admL("ပို့ပြီး", "Sent"),
+        failed_count: _admL("မရောက်", "Failed"),
+        updated_keys: _admL("ပြင်ဆင်ချက်", "Updated"),
+        keys: _admL("ပြင်ဆင်ချက်", "Keys"),
+        status: _admL("အခြေအနေ", "Status"),
+    };
+    const parts = [];
+    for (const [k, v] of Object.entries(obj)) {
+        if (v == null || v === "") continue;
+        if (Array.isArray(v) && !v.length) continue;
+        if (typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length) continue;
+        const lbl = keyLabels[k] || k.replace(/_/g, " ");
+        let valStr = "";
+        if (k === "amount_mmk" || k === "price_mmk") {
+            valStr = admFmtMmk(v);
+        } else if (k === "add_minutes" || k === "minutes" || k === "corrected_minutes") {
+            valStr = admFmtSecs(Math.abs(Number(v) || 0) * 60);
+            if (Number(v) < 0) valStr = "-" + valStr;
+        } else if (k === "add_seconds" || k === "duration_seconds") {
+            valStr = admFmtSecs(Math.abs(Number(v) || 0));
+            if (Number(v) < 0) valStr = "-" + valStr;
+        } else if (k === "add_recap_credits" || k === "recap_credits" || k === "corrected_recap_credits") {
+            valStr = `${admFmtCredits(v)} Credit`;
+        } else if (k === "validity_days" || k === "add_days") {
+            valStr = Number(v) === 0 ? _admL("သက်တမ်းမကုန်", "No Expiry") : `${v} ${_admL("ရက်", "d")}`;
+        } else if (typeof v === "boolean") {
+            valStr = v ? _admL("ဖွင့်", "Yes") : _admL("ပိတ်", "No");
+        } else if (Array.isArray(v)) {
+            valStr = v.slice(0, 6).join(", ") + (v.length > 6 ? "…" : "");
+        } else if (typeof v === "object") {
+            valStr = Object.entries(v)
+                .filter(([, sv]) => sv != null && sv !== "")
+                .slice(0, 4)
+                .map(([sk, sv]) => `${sk}: ${sv}`)
+                .join(", ");
+            if (!valStr) continue;
+        } else {
+            valStr = String(v);
+        }
+        parts.push(`${lbl}: ${valStr}`);
+    }
+    const joined = parts.join(" · ");
+    return joined.length > 180 ? joined.slice(0, 177) + "…" : joined;
+}
+window.admFormatAuditDetails = admFormatAuditDetails;
+
 async function loadAdminAudit(append = false) {
     const box = document.getElementById("admin-audit-list");
     if (!box) return;
@@ -2885,15 +3191,18 @@ async function loadAdminAudit(append = false) {
         if (!res.ok) throw new Error(rows.detail || "Failed");
         _diagState.audit.loaded = true;
         const arr = Array.isArray(rows) ? rows : [];
-        const html = arr.map(a => `
+        const html = arr.map(a => {
+            const detailSummary = admFormatAuditDetails(a.details);
+            return `
             <div class="adm-audit-row">
                 <div class="adm-audit-main">
-                    <b>${escapeHtml(a.action)}</b>
+                    <b>${escapeHtml(admAuditActionLabel(a.action))}</b>
                     <span class="text-muted">${escapeHtml(a.target_type || "")} ${escapeHtml(String(a.target_id || ""))}</span>
                 </div>
-                ${a.details && Object.keys(a.details).length ? `<div class="adm-audit-detail">${escapeHtml(JSON.stringify(a.details))}</div>` : ""}
+                ${detailSummary ? `<div class="adm-audit-detail">${escapeHtml(detailSummary)}</div>` : ""}
                 <div class="adm-audit-time">${admFmtDate(a.created_at)}</div>
-            </div>`).join("");
+            </div>`;
+        }).join("");
         const prevBtn = document.getElementById("admp-audit-more");
         if (prevBtn) prevBtn.remove();
         if (append) {
@@ -2921,6 +3230,13 @@ async function loadAdminAudit(append = false) {
 window.loadAdminAudit = loadAdminAudit;
 
 function mountSettingsAuxUi() {
+    const gmOpt = typeof document.querySelector === "function"
+        ? document.querySelector('#admp-aud-prefix option[value="group_mod"]')
+        : null;
+    if (gmOpt) {
+        gmOpt.setAttribute("data-i18n", "adm_aud_opt_group_mod");
+        gmOpt.textContent = t("adm_aud_opt_group_mod");
+    }
     const banksBody = document.getElementById("admp-banks-body");
     const curLangKey = _admIsMy() ? "my" : "en";
     const formOpen = !!(document.getElementById("admp-bank-form-wrap") && !document.getElementById("admp-bank-form-wrap").classList.contains("hidden"));
@@ -2931,19 +3247,19 @@ function mountSettingsAuxUi() {
                 <button type="button" class="btn secondary-btn" id="admp-btn-add-bank">➕ ${escapeHtml(_admL("အကောင့်အသစ်ထည့်", "Add Account"))}</button>
                 <button type="button" class="mini-chip" id="admp-btn-refresh-banks">🔄 ${escapeHtml(t("btn_refresh"))}</button>
             </div>
-            <p class="text-muted text-xs mt-1">${escapeHtml(_admL("KBZPay, WavePay အပြင် AYA, CB, Yoma, KBZ Bank, USDT စသည့် အကောင့်များ ထည့်သွင်း၊ ပိတ်ဖွင့်၊ QR တင်နိုင်ပါသည်။", "Add, toggle, or upload QR for unlimited Bank/Wallet accounts."))}</p>
+            <p class="text-muted text-xs mt-1">${escapeHtml(_admL("KBZPay, WavePay, AYA, UAB စသည့် ဘဏ်နှင့် ငွေလက်ခံ အကောင့်များ ထည့်သွင်း၊ ပိတ်ဖွင့်နိုင်ပါသည်။", "Add, toggle, or upload QR for unlimited Bank/Wallet accounts."))}</p>
             <div id="admp-bank-form-wrap" class="hidden admp-card-item mt-2">
                 <div class="admp-between mb-2">
                     <strong class="text-xs" id="admp-bank-form-title">➕ ${escapeHtml(_admL("ငွေလက်ခံ အကောင့်အသစ်", "New Payment Account"))}</strong>
-                    <button type="button" class="mini-chip" id="admp-bank-form-close">✕</button>
+                    <button type="button" class="mini-chip" id="admp-bank-form-close" aria-label="${escapeHtml(t("toast_close"))}">✕</button>
                 </div>
                 <div class="admp-row mb-2" id="admp-bank-presets"></div>
                 <div class="admp-stack">
-                    <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ဘဏ် / Wallet အမည် *", "Provider / Bank *"))}</label><input type="text" id="admp-b-provider" class="studio-input text-xs" placeholder="KBZPay / WavePay / AYA Bank"></div>
-                    <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အမျိုးအစား", "Type"))}</label><select id="admp-b-type" class="studio-input text-xs"><option value="bank">🏦 ${escapeHtml(_admL("ဘဏ်အကောင့်", "Bank Account"))}</option><option value="mobile_wallet">💳 ${escapeHtml(_admL("မိုဘိုင်း Wallet", "Mobile Wallet"))}</option><option value="crypto">🪙 USDT / Crypto</option></select></div>
+                    <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ဘဏ် / အကောင့် အမည် *", "Provider / Bank *"))}</label><input type="text" id="admp-b-provider" class="studio-input text-xs" placeholder="KBZPay / WavePay / AYA"></div>
+                    <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အမျိုးအစား", "Type"))}</label><select id="admp-b-type" class="studio-input text-xs"><option value="bank">🏦 ${escapeHtml(_admL("ဘဏ်အကောင့်", "Bank Account"))}</option><option value="mobile_wallet">💳 ${escapeHtml(_admL("မိုဘိုင်း အကောင့်", "Mobile Wallet"))}</option><option value="crypto">🪙 ${escapeHtml(_admL("ဒစ်ဂျစ်တယ် ငွေကြေး", "Crypto"))}</option></select></div>
                     <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အကောင့် / ဖုန်းနံပါတ် *", "Account / Phone No *"))}</label><input type="text" id="admp-b-number" class="studio-input text-xs" placeholder="09xxx / 0012-3456-..."></div>
-                    <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အကောင့်ပိုင်ရှင် အမည်", "Account Holder Name"))}</label><input type="text" id="admp-b-name" class="studio-input text-xs" placeholder="U / Daw ..."></div>
-                    <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ဘဏ်ခွဲ · မထည့်လည်းရ", "Branch · Optional"))}</label><input type="text" id="admp-b-branch" class="studio-input text-xs" placeholder="Yangon Main"></div>
+                    <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အကောင့်ပိုင်ရှင် အမည်", "Account Holder Name"))}</label><input type="text" id="admp-b-name" class="studio-input text-xs" placeholder="${escapeHtml(_admL("ဦး / ဒေါ် …", "Holder name"))}"></div>
+                    <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ဘဏ်ခွဲ · မထည့်လည်းရ", "Branch · Optional"))}</label><input type="text" id="admp-b-branch" class="studio-input text-xs" placeholder="${escapeHtml(_admL("ရန်ကုန် ပင်မဘဏ်ခွဲ", "Yangon Main"))}"></div>
                     <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("မှတ်ချက် · မထည့်လည်းရ", "Payment Note · Optional"))}</label><input type="text" id="admp-b-note" class="studio-input text-xs" placeholder="${escapeHtml(_admL("ဥပမာ - ငွေလွှဲမှတ်ချက်တွင် Telegram ID ထည့်ပါ", "e.g. Put Telegram ID in remark"))}"></div>
                     <details class="adm-bank-adv" id="admp-bank-adv">
                         <summary class="adm-bank-adv-sum">${escapeHtml(t("adm_bank_adv_toggle"))}</summary>
@@ -2969,22 +3285,23 @@ function mountSettingsAuxUi() {
     }
 
     const npWrap = document.getElementById("admp-new-plan-wrap");
-    if (npWrap && !document.getElementById("admp-np-toggle")) {
+    if (npWrap && (!document.getElementById("admp-np-toggle") || npWrap.dataset?.mountedLang !== curLangKey)) {
+        if (npWrap.dataset) npWrap.dataset.mountedLang = curLangKey;
         npWrap.innerHTML = `
             <div class="admp-between">
-                <strong class="text-xs">➕ ${escapeHtml(_admL("ပရိုမို / Package အသစ် ဖန်တီးရန်", "Create New Promo Plan"))}</strong>
-                <button type="button" class="mini-chip" id="admp-np-toggle">▾</button>
+                <strong class="text-xs">➕ ${escapeHtml(_admL("ပရိုမို / ပက်ကေ့ချ် အသစ် ဖန်တီးရန်", "Create New Promo Plan"))}</strong>
+                <button type="button" class="mini-chip" id="admp-np-toggle" aria-label="${escapeHtml(_admL("ဖွင့်/ပိတ်မည်", "Toggle"))}">▾</button>
             </div>
             <div id="admp-np-body" class="hidden admp-stack mt-2">
-                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("Package ကုဒ် · အင်္ဂလိပ်စာလုံးအသေး", "Plan Code"))}</label><input type="text" id="admp-np-code" class="studio-input text-xs" placeholder="promo_newyear"></div>
-                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("Package အမည်", "Plan Name"))}</label><input type="text" id="admp-np-name" class="studio-input text-xs" placeholder="New Year Combo"></div>
-                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အမျိုးအစား", "Category"))}</label><select id="admp-np-cat" class="studio-input text-xs"><option value="combo">Combo</option><option value="voice">Voice Clone</option><option value="recap">Recap Credits</option></select></div>
+                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ပက်ကေ့ချ် ကုဒ်", "Plan Code"))}</label><input type="text" id="admp-np-code" class="studio-input text-xs" placeholder="promo_newyear"></div>
+                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ပက်ကေ့ချ် အမည်", "Plan Name"))}</label><input type="text" id="admp-np-name" class="studio-input text-xs" placeholder="${escapeHtml(_admL("နှစ်သစ် ပရိုမို", "New Year Combo"))}"></div>
+                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အမျိုးအစား", "Category"))}</label><select id="admp-np-cat" class="studio-input text-xs"><option value="combo">${escapeHtml(_admL("ပေါင်းစပ်", "Combo"))}</option><option value="voice">${escapeHtml(_admL("အသံ", "Voice Clone"))}</option><option value="recap">${escapeHtml(_admL("ဗီဒီယို Credit", "Recap Credits"))}</option></select></div>
                 <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ဈေးနှုန်း · MMK", "Price · MMK"))}</label><input type="number" id="admp-np-price" class="studio-input text-xs" placeholder="15000"></div>
-                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("Voice မိနစ်", "Voice Minutes"))}</label><input type="number" id="admp-np-mins" class="studio-input text-xs" value="0"></div>
-                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("Recap Credit", "Recap Credits"))}</label><input type="number" id="admp-np-rc" class="studio-input text-xs" value="0"></div>
+                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("အသံ မိနစ်", "Voice Minutes"))}</label><input type="number" id="admp-np-mins" class="studio-input text-xs" value="0"></div>
+                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("Credit", "Recap Credits"))}</label><input type="number" id="admp-np-rc" class="studio-input text-xs" value="0"></div>
                 <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("သက်တမ်း · ရက်", "Validity · Days"))}</label><input type="number" id="admp-np-days" class="studio-input text-xs" value="30"></div>
-                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("တံဆိပ် · မထည့်လည်းရ", "Badge · Optional"))}</label><input type="text" id="admp-np-badge" class="studio-input text-xs" placeholder="Promo 🔥"></div>
-                <button type="button" class="btn gold-btn" style="width:100%" id="admp-np-save">➕ ${escapeHtml(_admL("Package အသစ် ထုတ်ဝေမည်", "Publish New Plan"))}</button>
+                <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("တံဆိပ် · မထည့်လည်းရ", "Badge · Optional"))}</label><input type="text" id="admp-np-badge" class="studio-input text-xs" placeholder="${escapeHtml(_admL("အထူး 🔥", "Promo 🔥"))}"></div>
+                <button type="button" class="btn gold-btn" style="width:100%" id="admp-np-save">➕ ${escapeHtml(_admL("ပက်ကေ့ချ် အသစ် ထုတ်ဝေမည်", "Publish New Plan"))}</button>
             </div>`;
         document.getElementById("admp-np-toggle").onclick = () => document.getElementById("admp-np-body").classList.toggle("hidden");
         document.getElementById("admp-np-save").onclick = () => {
@@ -3044,13 +3361,7 @@ function mountSettingsAuxUi() {
             timer = setTimeout(() => loadAdminAudit(false), 350);
         });
     }
-    const uSearch = document.getElementById("adm-user-search-q");
-    if (uSearch && !uSearch.dataset.admBound) {
-        uSearch.dataset.admBound = "1";
-        uSearch.addEventListener("keydown", (e) => {
-            if (e.key === "Enter") loadAdminUsersRecent(false);
-        });
-    }
+    _bindAdminTabA11yAndSearch();
 }
 
 function openBankForm(acc) {
@@ -3271,13 +3582,51 @@ function triggerQrUpload(accId, btnEl) {
 }
 window.triggerQrUpload = triggerQrUpload;
 // ── Pricing, Analytics, Orders & Refunds ─────────────────────────────
+function _captureUnsavedPricingDrafts(excludeCode = "") {
+    const drafts = {};
+    const plans = Array.isArray(window._lastAdminPricingPlans) ? window._lastAdminPricingPlans : [];
+    for (const p of plans) {
+        const c = String(p.code || "");
+        if (!c || c === excludeCode) continue;
+        const pEl = document.getElementById("adm-price-" + c);
+        const mEl = document.getElementById("adm-min-" + c);
+        const crEl = document.getElementById("adm-cr-" + c);
+        const vdEl = document.getElementById("adm-vdays-" + c);
+        const actEl = document.getElementById("adm-act-" + c);
+        if (!pEl && !mEl && !crEl && !vdEl && !actEl) continue;
+        const d = {};
+        if (pEl && String(pEl.value) !== String(p.price_mmk ?? "")) d.price = pEl.value;
+        if (mEl && String(mEl.value) !== String(p.minutes ?? 0)) d.minutes = mEl.value;
+        if (crEl && String(crEl.value) !== String(p.recap_credits ?? 0)) d.recap_credits = crEl.value;
+        if (vdEl && String(vdEl.value) !== String(p.validity_days ?? 30)) d.validity_days = vdEl.value;
+        if (actEl && !!actEl.checked !== !!p.is_active) d.is_active = !!actEl.checked;
+        if (Object.keys(d).length) drafts[c] = d;
+    }
+    return drafts;
+}
+
+function _restoreUnsavedPricingDrafts(drafts) {
+    if (!drafts) return;
+    for (const [c, d] of Object.entries(drafts)) {
+        if ("price" in d) { const el = document.getElementById("adm-price-" + c); if (el) el.value = d.price; }
+        if ("minutes" in d) { const el = document.getElementById("adm-min-" + c); if (el) el.value = d.minutes; }
+        if ("recap_credits" in d) { const el = document.getElementById("adm-cr-" + c); if (el) el.value = d.recap_credits; }
+        if ("validity_days" in d) { const el = document.getElementById("adm-vdays-" + c); if (el) el.value = d.validity_days; }
+        if ("is_active" in d) { const el = document.getElementById("adm-act-" + c); if (el) el.checked = !!d.is_active; }
+    }
+}
+
 let _admPricingFilter = "all";
 function filterAdminPricing(cat) {
+    const drafts = _captureUnsavedPricingDrafts("");
     _admPricingFilter = cat || "all";
     document.querySelectorAll("#adm-pricing-cat-btns [data-pcat]").forEach(b => {
         b.classList.toggle("active", b.getAttribute("data-pcat") === _admPricingFilter);
     });
-    if (Array.isArray(window._lastAdminPricingPlans)) renderAdminPricingList(window._lastAdminPricingPlans);
+    if (Array.isArray(window._lastAdminPricingPlans)) {
+        renderAdminPricingList(window._lastAdminPricingPlans);
+        _restoreUnsavedPricingDrafts(drafts);
+    }
 }
 window.filterAdminPricing = filterAdminPricing;
 
@@ -3371,13 +3720,15 @@ async function adminSavePrice(code, btnEl) {
     const is_active = !!(document.getElementById("adm-act-" + code)?.checked);
     showStudioConfirm(tf("admin_confirm_price", { code, price: price.toLocaleString() }), async () => {
         haptic("medium");
+        const siblingDrafts = _captureUnsavedPricingDrafts(code);
         const r = await _admMutate(`/api/admin/pricing/${encodeURIComponent(code)}`, {
             method: "POST",
             body: { price_mmk: price, minutes, recap_credits, validity_days, is_active },
         }, btnEl);
         if (!r.ok) return;
         showStudioToast(r.data.message, "success");
-        loadAdminPricing();
+        await loadAdminPricing();
+        _restoreUnsavedPricingDrafts(siblingDrafts);
         if (typeof refreshPlanPrices === "function") refreshPlanPrices();
     });
 }
@@ -3398,12 +3749,14 @@ function openAdminPricingShortcut() {
 window.openAdminPricingShortcut = openAdminPricingShortcut;
 
 async function loadAdminAnalytics(days = 30) {
+    window._admAnalyticsDays = Number(days);
     window._admAnalyticsLoadedAt = Date.now();
     document.querySelectorAll("#adm-analytics-window-btns [data-days]").forEach(b => {
         b.classList.toggle("active", Number(b.getAttribute("data-days")) === Number(days));
     });
     const body = document.getElementById("adm-analytics-body");
     if (!body || !state.user?.is_admin) return;
+    // Route all MMK amounts through admFmtMmk()
     try {
         const res = await fetchWithTimeout(`/api/admin/analytics?days=${encodeURIComponent(days)}`, { headers: getAuthHeaders() });
         if (!res.ok) { admStateError(body, `loadAdminAnalytics(${days})`); return; }
@@ -3411,23 +3764,25 @@ async function loadAdminAnalytics(days = 30) {
         const rev = d.revenue || {}, usg = d.usage || {}, c = d.costs || {}, tel = c.telemetry_summary || {}, exp = d.expiration || {};
         const top = rev.top_package;
         const topPkgsHtml = (rev.package_sales || []).slice(0, 4).map(p =>
-            `<div class="adm-cost-row"><span>${escapeHtml(p.name)} (${p.orders}x)</span><b>${(p.revenue_mmk || 0).toLocaleString()} MMK</b></div>`
+            `<div class="adm-cost-row"><span>${escapeHtml(p.name)} × ${p.orders}</span><b>${escapeHtml(admFmtMmk(p.revenue_mmk || 0))}</b></div>`
         ).join("");
+        const avgJobMmk = c.avg_cost_job_mmk ?? c.avg_cost_per_job_mmk ?? 0;
+        const tokTotal = (tel.gemini_input_tokens || 0) + (tel.gemini_output_tokens || 0);
         body.innerHTML = `
             <div class="adm-analytics-grid">
-                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_profit_lbl"))}</span><span class="stat-num ${(c.estimated_gross_profit_mmk || 0) >= 0 ? "text-green" : "text-danger"}">${(c.estimated_gross_profit_mmk || 0).toLocaleString()} MMK</span></div>
-                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_cost_lbl"))}</span><span class="stat-num">$${(c.total_cost_usd || 0).toFixed(2)} (${(c.total_cost_mmk || 0).toLocaleString()} MMK)</span></div>
-                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_arpu_lbl"))}</span><span class="stat-num" style="font-size:13px;">${(c.arpu_mmk || 0).toLocaleString()} / ${(c.avg_cost_job_mmk ?? c.avg_cost_per_job_mmk ?? 0).toLocaleString()} MMK</span></div>
+                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_profit_lbl"))}</span><span class="stat-num ${(c.estimated_gross_profit_mmk || 0) >= 0 ? "text-green" : "text-danger"}">${escapeHtml(admFmtMmk(c.estimated_gross_profit_mmk || 0))}</span></div>
+                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_cost_lbl"))}</span><span class="stat-num">$${(c.total_cost_usd || 0).toFixed(2)} · ${escapeHtml(admFmtMmk(c.total_cost_mmk || 0))}</span></div>
+                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_arpu_lbl"))}</span><span class="stat-num" style="font-size:13px;">${escapeHtml(admFmtMmk(c.arpu_mmk || 0))} / ${escapeHtml(admFmtMmk(avgJobMmk))}</span></div>
             </div>
-            <div class="mt-2 text-xs text-muted">Jobs: ${usg.total_jobs || 0} (✓${usg.success_jobs || 0} / ✗${usg.failed_jobs || 0}) • ${admFmtCredits(usg.total_recap_credits_consumed || 0)} Cr, ${admFmtCredits(usg.total_voice_minutes_consumed || 0)}m • Refunds: ${admFmtCredits(usg.refunded_recap_credits || 0)} Cr</div>
-            <div class="adm-cost-row mt-2"><span>${escapeHtml(t("adm_exp_lbl"))} (≤7d: <b>${exp.expiring_7d_count || 0}</b> lots)</span><b>-${admFmtCredits(exp.expired_recap_credits || 0)} Cr · -${admFmtCredits(exp.expired_voice_minutes || 0)}m</b></div>
+            <div class="mt-2 text-xs text-muted">${escapeHtml(_admL("အလုပ်စုစုပေါင်း", "Jobs"))}: ${usg.total_jobs || 0} (✓${usg.success_jobs || 0} / ✗${usg.failed_jobs || 0}) • ${admFmtCredits(usg.total_recap_credits_consumed || 0)} Credit, ${admFmtSecs(Number(usg.total_voice_minutes_consumed || 0) * 60)} • ${escapeHtml(_admL("ပြန်အမ်း", "Refunds"))}: ${admFmtCredits(usg.refunded_recap_credits || 0)} Credit</div>
+            <div class="adm-cost-row mt-2"><span>${escapeHtml(t("adm_exp_lbl"))} · ${escapeHtml(_admL("၇ ရက်အတွင်း", "≤7d"))}: <b>${exp.expiring_7d_count || 0}</b></span><b>-${admFmtCredits(exp.expired_recap_credits || 0)} Credit · -${admFmtSecs(Number(exp.expired_voice_minutes || 0) * 60)}</b></div>
             ${top ? `<div class="mt-2"><div class="text-xs font-bold">${escapeHtml(t("adm_top_pkg_lbl"))}</div>${topPkgsHtml}</div>` : ""}
             <div class="mt-2">
                 <div class="text-xs font-bold">${escapeHtml(t("adm_infra_lbl"))}</div>
-                <div class="adm-cost-row"><span>Gemini Text (${(tel.gemini_input_tokens || 0) + (tel.gemini_output_tokens || 0)} tok)</span><b>$${(c.gemini_text_usd || 0).toFixed(2)}</b></div>
-                <div class="adm-cost-row"><span>Gemini TTS</span><b>$${(c.gemini_tts_usd || 0).toFixed(2)}</b></div>
-                <div class="adm-cost-row"><span>GPU / VoxCPM (${Math.round(tel.gpu_runtime_seconds || 0)}s)</span><b>$${(c.gpu_usd || 0).toFixed(2)}</b></div>
-                <div class="adm-cost-row"><span>Storage (${(tel.storage_gb || 0).toFixed(2)} GB) + BW</span><b>$${((c.storage_usd || 0) + (c.bandwidth_usd || 0)).toFixed(2)}</b></div>
+                <div class="adm-cost-row"><span>Gemini · ${tokTotal.toLocaleString()} ${escapeHtml(_admL("တိုကင်", "tokens"))}</span><b>$${(c.gemini_text_usd || 0).toFixed(2)}</b></div>
+                <div class="adm-cost-row"><span>Gemini ${escapeHtml(_admL("အသံ", "TTS"))}</span><b>$${(c.gemini_tts_usd || 0).toFixed(2)}</b></div>
+                <div class="adm-cost-row"><span>VoxCPM · ${escapeHtml(admFmtSecs(tel.gpu_runtime_seconds || 0))}</span><b>$${(c.gpu_usd || 0).toFixed(2)}</b></div>
+                <div class="adm-cost-row"><span>${escapeHtml(_admL("သိုလှောင်မှု", "Storage"))} · ${(tel.storage_gb || 0).toFixed(2)} GB</span><b>$${((c.storage_usd || 0) + (c.bandwidth_usd || 0)).toFixed(2)}</b></div>
             </div>`;
     } catch (e) { admStateError(body, `loadAdminAnalytics(${days})`); }
 }
@@ -3442,8 +3797,8 @@ async function loadAdminRefunds() {
         const rows = d.refunds || [];
         el.innerHTML = rows.length ? rows.slice(0, 20).map(rf => `
             <div class="vcp-tx-row">
-                <div><b>User ${rf.user_id}</b> • ${escapeHtml(rf.reference_id || "")}<br><span class="text-xs text-muted">${escapeHtml(rf.note || "")} • ${admFmtDate(rf.created_at)}</span></div>
-                <b>+${admFmtCredits(rf.recap_credits_refunded)} Cr · +${admFmtCredits(rf.voice_minutes_refunded)}m</b>
+                <div><b>${escapeHtml(_admL("အသုံးပြုသူ", "User"))} ${rf.user_id}</b> • ${escapeHtml(rf.reference_id || "")}<br><span class="text-xs text-muted">${escapeHtml(rf.note || "")} • ${admFmtDate(rf.created_at)}</span></div>
+                <b>+${admFmtCredits(rf.recap_credits_refunded)} Credit · +${admFmtSecs(Number(rf.voice_minutes_refunded || 0) * 60)}</b>
             </div>`).join("") : `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
     } catch (e) { admStateError(el, "loadAdminRefunds()"); }
 }
@@ -3458,10 +3813,14 @@ async function adminManualRefundJob(jobIdArg, btnEl) {
             body: { reason: "Admin console manual refund" },
         }, btnEl);
         if (!r.ok) return;
-        showStudioToast(r.data.message || "Refunded", "success");
-        loadAdminRefunds();
+        showStudioToast(r.data.message || _admL("ပြန်အမ်းပြီးပါပြီ", "Refunded"), "success");
+        if (document.getElementById("adm-refunds-details")?.open) {
+            loadAdminRefunds();
+        }
         loadAdminQueue(true);
-        loadAdminAnalytics(30);
+        if (document.getElementById("adm-analytics-card")?.open) {
+            loadAdminAnalytics(window._admAnalyticsDays ?? 30);
+        }
     });
 }
 window.adminManualRefundJob = adminManualRefundJob;
@@ -3479,7 +3838,72 @@ const ADMIN_TUTORIAL_LINK_FIELDS = [
     ["adm-tut-support-link", "tutorial_support_link"],
 ];
 
-// Batch BY: admin-settings edit-clobber protection. loadAdminSettings()
+const ADMIN_SETTINGS_KEY_TO_IDS = {
+    tutorial_video_link: ["adm-set-tutorial-link"],
+    tutorial_voice_enabled: ["adm-tut-voice-enabled"],
+    tutorial_voice_title: ["adm-tut-voice-title"],
+    tutorial_voice_link: ["adm-tut-voice-link"],
+    tutorial_recap_enabled: ["adm-tut-recap-enabled"],
+    tutorial_recap_link: ["adm-tut-recap-link"],
+    recap_demo_asset: ["adm-recap-demo-asset"],
+    maintenance_mode: ["adm-set-maintenance"],
+    maintenance_note: ["adm-set-maintenance-note"],
+    group_ai_admin_enabled: ["adm-group-ai-master-toggle"],
+    group_ai_user_cooldown_seconds: ["adm-set-group-ai-cooldown"],
+    group_ai_hourly_budget: ["adm-set-group-ai-hourly"],
+    group_ai_daily_budget: ["adm-set-group-ai-daily"],
+    group_ai_moderation_enabled: ["adm-group-ai-moderation-toggle"],
+    group_ai_moderation_confidence_threshold: ["adm-group-ai-mod-threshold"],
+    group_ai_moderation_mute_duration_strike2_seconds: ["adm-group-ai-mute-s2"],
+    group_ai_moderation_mute_duration_strike3_seconds: ["adm-group-ai-mute-s3"],
+    group_ai_moderation_whitelist: ["adm-group-ai-whitelist"],
+    group_ai_voice_enabled: ["adm-group-ai-voice-toggle"],
+    group_ai_voice_daily_cap: ["adm-group-ai-voice-cap"],
+    private_ai_enabled: ["adm-set-private-ai"],
+    private_ai_user_cooldown_seconds: ["adm-set-private-ai-cooldown"],
+    private_ai_hourly_budget: ["adm-set-private-ai-hourly"],
+    private_ai_daily_budget: ["adm-set-private-ai-daily"],
+    character_limit_free: ["adm-set-char-limit-free"],
+    character_limit_purchased: ["adm-set-char-limit-purchased"],
+    free_daily_allowance_seconds: ["adm-set-free-allowance"],
+    free_gemini_taste_minutes: ["adm-set-free-gemini-taste"],
+    paid_gemini_taste_minutes: ["adm-set-paid-gemini-taste"],
+    free_gemini_daily_budget_requests: ["adm-set-free-gemini-budget"],
+    recap_free_max_duration_seconds: ["adm-set-recap-free-max"],
+    recap_max_duration_seconds: ["adm-set-recap-max"],
+    tts_daily_limit_minutes_free: ["adm-set-tts-daily-free"],
+    tts_daily_limit_minutes_paid: ["adm-set-tts-daily-paid"],
+    voxcpm_timeout: ["adm-set-voxcpm-timeout"],
+    required_channel_id: ["adm-set-required-channel-id"],
+    required_group_id: ["adm-set-required-group-id"],
+    channel_invite_link: ["adm-set-channel-invite-link"],
+    group_invite_link: ["adm-set-group-invite-link"],
+    watermark_free_enabled: ["adm-wm-free-enabled"],
+    watermark_paid_enabled: ["adm-wm-paid-enabled"],
+    watermark_style: ["adm-wm-style"],
+    watermark_position: ["adm-wm-position"],
+    watermark_opacity: ["adm-wm-opacity"],
+    watermark_size: ["adm-wm-size"],
+    recap_worker_concurrency: ["admp-rt-conc"],
+    recap_stale_job_timeout_seconds: ["admp-rt-timeout"],
+    ai_prompt_profile: ["admp-rt-profile"],
+    usd_to_mmk_rate: ["admp-rt-fx"],
+    gemini_primary_model: ["adm-gemini-primary", "adm-gemini-primary-custom"],
+    gemini_fallback_1: ["adm-gemini-fb1", "adm-gemini-fb1-custom"],
+    gemini_fallback_2: ["adm-gemini-fb2", "adm-gemini-fb2-custom"],
+    gemini_fallback_3: ["adm-gemini-fb3", "adm-gemini-fb3-custom"],
+    groq_whisper_model: ["adm-groq-whisper-model"],
+    gemini_tts_primary_model: ["adm-tts-primary", "adm-tts-primary-custom"],
+    gemini_tts_fallback_1: ["adm-tts-fb1", "adm-tts-fb1-custom"],
+    gemini_tts_lite_model: ["adm-tts-lite", "adm-tts-lite-custom"],
+    gemini_tts_fallback_2: ["adm-tts-fb2", "adm-tts-fb2-custom"],
+};
+for (const [elId, settingKey] of ADMIN_TUTORIAL_LINK_FIELDS) {
+    ADMIN_SETTINGS_KEY_TO_IDS[settingKey] = [elId];
+}
+const ADMIN_SETTINGS_TRACKED_IDS = new Set(Object.values(ADMIN_SETTINGS_KEY_TO_IDS).flat());
+
+// Batch BY + Round 4B Part 1 (F-07): dirty tracking scoped strictly to ADMIN_SETTINGS_KEY_TO_IDS
 const adminSettingsDirty = new Set();
 let _adminSettingsDirtyBound = false;
 let _adminSettingsSavedSnapshot = {};
@@ -3488,12 +3912,13 @@ function _snapshotAdminSettingsValues() {
     const pane = document.getElementById("adm-screen-settings");
     if (!pane) return;
     const snap = {};
-    pane.querySelectorAll("input, select, textarea").forEach(el => {
-        if (!el.id || el.closest("#adm-settings-save-bar")) return;
+    ADMIN_SETTINGS_TRACKED_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (!el || (el.closest && el.closest("#adm-settings-save-bar"))) return;
         if (el.type === "checkbox" || el.type === "radio") {
-            snap[el.id] = el.checked;
+            snap[id] = el.checked;
         } else {
-            snap[el.id] = el.value;
+            snap[id] = el.value;
         }
     });
     _adminSettingsSavedSnapshot = snap;
@@ -3502,11 +3927,11 @@ function _snapshotAdminSettingsValues() {
 function _checkAdminSettingsDirty() {
     const pane = document.getElementById("adm-screen-settings");
     if (!pane || !Object.keys(_adminSettingsSavedSnapshot).length) return false;
-    const els = pane.querySelectorAll("input, select, textarea");
-    for (const el of els) {
-        if (!el.id || el.closest("#adm-settings-save-bar")) continue;
-        if (!(el.id in _adminSettingsSavedSnapshot)) continue;
-        const saved = _adminSettingsSavedSnapshot[el.id];
+    for (const id of ADMIN_SETTINGS_TRACKED_IDS) {
+        if (!(id in _adminSettingsSavedSnapshot)) continue;
+        const el = document.getElementById(id);
+        if (!el || (el.closest && el.closest("#adm-settings-save-bar"))) continue;
+        const saved = _adminSettingsSavedSnapshot[id];
         if (el.type === "checkbox" || el.type === "radio") {
             if (el.checked !== saved) return true;
         } else {
@@ -3533,9 +3958,11 @@ function _bindAdminSettingsDirtyTracking() {
     if (!pane) return;
     _adminSettingsDirtyBound = true;
     const mark = (e) => {
-        if (e.target && e.target.id && !e.target.closest("#adm-settings-save-bar")) {
-            adminSettingsDirty.add(e.target.id);
+        const targetId = e && e.target && e.target.id ? e.target.id : "";
+        if (!targetId || !ADMIN_SETTINGS_TRACKED_IDS.has(targetId) || (e.target.closest && e.target.closest("#adm-settings-save-bar"))) {
+            return;
         }
+        adminSettingsDirty.add(targetId);
         updateAdminSettingsSaveBar();
     };
     pane.addEventListener("input", mark);
@@ -3938,69 +4365,7 @@ async function saveAdminSettings() {
         gemini_tts_lite_model: getSelectOrCustom("adm-tts-lite", "adm-tts-lite-custom", "gemini-3.8-flash-lite-tts"),
         gemini_tts_fallback_2: getSelectOrCustom("adm-tts-fb2", "adm-tts-fb2-custom", ""),
     };
-    const keyToIds = {
-        tutorial_video_link: ["adm-set-tutorial-link"],
-        tutorial_voice_enabled: ["adm-tut-voice-enabled"],
-        tutorial_voice_title: ["adm-tut-voice-title"],
-        tutorial_voice_link: ["adm-tut-voice-link"],
-        tutorial_recap_enabled: ["adm-tut-recap-enabled"],
-        tutorial_recap_link: ["adm-tut-recap-link"],
-        recap_demo_asset: ["adm-recap-demo-asset"],
-        maintenance_mode: ["adm-set-maintenance"],
-        maintenance_note: ["adm-set-maintenance-note"],
-        group_ai_admin_enabled: ["adm-group-ai-master-toggle"],
-        group_ai_user_cooldown_seconds: ["adm-set-group-ai-cooldown"],
-        group_ai_hourly_budget: ["adm-set-group-ai-hourly"],
-        group_ai_daily_budget: ["adm-set-group-ai-daily"],
-        group_ai_moderation_enabled: ["adm-group-ai-moderation-toggle"],
-        group_ai_moderation_confidence_threshold: ["adm-group-ai-mod-threshold"],
-        group_ai_moderation_mute_duration_strike2_seconds: ["adm-group-ai-mute-s2"],
-        group_ai_moderation_mute_duration_strike3_seconds: ["adm-group-ai-mute-s3"],
-        group_ai_moderation_whitelist: ["adm-group-ai-whitelist"],
-        group_ai_voice_enabled: ["adm-group-ai-voice-toggle"],
-        group_ai_voice_daily_cap: ["adm-group-ai-voice-cap"],
-        private_ai_enabled: ["adm-set-private-ai"],
-        private_ai_user_cooldown_seconds: ["adm-set-private-ai-cooldown"],
-        private_ai_hourly_budget: ["adm-set-private-ai-hourly"],
-        private_ai_daily_budget: ["adm-set-private-ai-daily"],
-        character_limit_free: ["adm-set-char-limit-free"],
-        character_limit_purchased: ["adm-set-char-limit-purchased"],
-        free_daily_allowance_seconds: ["adm-set-free-allowance"],
-        free_gemini_taste_minutes: ["adm-set-free-gemini-taste"],
-        paid_gemini_taste_minutes: ["adm-set-paid-gemini-taste"],
-        free_gemini_daily_budget_requests: ["adm-set-free-gemini-budget"],
-        recap_free_max_duration_seconds: ["adm-set-recap-free-max"],
-        recap_max_duration_seconds: ["adm-set-recap-max"],
-        tts_daily_limit_minutes_free: ["adm-set-tts-daily-free"],
-        tts_daily_limit_minutes_paid: ["adm-set-tts-daily-paid"],
-        voxcpm_timeout: ["adm-set-voxcpm-timeout"],
-        required_channel_id: ["adm-set-required-channel-id"],
-        required_group_id: ["adm-set-required-group-id"],
-        channel_invite_link: ["adm-set-channel-invite-link"],
-        group_invite_link: ["adm-set-group-invite-link"],
-        watermark_free_enabled: ["adm-wm-free-enabled"],
-        watermark_paid_enabled: ["adm-wm-paid-enabled"],
-        watermark_style: ["adm-wm-style"],
-        watermark_position: ["adm-wm-position"],
-        watermark_opacity: ["adm-wm-opacity"],
-        watermark_size: ["adm-wm-size"],
-        recap_worker_concurrency: ["admp-rt-conc"],
-        recap_stale_job_timeout_seconds: ["admp-rt-timeout"],
-        ai_prompt_profile: ["admp-rt-profile"],
-        usd_to_mmk_rate: ["admp-rt-fx"],
-        gemini_primary_model: ["adm-gemini-primary", "adm-gemini-primary-custom"],
-        gemini_fallback_1: ["adm-gemini-fb1", "adm-gemini-fb1-custom"],
-        gemini_fallback_2: ["adm-gemini-fb2", "adm-gemini-fb2-custom"],
-        gemini_fallback_3: ["adm-gemini-fb3", "adm-gemini-fb3-custom"],
-        groq_whisper_model: ["adm-groq-whisper-model"],
-        gemini_tts_primary_model: ["adm-tts-primary", "adm-tts-primary-custom"],
-        gemini_tts_fallback_1: ["adm-tts-fb1", "adm-tts-fb1-custom"],
-        gemini_tts_lite_model: ["adm-tts-lite", "adm-tts-lite-custom"],
-        gemini_tts_fallback_2: ["adm-tts-fb2", "adm-tts-fb2-custom"],
-    };
-    for (const [elId, settingKey] of ADMIN_TUTORIAL_LINK_FIELDS) {
-        keyToIds[settingKey] = [elId];
-    }
+    const keyToIds = ADMIN_SETTINGS_KEY_TO_IDS;
 
     const hasSnapshot = Object.keys(_adminSettingsSavedSnapshot).length > 0;
     const payload = {};
@@ -4213,57 +4578,60 @@ async function loadAdminGroupAiConsole(force = false) {
             if (actions.length === 0) {
                 recentEl.innerHTML = `<p class="text-muted text-xs p-2">${escapeHtml(t("adm_group_ai_no_actions"))}</p>`;
             } else {
-                let html = '<div class="table-responsive"><table class="table-glass text-xs w-full">';
-                html += `<thead><tr>
-                    <th>${escapeHtml(t("adm_group_ai_col_user"))}</th>
-                    <th>${escapeHtml(t("adm_group_ai_col_category"))}</th>
-                    <th>${escapeHtml(t("adm_group_ai_col_action"))}</th>
-                    <th>${escapeHtml(t("adm_group_ai_col_time"))}</th>
-                </tr></thead><tbody>`;
                 const _fmtManualDur = (sec) => {
                     const n = Number(sec);
                     if (!Number.isFinite(n) || n <= 0) return "";
-                    if (n % 86400 === 0) return `${n / 86400}d`;
-                    if (n % 3600 === 0) return `${n / 3600}h`;
+                    if (n % 86400 === 0) return `${n / 86400} ${_admL("ရက်", "d")}`;
+                    if (n % 3600 === 0) return `${n / 3600} ${_admL("နာရီ", "h")}`;
                     if (n % 60 === 0) {
                         const h = Math.floor(n / 3600);
                         const m = Math.floor((n % 3600) / 60);
-                        return h ? `${h}h${m}m` : `${m}m`;
+                        return h ? `${h} ${_admL("နာရီ", "h")} ${m} ${_admL("မိနစ်", "m")}` : `${m} ${_admL("မိနစ်", "m")}`;
                     }
-                    return `${n}s`;
+                    return admFmtSecs(n);
                 };
-                for (const act of actions) {
+                const catLabelMap = {
+                    manual: _admL("စီမံသူ ဆောင်ရွက်ချက်", "Manual"),
+                    selling: _admL("အရောင်းအဝယ်", "Selling"),
+                    bashing: _admL("တိုက်ခိုက်မှု", "Bashing"),
+                    harm: _admL("ထိခိုက်စေမှု", "Harm"),
+                    spam: _admL("စပမ်း", "Spam"),
+                };
+                const cardsHtml = actions.map(act => {
                     const isManual = act.category === "manual" || String(act.action || "").startsWith("manual_");
                     const durLabel = _fmtManualDur(act.duration_seconds);
                     const actionBadge = act.action === "warn"
-                        ? '<span class="vcp-badge vcp-badge-info">Strike 1 (warn)</span>'
+                        ? `<span class="vcp-badge vcp-badge-info">${escapeHtml(_admL("သတိပေးချက် · ပထမအကြိမ်", "Strike 1 (warn)"))}</span>`
                         : act.action === "mute_1h"
-                        ? '<span class="vcp-badge vcp-badge-warning">Strike 2 (mute 1h)</span>'
+                        ? `<span class="vcp-badge vcp-badge-warning">${escapeHtml(_admL("၁ နာရီ စာပိတ် · ဒုတိယအကြိမ်", "Strike 2 (mute 1h)"))}</span>`
                         : act.action === "mute_24h"
-                        ? '<span class="vcp-badge vcp-badge-danger">Strike 3 (mute 24h)</span>'
+                        ? `<span class="vcp-badge vcp-badge-danger">${escapeHtml(_admL("၂၄ နာရီ စာပိတ် · တတိယအကြိမ်", "Strike 3 (mute 24h)"))}</span>`
                         : act.action === "manual_mute"
-                        ? `<span class="vcp-badge vcp-badge-warning">Manual Mute${durLabel ? ` (${escapeHtml(durLabel)})` : ""}</span>`
+                        ? `<span class="vcp-badge vcp-badge-warning">${escapeHtml(_admL("စီမံသူ စာပိတ်", "Manual Mute"))}${durLabel ? ` · ${escapeHtml(durLabel)}` : ""}</span>`
                         : act.action === "manual_unmute"
-                        ? '<span class="vcp-badge vcp-badge-info">Manual Unmute</span>'
+                        ? `<span class="vcp-badge vcp-badge-info">${escapeHtml(_admL("စီမံသူ စာပြန်ဖွင့်", "Manual Unmute"))}</span>`
                         : act.action === "manual_ban"
-                        ? '<span class="vcp-badge vcp-badge-danger">Manual Ban</span>'
+                        ? `<span class="vcp-badge vcp-badge-danger">${escapeHtml(_admL("စီမံသူ အပြီးပိတ်", "Manual Ban"))}</span>`
                         : act.action === "manual_unban"
-                        ? '<span class="vcp-badge vcp-badge-info">Manual Unban</span>'
+                        ? `<span class="vcp-badge vcp-badge-info">${escapeHtml(_admL("စီမံသူ ပြန်ဖွင့်", "Manual Unban"))}</span>`
                         : `<span class="vcp-badge">${escapeHtml(act.action)}</span>`;
-                    const banBadge = (!isManual && act.banned) ? ' <span class="vcp-badge vcp-badge-danger">BANNED</span>' : "";
+                    const banBadge = (!isManual && act.banned)
+                        ? ` <span class="vcp-badge vcp-badge-danger">${escapeHtml(_admL("ပိတ်ထား", "BANNED"))}</span>`
+                        : "";
                     const actorMeta = (isManual && act.admin_id)
-                        ? ` <span class="text-muted">Admin ${escapeHtml(String(act.admin_id))}</span>`
+                        ? ` · <span class="text-muted">${escapeHtml(_admL("စီမံသူ", "Admin"))} ${escapeHtml(String(act.admin_id))}</span>`
                         : "";
                     const timeStr = formatIsoTime(act.created_at);
-                    html += `<tr>
-                        <td><code>${escapeHtml(String(act.user_id))}</code></td>
-                        <td>${escapeHtml(act.category)}</td>
-                        <td>${actionBadge}${banBadge}${actorMeta}</td>
-                        <td class="text-muted">${escapeHtml(timeStr)}</td>
-                    </tr>`;
-                }
-                html += "</tbody></table></div>";
-                recentEl.innerHTML = html;
+                    const catDisp = catLabelMap[act.category] || String(act.category || "—");
+                    return `<div class="admp-card-item adm-gai-action-card">
+                        <div class="admp-between">
+                            <div><a href="javascript:void(0)" onclick="admFillUser(${parseInt(act.user_id, 10) || 0})" style="color:#d4af37;font-weight:700">ID ${escapeHtml(String(act.user_id))}</a> · <span class="text-muted">${escapeHtml(catDisp)}</span></div>
+                            <span class="text-muted">${escapeHtml(timeStr)}</span>
+                        </div>
+                        <div class="admp-row mt-1">${actionBadge}${banBadge}${actorMeta}</div>
+                    </div>`;
+                }).join("");
+                recentEl.innerHTML = `<div class="adm-gai-action-list">${cardsHtml}</div>`;
             }
         }
     } catch (err) {
@@ -4365,6 +4733,7 @@ function refreshAdminLanguageSurfaces() {
     if (Array.isArray(window._lastAdminUserJobs) && typeof renderAdminUserJobsList === "function") {
         renderAdminUserJobsList(window._lastAdminUserJobs);
     }
+    _syncBroadcastSubtitle();
     mountSettingsAuxUi();
 }
 window.refreshAdminLanguageSurfaces = refreshAdminLanguageSurfaces;

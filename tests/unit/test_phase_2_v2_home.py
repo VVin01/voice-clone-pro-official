@@ -17,7 +17,7 @@ PHASE2_CSS = STYLE_CSS[STYLE_CSS.index("VCP UI REBUILD V2 — PHASE 2") :]
 
 
 def test_v2_phase2_cache_token_current():
-    assert INDEX_HTML.count("?v=20261129_admin_r4a") == 5
+    assert INDEX_HTML.count("?v=20261129_admin_r4b") == 5
     assert "20261114_r146" not in INDEX_HTML
 
 
@@ -162,6 +162,8 @@ _RETIRED_VIP_STATIC_IDS = {
     "adm-income-today-count", "adm-jobs-by-status", "adm-new-24h", "adm-pending-slips",
     "adm-queued-jobs", "adm-storage-size", "adm-total-users-split", "adm-worker-line",
     "admin-income-card", "admin-ops-card", "admin-recent-actions", "admin-recent-card",
+    # Admin Round 4B (A1, A3, A4: single Settings save bar, Adjust seconds removed, Users flag select)
+    "adm-adj-seconds", "admp-users-extra-row", "btn-save-gemini-tts-chain", "btn-save-watermark-settings",
 }
 _RETIRED_VIP_STATIC_ONCLICKS = {
     "copyAccount('09790760003')",
@@ -201,6 +203,12 @@ _RETIRED_VIP_STATIC_ONCLICKS = {
     # Admin Round 4A (Part 4: display-only Overview tiles + removed recent/income sub-rows)
     "openAdminAuditShortcut()", "openAdminUsersPaid()",
     "openIncomeDetail('30d')", "openIncomeDetail('7d')", "openIncomeDetail('today')",
+    # Admin Round 4B (A1, A4, A5: inline Settings saves, Users flag chips, unbounded Analytics 0d)
+    "loadAdminAnalytics(0)",
+    "saveGeminiModelSettings()", "saveGeminiTtsModelSettings()", "saveWatermarkSettings()",
+    "toggleAdminUserFlag('BANNED', this)", "toggleAdminUserFlag('BOT_BLOCKED', this)",
+    "toggleAdminUserFlag('BYOK', this)", "toggleAdminUserFlag('EXPIRING_7D', this)",
+    "toggleAdminUserFlag('TEST', this)",
 }
 
 

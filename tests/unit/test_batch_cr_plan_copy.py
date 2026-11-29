@@ -50,4 +50,4 @@ def test_style_counts_dropped():
 
 
 def test_cache_token_r114():
-    assert INDEX.count("20261129_admin_r4a") == 5
+    assert INDEX.count("20261129_admin_r4b") == 5

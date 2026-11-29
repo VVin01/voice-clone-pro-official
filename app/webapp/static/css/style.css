@@ -12059,3 +12059,176 @@ html[data-theme="dark"] #tab-admin .badge-studio.gold {
         grid-template-columns: repeat(6, minmax(0, 1fr));
     }
 }
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   ADMIN CONSOLE ROUND 4B (2026-11-29) — Sticky Nav, Flat Diagnostics,
+   Developer/Sub Folds, Stacked Group AI Cards & Full-Width Job Actions
+   ═══════════════════════════════════════════════════════════════════════════ */
+#tab-admin #adm-nav {
+    position: sticky;
+    top: var(--vcp-hdr-sticky-top, 56px);
+    z-index: 32;
+    background: #eef4fb;
+    border: 1px solid rgba(15, 23, 42, 0.1);
+    box-shadow: 0 4px 12px rgba(15, 23, 42, 0.06);
+}
+html[data-theme="dark"] #tab-admin #adm-nav {
+    background: #0f172a;
+    border-color: rgba(148, 163, 184, 0.2);
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+}
+@media (min-width: 1024px) {
+    #tab-admin .adm-nav#adm-nav {
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+}
+
+/* Part 5.6 (F-18): Flat divider rows for .adm-diag-sub (no nested card border/radius) */
+#tab-admin .adm-diag-sub {
+    background: transparent !important;
+    border: 0 !important;
+    border-top: 1px solid var(--border-glass, rgba(15, 23, 42, 0.12)) !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    padding: 10px 0 4px !important;
+    margin: 0 !important;
+}
+#tab-admin .adm-diag-sub:first-child {
+    border-top: 0 !important;
+    padding-top: 0 !important;
+}
+html[data-theme="dark"] #tab-admin .adm-diag-sub {
+    border-top-color: rgba(148, 163, 184, 0.16) !important;
+}
+
+/* Part 2.1 & 2.2 & 5.2: Compact nested folds (Developer, Group AI Tuning, Jobs Filter) */
+#tab-admin .adm-dev-fold,
+#tab-admin .adm-sub-fold,
+#tab-admin .adm-jobs-tools-fold {
+    border: 1px dashed var(--border-glass, rgba(15, 23, 42, 0.18));
+    border-radius: 12px;
+    padding: 8px 12px;
+    background: rgba(15, 23, 42, 0.02);
+}
+html[data-theme="dark"] #tab-admin .adm-dev-fold,
+html[data-theme="dark"] #tab-admin .adm-sub-fold,
+html[data-theme="dark"] #tab-admin .adm-jobs-tools-fold {
+    background: rgba(255, 255, 255, 0.025);
+    border-color: rgba(148, 163, 184, 0.2);
+}
+#tab-admin .adm-fold-sum {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 44px;
+    cursor: pointer;
+    font-size: 13.5px;
+    font-weight: 700;
+    line-height: 1.5;
+    list-style: none;
+    user-select: none;
+}
+#tab-admin .adm-fold-sum::-webkit-details-marker {
+    display: none;
+}
+#tab-admin details[open] > .adm-fold-sum .adm-acc-chev {
+    transform: rotate(180deg);
+}
+#tab-admin .adm-dev-warn {
+    padding: 8px 10px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    line-height: 1.55;
+    background: rgba(245, 158, 11, 0.1);
+    border: 1px solid rgba(217, 119, 6, 0.3);
+    color: #92400e;
+}
+html[data-theme="dark"] #tab-admin .adm-dev-warn {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(251, 191, 36, 0.32);
+    color: #fde68a;
+}
+
+/* Part 2.3 & Part 5.1/5.2 (F-06 remainder): Full-width Job card & User Detail actions */
+#tab-admin .queue-item-footer.vcp-job-footer-row {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    width: 100%;
+}
+#tab-admin .queue-actions-row {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    width: 100%;
+}
+#tab-admin .adm-job-act-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 14px;
+    font-size: 13.5px;
+    font-weight: 700;
+    line-height: 1.5;
+    border-radius: 12px;
+    text-align: center;
+    text-decoration: none;
+}
+#tab-admin .adm-gai-action-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+#tab-admin .adm-gai-action-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+#tab-admin .adm-acc-cnt {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    background: rgba(15, 23, 42, 0.08);
+    color: var(--text, #0f172a);
+}
+html[data-theme="dark"] #tab-admin .adm-acc-cnt {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--text, #f8fafc);
+}
+#tab-admin .vcp-job-progress.is-indeterminate {
+    position: relative;
+    overflow: hidden;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.18);
+}
+#tab-admin .vcp-job-progress.is-indeterminate .vcp-job-progress-fill {
+    width: 40%;
+    height: 100%;
+    border-radius: 999px;
+    background: #0284c7;
+    animation: admIndeterminateSlide 1.3s ease-in-out infinite;
+}
+@keyframes admIndeterminateSlide {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(350%); }
+}
+#tab-admin [role="button"]:focus-visible,
+#tab-admin button:focus-visible,
+#tab-admin summary:focus-visible {
+    outline: 2px solid #0284c7;
+    outline-offset: 2px;
+}

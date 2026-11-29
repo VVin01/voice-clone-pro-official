@@ -17,6 +17,8 @@ function showStudioToast(message, type = 'info', duration = 3500) {
     const toast = document.createElement('div');
     toast.id = 'studio-toast-el';
     toast.className = `studio-toast ${type}`;
+    toast.setAttribute('role', 'status');
+    toast.setAttribute('aria-live', 'polite');
     // Batch AZ-12: the close button's aria-label resolves through
     const closeLabel = typeof t === "function" ? t("toast_close") : "Close";
     toast.innerHTML = `
@@ -1032,6 +1034,12 @@ function handleTelegramBackButton() {
         window.backToStudio("voice");
         syncTelegramBackButton();
         return;
+    }
+    if (activeTabId === "tab-admin" && typeof window.admHandleBackButton === "function") {
+        if (window.admHandleBackButton()) {
+            syncTelegramBackButton();
+            return;
+        }
     }
     if (activeTabId !== "tab-home") {
         switchTab("tab-home");
@@ -3570,7 +3578,7 @@ function ensureAdminConsoleScript() {
     window.__adminJsPromise = new Promise((resolve) => {
         const s = document.createElement("script");
         const appSrc = document.querySelector('script[src*="/static/js/app.js"]')?.src || "";
-        const _av = (appSrc.match(/[?&]v=([^&]+)/) || [])[1] || "20261129_admin_r4a";
+        const _av = (appSrc.match(/[?&]v=([^&]+)/) || [])[1] || "20261129_admin_r4b";
         s.src = "/static/js/admin.js?v=" + _av;
         s.defer = true;
         s.onload = () => { window.__adminJsLoaded = true; resolve(true); };

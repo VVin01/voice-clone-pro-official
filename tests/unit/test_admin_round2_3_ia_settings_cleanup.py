@@ -35,7 +35,7 @@ def test_part_a_6tab_ia_lazy_admin_js_merged_jobs_and_user_detail():
     assert (ROOT / "app/webapp/static/js/admin.js").exists()
     assert 'admin_pro.js' not in INDEX_HTML
     assert "/static/js/admin.js?v=" in APP_JS
-    assert "20261129_admin_r4a" in APP_JS
+    assert "20261129_admin_r4b" in APP_JS
     assert "state.user?.is_admin" in APP_JS
 
     # Merged Jobs filter contract & retired redundant admin endpoints
@@ -115,10 +115,10 @@ def test_part_b2_b4_diagnostics_drawer_lazy_single_fetch_and_overview_clean():
     )
     assert sub_diags == [
         "adm-settings-keys-details",
-        "admin-stage-timings-card",
         "admp-ops-health-card",
         "adm-settings-activity-details",
         "adm-acc-models-runtime",
+        "admin-stage-timings-card",
     ]
     # All 5 sub-panels start collapsed (no open attribute on <details class="adm-diag-sub"...>)
     for tag in re.findall(r'<details\b[^>]*class="[^"]*adm-diag-sub[^"]*"[^>]*>', diag_html):
@@ -271,7 +271,7 @@ def test_part_b3_dead_legacy_code_removed_and_live_callbacks_preserved():
 
 
 def test_part_b_bundle_budget_and_cache_token_lockstep():
-    assert INDEX_HTML.count("?v=20261129_admin_r4a") == 5
+    assert INDEX_HTML.count("?v=20261129_admin_r4b") == 5
     lf_sum = sum(
         len((ROOT / f).read_bytes().replace(b"\r\n", b"\n"))
         for f in ("app/webapp/static/css/style.css", "app/webapp/static/js/app.js", "app/webapp/static/js/i18n.js")

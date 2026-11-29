@@ -283,7 +283,7 @@ def test_b0_ui_i18n_and_cache_token():
     assert "loadAdminStageTimings(false)" in admin_js
     assert "syncTabAdminLifecycle(tabId)" in APP_JS
     assert "switchTab(targetTab);" in APP_JS
-    assert INDEX_HTML.count("?v=20261129_admin_r4a") == 5
+    assert INDEX_HTML.count("?v=20261129_admin_r4b") == 5
     assert "20261114_r149" not in INDEX_HTML
 
     # Verify all new B0 keys exist cleanly in BOTH my and en locales

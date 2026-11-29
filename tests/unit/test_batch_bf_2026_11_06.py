@@ -66,7 +66,7 @@ DESIGN_PASSAGE = 'နေ့စဉ် ပြောဆိုနေတဲ့ စက
 # ── Cache token ─────────────────────────────────────────────────────
 
 def test_bf_cache_token_is_r79():
-    assert HTML.count("20261129_admin_r4a") == 5
+    assert HTML.count("20261129_admin_r4b") == 5
     assert "20261104_r75" not in HTML
 
 

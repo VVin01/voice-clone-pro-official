@@ -291,5 +291,5 @@ def test_bg_persona_work_intact_and_not_restyled():
 
 
 def test_token_r80():
-    assert INDEX_HTML.count("20261129_admin_r4a") == 5
+    assert INDEX_HTML.count("20261129_admin_r4b") == 5
     assert "20261104_r79" not in INDEX_HTML

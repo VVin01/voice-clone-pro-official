@@ -402,5 +402,5 @@ async def test_bs_webapp_broadcast_persists_fitting_token(db_session, monkeypatc
 
 
 def test_bs_cache_token_is_r90():
-    assert INDEX_HTML.count("20261129_admin_r4a") == 5
+    assert INDEX_HTML.count("20261129_admin_r4b") == 5
     assert "20261104_r89" not in INDEX_HTML
