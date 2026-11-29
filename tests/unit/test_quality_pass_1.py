@@ -195,7 +195,7 @@ console.log(JSON.stringify({{ admin, vip, freeGift }}));
 
 
 def test_2b_recap_styles_hooks_audit_flags_and_fonts():
-    assert PLANNER_PY.count("DISTINCT IDENTITY:") == 5
+    assert PLANNER_PY.count("DISTINCT IDENTITY:") == 4 and "- IDENTITY: A calm, serious, warm THIRD-PERSON storyteller" in PLANNER_PY
     assert "MANDATORY 3-SECOND HOOK (IDs 1–2 FOR EVERY STYLE)" in PLANNER_PY
     for key in ('"viral":', '"funny":', '"pov":', '"dramatic":', '"narrator":'):
         assert key in PLANNER_PY
@@ -330,7 +330,7 @@ def test_2d_and_2e_png_and_stage_telemetry_and_2h_capsule():
     assert ".recap-steps-capsule" in STYLE_CSS
     assert "flex: 1 1 0;" in STYLE_CSS
     assert "flex: 2.8 1 auto;" in STYLE_CSS
-    assert INDEX_HTML.count("?v=20261129_admin_r4a") == 5
+    assert INDEX_HTML.count("?v=20261129_admin_r4b") == 5
     assert "r148" not in INDEX_HTML
 
 

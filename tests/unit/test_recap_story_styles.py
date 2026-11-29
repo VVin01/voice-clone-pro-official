@@ -177,7 +177,7 @@ def test_dramatic_prompt_has_pacing_rules(monkeypatch):
 
 def test_standard_prompt_has_variety_rule(monkeypatch):
     prompt = _capture_prompt(monkeypatch, "narrator")
-    assert "CINEMATIC MOVIE RECAP NARRATOR" in prompt
+    assert "LITERARY CINEMATIC STORYTELLER" in prompt
     assert "VARY SENTENCE OPENINGS" in prompt
     # Example connectives use the standard form 'အဲဒီ'.
     assert "အဲဒီနောက်" in prompt

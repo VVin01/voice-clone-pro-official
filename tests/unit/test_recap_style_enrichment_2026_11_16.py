@@ -225,13 +225,13 @@ def test_pov_hook_chekhov_and_momentum(monkeypatch, is_female, pronoun):
 @pytest.mark.parametrize("style", ["narrator", "standard"])
 def test_narrator_dialogue_sentence_and_beat_rules(monkeypatch, style):
     prompt = _prompt(monkeypatch, style)
-    assert "CINEMATIC STORYTELLER — CINEMATIC MOVIE RECAP NARRATOR" in prompt
-    assert "EMBEDDED-DIALOGUE RULE: Default to reported speech folded into the narration" in prompt
-    assert "'…လို့ လျှောက်ထားပါတယ်'" in prompt
-    assert "A verbatim quote is reserved for at most the single most important line of a scene." in prompt
-    assert "Long, flowing sentences (up to ~110 characters) are welcome in calm scenes" in prompt
-    assert "targets SENTENCE ENDINGS ('သည်' / 'သဖြင့်') only — never sentence length" in prompt
-    assert "EPISODIC BEAT PACING: Each scene resolves into ONE clear beat" in prompt
+    assert "LITERARY CINEMATIC STORYTELLER" in prompt
+    assert "DIALOGUE = ONE REPORTED BEAT: No direct quotes at all." in prompt
+    assert "'…လို့ ပြောလိုက်ပါတယ်'၊ '…ကြောင်း ပြောပြပါတယ်'" in prompt
+    assert "Fold every exchange into who said, wanted, or decided what" in prompt
+    assert "FLOW INSIDE THE BUDGET: Every segment is complete sentence(s) with its own ending" in prompt
+    assert "Literary connectives and vocabulary are welcome mid-sentence, but every sentence ENDS spoken-polite and varied" in prompt
+    assert "Close each scene on a small turn — a decision, a discovery, a door closing" in prompt
 
 
 # ── Audit checklist ──────────────────────────────────────────────────
@@ -248,7 +248,12 @@ def test_audit_checklist_wording_aligned(monkeypatch):
     assert "warm situational lightness; inner-thought or amused aside allowed; no stand-up commentary" in funny
     assert "playful colloquial irony" not in funny
     narrator = _audit_prompt(monkeypatch, "narrator")
-    assert "bookish sentence ENDINGS (သည်/သဖြင့်)" in narrator
+    assert (
+        "- STYLE CHECK (NARRATOR): Needs calm literary-cinematic storytelling — segments bridged by cause/time/contrast, "
+        "emotion shown through source details, dialogue as reported beats only, varied polite spoken endings. Repair "
+        "hype or slang, exclamations, direct quotes, adjective-only emotion, choppy fragments, or bookish ENDINGS "
+        "(သည်/သဖြင့်) — never by inventing details or exceeding MAX_SPOKEN_CHARS."
+    ) in narrator
     assert "stiff bookish phrasing" not in narrator
 
 
@@ -280,5 +285,5 @@ def test_internal_style_ids_unchanged():
 
 
 def test_cache_token_bumped_to_r158():
-    assert INDEX_HTML.count("?v=20261129_admin_r4a") == 5
+    assert INDEX_HTML.count("?v=20261129_admin_r4b") == 5
     assert "r157" not in INDEX_HTML

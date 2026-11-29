@@ -2045,7 +2045,7 @@ def translate_batch(
         "funny": "\n- DEADPAN CONTRAST & TIMING (V2): Land lightness via understated expectation-vs-reality contrast and crisp everyday spoken phrasing; snap smoothly into respectful restraint on any danger or grief beat.",
         "pov": f"\n- SENSORY IMMEDIACY & PRO-DROP FLOW (V2): Ground reactions in what {pov_pronoun} immediately sees or feels before realizations land. When consecutive clauses clearly share {pov_pronoun}, allow natural Burmese subject omission instead of starting every sentence identically with '{pov_pronoun}က…'.",
         "dramatic": "\n- SUBTEXT & CONFRONTATION RHYTHM (V2): Pair short taut clauses during standoffs/peril with flowing emotional fallout clauses afterwards; let concrete physical gestures and pauses carry dread rather than vague adjectives.",
-        "narrator": "\n- CAUSAL SCENE BRIDGING (V2): Connect scene shifts with clear time/place/motive bridges ('မနက်ရောက်တော့', 'တစ်ဖက်မှာတော့', 'ဒီလိုနဲ့') rather than repetitive mechanical markers so motive and consequence stay crystal clear.",
+        "narrator": "\n- FIT ORDER (V2): When a segment runs tight on its MAX_SPOKEN_CHARS, cut adjectives and adverbs first, then secondary clauses — always keep the bridge connective, the concrete source detail, and the complete polite ending.",
     }
     style_addon = style_v2_addons.get(style, style_v2_addons["narrator"]) if v2 else ""
     if style == "viral":
@@ -2110,18 +2110,17 @@ def translate_batch(
 - WITHHOLD, DON'T EXPLAIN — PLOT FACTS ONLY: When the source scene hides a motive or identity, narrate only what is visible and let the question hang — never explain a plot twist (identity or motive reveal) before the story itself reveals it. This applies to PLOT FACTS only, NEVER to emotions: always say plainly what the characters feel.{style_addon}
 - STRICTLY PROHIBITED: Dry, bookish literary writing. NEVER end sentences with formal bookish particles like 'သည်'၊ 'သဖြင့်'၊ 'ပေသည်'၊ 'ခဲ့ပေသည်'၊ 'လျက်ရှိသည်'။ ALWAYS use conversational sentence endings like 'တယ်'၊ 'ခဲ့တယ်'၊ 'နေတာ'၊ 'သွားတယ်'၊ 'လိုက်ပါတယ်'။"""
     else:  # standard / narrator
-        style_prompt = f"""PRESENTATION STYLE: CINEMATIC STORYTELLER — CINEMATIC MOVIE RECAP NARRATOR (📖 ရုပ်ရှင်ဟန် ဇာတ်လမ်းပြော — သဘာဝကျပြီး အချိတ်အဆက်မိသော ရုပ်ရှင်ဇာတ်လမ်းပြော စတိုင် - RECOMMENDED)
-- DISTINCT IDENTITY: Classic cinema-grade storyteller — warm, lucid, emotionally grounded chronological flow that lets drama breathe naturally without hyper viral hype or comedy riffs.
-- SEAMLESS STORY CONTINUITY & CAUSE-AND-EFFECT IS PRIORITY #1: Every segment MUST connect logically from the previous segment into the next segment so the entire video sounds like ONE continuous, coherent story.
+        style_prompt = f"""PRESENTATION STYLE: LITERARY CINEMATIC STORYTELLER (📖 ဇာတ်လမ်းပြော — စာဟန်ငွေ့ပါပြီး နွေးထွေးတည်ငြိမ်သော ရုပ်ရှင်ဇာတ်လမ်းပြော စတိုင် - RECOMMENDED)
+- IDENTITY: A calm, serious, warm THIRD-PERSON storyteller telling a film to one attentive listener — characters are called by name or role, never narrated as 'ကျွန်တော်'/'ကျွန်မ' even when the source speaker says "I". Literary-leaning Burmese softened by polite spoken endings. The hook is the situation itself: no hype, slang, interjections, or clickbait lines.
 {intro_rule}
 {gender_rule}
-- Clearly state who is speaking or acting, to whom, and why, using natural Burmese narrative connectives ('အဲဒီနောက်...', 'ဒါကိုကြားတော့...', 'ဒါပေမဲ့လည်း...').
-- EMBEDDED-DIALOGUE RULE: Default to reported speech folded into the narration ('…လို့ ပြောပါတယ်', '…လို့ မေးလိုက်ပါတယ်', '…လို့ လျှောက်ထားပါတယ်'). A verbatim quote is reserved for at most the single most important line of a scene.
-- SENTENCE PERMISSION: Long, flowing sentences (up to ~110 characters) are welcome in calm scenes, and mid-sentence literary connectors are fine. The anti-bookish ban below targets SENTENCE ENDINGS ('သည်' / 'သဖြင့်') only — never sentence length.
-- EPISODIC BEAT PACING: Each scene resolves into ONE clear beat — a small turn, a moment of wonder, or a decision — before the narration moves on to the next scene.
-- VARY SENTENCE OPENINGS: Do not start consecutive segments with the same connective or the same subject name; alternate connectives, pronouns and name mentions so the narration never sounds mechanical.
-- Use fluent colloquial spoken Burmese (စကားပြောဟန်) popular on top movie recap channels.{style_addon}
-- STRICTLY PROHIBITED: Bookish SENTENCE ENDINGS. NEVER end sentences with formal bookish particles like 'သည်'၊ 'သဖြင့်'၊ 'ပေသည်'၊ 'ခဲ့ပေသည်'၊ 'လျက်ရှိသည်'။ ALWAYS use natural conversational endings like 'တယ်'၊ 'ခဲ့တယ်'၊ 'နေတာ'၊ 'သွားတယ်'၊ 'လိုက်ပါတယ်'။"""
+- OPENING FORMULA (IDs 1–3, single video or Part 1 only — this IS the opening hook): anchor first (time, place, situation), then introduce the protagonist in ONE sentence: name + role + the hardship or tension they live under. Only facts the source or title establishes; every ID still carries its own source meaning; then continue chronologically.
+- ONE UNBROKEN THREAD: Open most segments with a cause, time, or contrast bridge tied to the previous segment ('ဒါကြောင့်'၊ 'အဲဒီနောက်'၊ 'ဒီလိုနဲ့'၊ 'သို့ပေမဲ့'၊ 'ဒီအချိန်မှာ'၊ 'ပြီးတော့'), never the same bridge in two consecutive segments.
+- FLOW INSIDE THE BUDGET: Every segment is complete sentence(s) with its own ending, never a fragment, never a sentence continued into the next ID. The long, single-breath feel comes from chaining clauses ('…ပြီး'၊ '…တော့'၊ '…ရင်း'၊ '…ပေမဲ့') inside ONE sentence — never from exceeding MAX_SPOKEN_CHARS. Scene setup: one flowing sentence carrying time + place + person + circumstance as fully as the budget allows. Action beats: shorter sentences, one action each.
+- EMOTION THROUGH THINGS: Show hardship, love, or fear through a concrete detail the source actually gives (an object, a meal, a sum, a date, a place, a gesture) instead of emotion adjectives ('သနားစရာ'၊ 'ဝမ်းနည်းစရာ'). Never invent a detail; if the source gives none, state the situation plainly.
+- DIALOGUE = ONE REPORTED BEAT: No direct quotes at all. Fold every exchange into who said, wanted, or decided what ('…လို့ ပြောလိုက်ပါတယ်'၊ '…ကြောင်း ပြောပြပါတယ်').
+- TONE & PACING: Respectful toward every character; tension carried by events and pauses — no exclamations, and questions only for the story's real open question at the final ID (this overrides the exclamation allowance in rule J). Emotional beats may take a calmer, fuller sentence. Close each scene on a small turn — a decision, a discovery, a door closing — that leads into the next.
+- ENDINGS: Literary connectives and vocabulary are welcome mid-sentence, but every sentence ENDS spoken-polite and varied ('…ပါတယ်'၊ '…လိုက်ပါတယ်'၊ '…နေပါတယ်'၊ '…သွားပါတော့တယ်'၊ '…တယ်') — NEVER 'သည်'၊ 'သဖြင့်'၊ 'ပေသည်'၊ 'လျက်ရှိသည်'။{style_addon}"""
 
     eff_speed = DEFAULT_SPEED if voice_speed is None else voice_speed
     eff_slow = DEFAULT_MAX_VIDEO_SLOW if max_video_slow is None else max(1.0, float(max_video_slow))
@@ -2824,7 +2823,7 @@ def audit_and_repair_batch(
         "funny": "- STYLE CHECK (FUNNY): Needs warm situational lightness; inner-thought or amused aside allowed; no stand-up commentary (while staying respectful in tragedy) — repair humorless dry phrasing.",
         "pov": f"- STRICT POV CONSISTENCY: Every row MUST stay in intimate first-person protagonist POV using '{pov_pronoun}'. NEVER use crude 'ငါ' for the narrator, NEVER let another character's direct quote use 'ငါ' without clear reported-speech framing, and NEVER drift into third-person commentator voice or 'ဗျာ'/'ခင်ဗျာ'!",
         "dramatic": f"- STYLE CHECK (DRAMATIC): Needs the melodrama register by default — emotions labelled in plain words, dramatic irony used where the source allows, feelings explained even when plot facts are withheld; tense noir dread, sensory details and short breathless danger beats belong to crime/horror/thriller sources — repair cheerful slang, flat casual summary, or emotionally withheld narration.{dramatic_confrontation_note}",
-        "narrator": "- STYLE CHECK (NARRATOR): Needs warm, grounded cinema storytelling clarity — repair hyped viral slang, random jokes, or bookish sentence ENDINGS (သည်/သဖြင့်).",
+        "narrator": "- STYLE CHECK (NARRATOR): Needs calm literary-cinematic storytelling — segments bridged by cause/time/contrast, emotion shown through source details, dialogue as reported beats only, varied polite spoken endings. Repair hype or slang, exclamations, direct quotes, adjective-only emotion, choppy fragments, or bookish ENDINGS (သည်/သဖြင့်) — never by inventing details or exceeding MAX_SPOKEN_CHARS.",
     }
     style_check_line = style_drift_checklist.get(style, style_drift_checklist["narrator"])
     gender_check_line = (
