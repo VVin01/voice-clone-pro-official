@@ -1120,8 +1120,8 @@ def collect_gemini_key_pool(env: Mapping[str, str] | None = None) -> list[tuple[
 # Multi-account Groq key pool using existing GROQ_API_KEYS / GROQ_API_KEY env
 # vars (deduplicated). Tracked under a separate KeyHealth provider ("groq_text")
 # from Whisper ("groq") because Groq enforces independent rate limits for chat
-# completions (llama-3.3-70b-versatile: 30 RPM / 1K RPD / 12K TPM / 100K TPD
-# per account) versus audio transcription (28,800 audio-seconds/day).
+# completions (GROQ_TEXT_MODEL = "qwen/qwen3.8-27b": 1K RPD / 7K ITPM / 1K OTPM
+# free-tier org caps) versus audio transcription (28,800 audio-seconds/day).
 # ---------------------------------------------------------------------------
 
 GROQ_TEXT_PROVIDER = "groq_text"
@@ -1142,8 +1142,9 @@ def estimate_prompt_tokens(prompt: str) -> int:
     """Estimate token count for a mixed English/Burmese prompt.
 
     ASCII text runs ~4 chars/token; non-ASCII (e.g. Myanmar script, 3 UTF-8
-    bytes per codepoint) runs ~1 token/char in Llama-3 BPE. Used to skip the
-    Groq recap fallback gracefully before hitting Groq's 12K TPM free cap.
+    bytes per codepoint) runs ~1 token/char in multilingual BPE. Used to skip
+    oversize Groq text calls gracefully before hitting Groq's per-minute token
+    caps (GROQ_TEXT_MODEL = "qwen/qwen3.8-27b": 7K ITPM / 1K OTPM).
     """
     text = str(prompt or "")
     if not text:

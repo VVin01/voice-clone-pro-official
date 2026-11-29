@@ -354,6 +354,14 @@ class Settings(BaseSettings):
     gemini_fallback_2: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_FALLBACK_2")
     gemini_fallback_3: str = Field(default="gemini-flash-lite-latest", alias="GEMINI_FALLBACK_3")
 
+    # Recap Narration Full-Model Floor & Stage Timeouts (2026-11-29)
+    recap_narration_floor_mode: str = Field(default="full_only", alias="RECAP_NARRATION_FLOOR_MODE")
+    recap_translate_timeout_seconds: int = Field(default=45, alias="RECAP_TRANSLATE_TIMEOUT_SECONDS")
+    recap_audit_timeout_seconds: int = Field(default=35, alias="RECAP_AUDIT_TIMEOUT_SECONDS")
+    recap_context_timeout_seconds: int = Field(default=25, alias="RECAP_CONTEXT_TIMEOUT_SECONDS")
+    recap_critical_timeout_key_retries: int = Field(default=1, alias="RECAP_CRITICAL_TIMEOUT_KEY_RETRIES")
+    recap_context_allow_groq_fallback: bool = Field(default=True, alias="RECAP_CONTEXT_ALLOW_GROQ_FALLBACK")
+
     # Gemini TTS Dynamic Model Chain (GA models only; Nov 17 retired previews removed)
     gemini_tts_primary_model: str = Field(default="gemini-3.8-flash-tts", alias="GEMINI_TTS_PRIMARY_MODEL")
     gemini_tts_fallback_1: str = Field(default="", alias="GEMINI_TTS_FALLBACK_1")

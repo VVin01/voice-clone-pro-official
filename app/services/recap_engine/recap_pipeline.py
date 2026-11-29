@@ -829,6 +829,7 @@ def run_recap_pipeline(
         "voice_outcome": result.get("voice_outcome"),
         "part_summary": plan.get("part_summary", ""),
         "stage_timings": result.get("stage_timings") or plan.get("stage_timings") or {},
+        "planner_models": plan.get("planner_models") or {},
     }
 
 
@@ -922,6 +923,7 @@ def build_recap_script_plan(
         "plan": plan,
         "part_summary": plan.get("part_summary", ""),
         "stage_timings": plan.get("stage_timings") or {},
+        "planner_models": plan.get("planner_models") or {},
     }
 
 

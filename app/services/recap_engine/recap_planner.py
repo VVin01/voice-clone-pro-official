@@ -5,6 +5,7 @@ import gc
 import hashlib
 import importlib.util
 import json
+import logging
 import math
 import os
 import re
@@ -18,7 +19,9 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
+
+_planner_logger = logging.getLogger(__name__)
 
 try:
     from app.services.recap_engine.core import (
@@ -198,8 +201,352 @@ def _reset_model_rotation() -> None:
             _MODEL_ROTATION_COUNTERS[tier] = 0
 
 
-class GeminiKeyPoolExhaustedError(RuntimeError):
-    """Every configured Gemini model/key fallback was exhausted."""
+_CANON_PLANNER_EXCEPTIONS = (
+    sys.modules.get("app.services.recap_engine.recap_planner")
+    or sys.modules.get("recap_planner")
+)
+if _CANON_PLANNER_EXCEPTIONS is not None and hasattr(
+    _CANON_PLANNER_EXCEPTIONS, "PlannerFullModelUnavailableError"
+):
+    GeminiKeyPoolExhaustedError = _CANON_PLANNER_EXCEPTIONS.GeminiKeyPoolExhaustedError  # type: ignore[misc]
+    PlannerFullModelUnavailableError = _CANON_PLANNER_EXCEPTIONS.PlannerFullModelUnavailableError  # type: ignore[misc]
+else:
+    class GeminiKeyPoolExhaustedError(RuntimeError):
+        """Every configured Gemini model/key fallback was exhausted."""
+
+
+    class PlannerFullModelUnavailableError(GeminiKeyPoolExhaustedError):
+        """Quality-critical narration call exhausted all full Gemini models."""
+
+
+PLANNER_TELEMETRY_STAGES: tuple[str, ...] = ("context", "translate", "audit", "compress")
+_CRITICAL_PLANNER_STAGES: frozenset[str] = frozenset({"translate", "audit", "compress"})
+_VALID_NARRATION_FLOOR_MODES: frozenset[str] = frozenset({"full_only", "degrade_stamped", "legacy"})
+MAX_CRITICAL_TRANSIENT_HTTP_ATTEMPTS = 5
+_PLANNER_STAGE_TLS = threading.local()
+
+
+def _is_lite_gemini_model(model_name: str) -> bool:
+    return "lite" in str(model_name or "").lower()
+
+
+def _is_degraded_narration_model(model_name: str) -> bool:
+    m = str(model_name or "").strip()
+    return _is_lite_gemini_model(m) or m.lower().startswith("groq:")
+
+
+def _get_narration_floor_mode() -> str:
+    raw = None
+    try:
+        from app.config import settings as _cfg_settings
+        raw = getattr(_cfg_settings, "recap_narration_floor_mode", None)
+    except Exception:
+        raw = None
+    val = str(raw or os.getenv("RECAP_NARRATION_FLOOR_MODE", "full_only") or "full_only").strip().lower()
+    return val if val in _VALID_NARRATION_FLOOR_MODES else "full_only"
+
+
+def _get_stage_timeout_seconds(stage: str | None) -> int | None:
+    if stage not in PLANNER_TELEMETRY_STAGES:
+        return None
+    attr_map = {
+        "translate": ("recap_translate_timeout_seconds", "RECAP_TRANSLATE_TIMEOUT_SECONDS", 45),
+        "audit": ("recap_audit_timeout_seconds", "RECAP_AUDIT_TIMEOUT_SECONDS", 35),
+        "compress": ("recap_audit_timeout_seconds", "RECAP_AUDIT_TIMEOUT_SECONDS", 35),
+        "context": ("recap_context_timeout_seconds", "RECAP_CONTEXT_TIMEOUT_SECONDS", 25),
+    }
+    attr_name, env_name, default_val = attr_map[stage]
+    raw = None
+    try:
+        from app.config import settings as _cfg_settings
+        raw = getattr(_cfg_settings, attr_name, None)
+    except Exception:
+        raw = None
+    if raw is None:
+        raw = os.getenv(env_name, str(default_val))
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        parsed = default_val
+    return max(20, min(parsed, 120))
+
+
+def _get_critical_timeout_key_retries() -> int:
+    raw = None
+    try:
+        from app.config import settings as _cfg_settings
+        raw = getattr(_cfg_settings, "recap_critical_timeout_key_retries", None)
+    except Exception:
+        raw = None
+    if raw is None:
+        raw = os.getenv("RECAP_CRITICAL_TIMEOUT_KEY_RETRIES", "1")
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        parsed = 1
+    return max(0, min(parsed, 3))
+
+
+def _get_context_allow_groq_fallback() -> bool:
+    raw = None
+    try:
+        from app.config import settings as _cfg_settings
+        raw = getattr(_cfg_settings, "recap_context_allow_groq_fallback", None)
+    except Exception:
+        raw = None
+    if isinstance(raw, bool):
+        return raw
+    if raw is not None:
+        return str(raw).strip().lower() in ("true", "1", "yes")
+    env_val = os.getenv("RECAP_CONTEXT_ALLOW_GROQ_FALLBACK", "true")
+    return str(env_val).strip().lower() in ("true", "1", "yes")
+
+
+@contextmanager
+def _planner_stage(ai: Any, stage_name: str):
+    """Bind the logical planner stage ('context'|'translate'|'audit'|'compress') for this call."""
+    prev_tls = getattr(_PLANNER_STAGE_TLS, "stage", None)
+    prev_ai = getattr(ai, "_recap_active_stage", None) if ai is not None else None
+    _PLANNER_STAGE_TLS.stage = stage_name
+    if ai is not None:
+        try:
+            ai._recap_active_stage = stage_name
+        except Exception:
+            pass
+    try:
+        yield
+    finally:
+        _PLANNER_STAGE_TLS.stage = prev_tls
+        if ai is not None:
+            try:
+                ai._recap_active_stage = prev_ai
+            except Exception:
+                pass
+
+
+def _get_active_planner_stage(ai: Any) -> str | None:
+    if ai is not None:
+        st = getattr(ai, "_recap_active_stage", None)
+        if isinstance(st, str) and st:
+            return st
+    st_tls = getattr(_PLANNER_STAGE_TLS, "stage", None)
+    return st_tls if isinstance(st_tls, str) and st_tls else None
+
+
+def _fmt_stage_models(models_map: Mapping[str, Any]) -> str:
+    if not models_map:
+        return "none"
+    parts = [f"{k}:{int(v)}" for k, v in models_map.items() if int(v or 0) > 0]
+    return ",".join(parts) if parts else "none"
+
+
+class _PlannerTelemetry:
+    """Thread-safe per-stage serving-model & switch accumulator shared across worker facades."""
+
+    def __init__(self, *, job_dir_name: str = "") -> None:
+        self.lock = threading.Lock()
+        self.job_dir_name = str(job_dir_name or "workspace")
+        self.stages: dict[str, dict[str, Any]] = {
+            st: {"models": {}, "calls": 0, "transient_switches": 0, "quota_switches": 0}
+            for st in PLANNER_TELEMETRY_STAGES
+        }
+
+    def record_call(self, stage: str | None, model: str) -> None:
+        clean_model = str(model or "").strip()
+        if not clean_model or stage not in self.stages:
+            return
+        with self.lock:
+            bucket = self.stages[stage]
+            bucket["calls"] = int(bucket["calls"]) + 1
+            models_dict = bucket["models"]
+            models_dict[clean_model] = int(models_dict.get(clean_model, 0)) + 1
+
+    def record_switch(self, stage: str | None, *, kind: str) -> None:
+        if stage not in self.stages:
+            return
+        field = "transient_switches" if kind == "transient" else "quota_switches"
+        with self.lock:
+            self.stages[stage][field] = int(self.stages[stage][field]) + 1
+
+    def record_usage_tokens(
+        self,
+        ai: Any,
+        *,
+        model: str,
+        prompt_tokens: int,
+        output_tokens: int,
+    ) -> None:
+        with self.lock:
+            stats = getattr(ai, "_usage_stats", None)
+            if not isinstance(stats, dict):
+                stats = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "model": ""}
+                try:
+                    ai._usage_stats = stats
+                except Exception:
+                    return
+            stats["requests"] = int(stats.get("requests") or 0) + 1
+            stats["input_tokens"] = int(stats.get("input_tokens") or 0) + int(prompt_tokens or 0)
+            stats["output_tokens"] = int(stats.get("output_tokens") or 0) + int(output_tokens or 0)
+            if model:
+                stats["model"] = str(model)
+
+    def merge_snapshot(
+        self,
+        snapshot: Mapping[str, Any] | None,
+        *,
+        only_stages: tuple[str, ...] | None = None,
+    ) -> None:
+        if not isinstance(snapshot, Mapping):
+            return
+        raw_stages = snapshot.get("stages")
+        if not isinstance(raw_stages, Mapping):
+            return
+        allowed = set(only_stages) if only_stages is not None else set(PLANNER_TELEMETRY_STAGES)
+        with self.lock:
+            for st in PLANNER_TELEMETRY_STAGES:
+                if st not in allowed:
+                    continue
+                src = raw_stages.get(st)
+                if not isinstance(src, Mapping):
+                    continue
+                dst = self.stages[st]
+                dst["calls"] = int(dst["calls"]) + max(0, int(src.get("calls") or 0))
+                dst["transient_switches"] = int(dst["transient_switches"]) + max(0, int(src.get("transient_switches") or 0))
+                dst["quota_switches"] = int(dst["quota_switches"]) + max(0, int(src.get("quota_switches") or 0))
+                src_models = src.get("models")
+                if isinstance(src_models, Mapping):
+                    for m_name, cnt in src_models.items():
+                        m_clean = str(m_name or "").strip()
+                        c_int = max(0, int(cnt or 0))
+                        if m_clean and c_int > 0:
+                            dst["models"][m_clean] = int(dst["models"].get(m_clean, 0)) + c_int
+
+    def stage_switches(self, stage: str | None = None) -> tuple[int, int]:
+        with self.lock:
+            if stage in self.stages:
+                b = self.stages[stage]
+                return int(b["transient_switches"]), int(b["quota_switches"])
+            return (
+                sum(int(b["transient_switches"]) for b in self.stages.values()),
+                sum(int(b["quota_switches"]) for b in self.stages.values()),
+            )
+
+    def to_dict(self, floor_mode: str | None = None) -> dict[str, Any]:
+        eff_floor = str(floor_mode or _get_narration_floor_mode()).strip().lower()
+        if eff_floor not in _VALID_NARRATION_FLOOR_MODES:
+            eff_floor = "full_only"
+        with self.lock:
+            stages_out: dict[str, dict[str, Any]] = {
+                st: {
+                    "models": {k: int(v) for k, v in self.stages[st]["models"].items() if int(v or 0) > 0},
+                    "calls": int(self.stages[st]["calls"]),
+                    "transient_switches": int(self.stages[st]["transient_switches"]),
+                    "quota_switches": int(self.stages[st]["quota_switches"]),
+                }
+                for st in PLANNER_TELEMETRY_STAGES
+            }
+        narration_models: list[str] = []
+        degraded_stages: list[str] = []
+        groq_stages: list[str] = []
+        for st in PLANNER_TELEMETRY_STAGES:
+            m_map = stages_out[st]["models"]
+            if any(str(m).lower().startswith("groq:") for m in m_map):
+                groq_stages.append(st)
+            if st in _CRITICAL_PLANNER_STAGES:
+                for m in m_map:
+                    if m not in narration_models:
+                        narration_models.append(m)
+                if any(_is_degraded_narration_model(m) for m in m_map):
+                    degraded_stages.append(st)
+        return {
+            "floor_mode": eff_floor,
+            "stages": stages_out,
+            "narration_models": narration_models,
+            "narration_degraded": bool(degraded_stages),
+            "degraded_stages": degraded_stages,
+            "groq_stages": groq_stages,
+        }
+
+    def format_summary_line(
+        self,
+        *,
+        job_dir_label: str = "",
+        style: str = "narrator",
+        units_count: int = 0,
+        batches_count: int = 0,
+        floor_mode: str | None = None,
+    ) -> str:
+        snap = self.to_dict(floor_mode)
+        st = snap["stages"]
+        tot_tr = sum(int(v["transient_switches"]) for v in st.values())
+        tot_qu = sum(int(v["quota_switches"]) for v in st.values())
+        jd = str(job_dir_label or self.job_dir_name or "workspace")
+        return (
+            f"recap_planner_summary job_dir={jd} style={style} "
+            f"units={int(units_count)} batches={int(batches_count)} floor={snap['floor_mode']} "
+            f"context_models={_fmt_stage_models(st['context']['models'])} "
+            f"translate_models={_fmt_stage_models(st['translate']['models'])} "
+            f"audit_models={_fmt_stage_models(st['audit']['models'])} "
+            f"compress_models={_fmt_stage_models(st['compress']['models'])} "
+            f"narration_degraded={str(snap['narration_degraded']).lower()} "
+            f"transient_switches={tot_tr} quota_switches={tot_qu}"
+        )
+
+
+def _ensure_planner_telemetry(ai: Any, *, job_dir_name: str = "") -> _PlannerTelemetry | None:
+    if ai is None:
+        return None
+    tel = getattr(ai, "_recap_telemetry", None)
+    if isinstance(tel, _PlannerTelemetry):
+        if job_dir_name and tel.job_dir_name == "workspace":
+            tel.job_dir_name = str(job_dir_name)
+        return tel
+    tel = _PlannerTelemetry(job_dir_name=job_dir_name)
+    try:
+        ai._recap_telemetry = tel
+    except Exception:
+        return None
+    return tel
+
+
+def _ensure_shared_usage_stats(ai: Any) -> dict[str, Any] | None:
+    if ai is None:
+        return None
+    stats = getattr(ai, "_usage_stats", None)
+    if isinstance(stats, dict):
+        return stats
+    stats = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "model": ""}
+    try:
+        ai._usage_stats = stats
+    except Exception:
+        return None
+    return stats
+
+
+def _emit_planner_alert(
+    ai: Any,
+    *,
+    event: str,
+    stage: str | None,
+    floor_mode: str,
+    attempted_models: list[str],
+    serving_model: str = "",
+    log: LogFn | None = None,
+) -> str:
+    tel = getattr(ai, "_recap_telemetry", None) if ai is not None else None
+    jd = tel.job_dir_name if isinstance(tel, _PlannerTelemetry) else "workspace"
+    tr_sw, qu_sw = tel.stage_switches(stage) if isinstance(tel, _PlannerTelemetry) else (0, 0)
+    extra = f" serving_model={serving_model}" if serving_model else ""
+    msg = (
+        f"recap_planner_alert event={event} job_dir={jd} "
+        f"stage={stage or 'full'} floor={floor_mode} "
+        f"attempted_models={','.join(attempted_models) if attempted_models else 'none'}"
+        f"{extra} transient_switches={tr_sw} quota_switches={qu_sw}"
+    )
+    _planner_logger.warning(msg)
+    if log:
+        log(f"⚠️ {msg}")
+    return msg
 
 
 def _is_gemini_key_rejection(exc: BaseException) -> bool:
@@ -247,6 +594,29 @@ def _is_gemini_transient_model_error(exc: BaseException) -> bool:
         "read timed out",
     )
     return any(marker in text for marker in markers)
+
+
+def _is_gemini_timeout_or_504(exc: BaseException) -> bool:
+    """True for HTTP 504 / deadline-exceeded / client timeout errors (D3); False for 503."""
+    if isinstance(exc, TimeoutError):
+        return True
+    if "timeout" in type(exc).__name__.lower():
+        return True
+    text = str(exc).lower()
+    if bool(re.search(r"\b503\b", text)):
+        return False
+    return any(
+        marker in text
+        for marker in (
+            "504",
+            "gateway timeout",
+            "deadline_exceeded",
+            "deadline exceeded",
+            "read timed out",
+            "timed out",
+            "timeout",
+        )
+    )
 
 
 # Batch AJ / L20: hard bounds for the Gemini worst cases.
@@ -442,6 +812,7 @@ def _configure_gemini_key_pool(
     # rebuilds it per call around the rotated starting model.
     visit_order = list(range(len(models)))
     visit_pos = 0
+    timeout_retries_on_model = 0
     # Per-request timeout clamped [20, 60] seconds.
     timeout_seconds = max(20, min(int(request_timeout_seconds), 60))
     http_options = {
@@ -449,10 +820,15 @@ def _configure_gemini_key_pool(
         "retryOptions": {"attempts": 1},
     }
 
-    def build_client(key: str) -> Any:
+    def build_client(key: str, *, req_timeout_s: int | None = None) -> Any:
+        eff_to = int(req_timeout_s) if req_timeout_s is not None else timeout_seconds
+        call_http = {
+            "timeout": eff_to * 1000,
+            "retryOptions": {"attempts": 1},
+        }
         proxy_url = str(getattr(ai, "proxy", "") or "").strip()
         if proxy_url:
-            req_http = dict(http_options)
+            req_http = dict(call_http)
             req_http["client_args"] = {"proxy": proxy_url}
             req_http["async_client_args"] = {"proxy": proxy_url}
             try:
@@ -461,7 +837,7 @@ def _configure_gemini_key_pool(
                 pass
         ai._enable_proxy()
         try:
-            return client_factory(api_key=key, http_options=http_options)
+            return client_factory(api_key=key, http_options=call_http)
         finally:
             ai._disable_proxy()
 
@@ -477,6 +853,12 @@ def _configure_gemini_key_pool(
                 return ki
         return None
 
+    def _resolve_active_timeout_seconds() -> int | None:
+        stage_now = _get_active_planner_stage(ai)
+        if not stage_now or _get_narration_floor_mode() == "legacy":
+            return None
+        return _get_stage_timeout_seconds(stage_now)
+
     def activate(mi: int, ki: int, *, reason: str | None = None) -> None:
         nonlocal model_index, key_index
         model_index = mi
@@ -484,7 +866,7 @@ def _configure_gemini_key_pool(
         keys_tried_on_model.add(ki)
         label, key = key_pool[key_index]
         model = models[model_index]
-        ai.client = build_client(key)
+        ai.client = build_client(key, req_timeout_s=_resolve_active_timeout_seconds())
         ai.text_model = model
         os.environ["GEMINI_API_KEY"] = key
         os.environ["GEMINI_TEXT_MODEL"] = model
@@ -527,13 +909,39 @@ def _configure_gemini_key_pool(
             return True
         return False
 
+    def rotate_key_on_timeout() -> bool:
+        nonlocal timeout_retries_on_model
+        max_retries = _get_critical_timeout_key_retries()
+        if timeout_retries_on_model >= max_retries:
+            return False
+        if models[model_index] in SLOW_TAIL_GEMINI_MODELS:
+            return False
+        if len(key_pool) <= 1:
+            return False
+        stride = (
+            4
+            if (len(key_pool) > 4 and len(key_pool) % 4 != 0)
+            else (2 if len(key_pool) >= 4 else 1)
+        )
+        for step in range(len(key_pool)):
+            cand = (key_index + stride + step) % len(key_pool)
+            if cand == key_index or cand in keys_tried_on_model:
+                continue
+            if _is_pair_dead(model_index, cand):
+                continue
+            timeout_retries_on_model += 1
+            activate(model_index, cand, reason="504/timeout alternate key")
+            return True
+        return False
+
     def advance_model(reason: str = "next model") -> bool:
-        nonlocal visit_pos
+        nonlocal visit_pos, timeout_retries_on_model
         for pos in range(visit_pos + 1, len(visit_order)):
             mi = visit_order[pos]
             ki = _pick_key_for_model(mi, stride_offset)
             if ki is not None:
                 visit_pos = pos
+                timeout_retries_on_model = 0
                 keys_tried_on_model.clear()
                 activate(mi, ki, reason=reason)
                 return True
@@ -554,6 +962,18 @@ def _configure_gemini_key_pool(
     tail_positions = list(range(tail_start, len(models)))
 
     def _visit_order_for(tier: str | None) -> list[int]:
+        floor_mode = _get_narration_floor_mode()
+        stage_now = _get_active_planner_stage(ai)
+        is_crit_full = (tier == "full" or stage_now in _CRITICAL_PLANNER_STAGES)
+        if is_crit_full and floor_mode == "full_only":
+            full_body = [p for p in body_positions if not _is_lite_gemini_model(models[p])]
+            full_tail = [p for p in tail_positions if not _is_lite_gemini_model(models[p])]
+            if full_body:
+                head = full_body[:2]
+                start = head[_next_model_rotation("full") % len(head)]
+                rest = [p for p in head if p != start] + full_body[len(head):]
+                return [start] + rest + full_tail
+            return list(full_tail)
         if not body_positions:
             return list(range(len(models)))
         if tier == "lite":
@@ -582,13 +1002,25 @@ def _configure_gemini_key_pool(
             return body_positions[k:] + body_positions[:k] + tail_positions
         return body_positions + tail_positions
 
+    def _remaining_full_models() -> int:
+        return sum(
+            1
+            for pos in range(visit_pos + 1, len(visit_order))
+            if not _is_lite_gemini_model(models[visit_order[pos]])
+        )
+
     def begin_call(tier: str | None = None) -> None:
         """Point the chain at this logical call's rotated starting
         model and this worker's strided starting key, skipping pairs
         already proven dead in this job."""
-        nonlocal visit_order, visit_pos
+        nonlocal visit_order, visit_pos, timeout_retries_on_model
         visit_order = _visit_order_for(tier)
+        timeout_retries_on_model = 0
         keys_tried_on_model.clear()
+        if not visit_order:
+            ai._recap_visit_empty = True
+            return
+        ai._recap_visit_empty = False
         chosen_pos = None
         chosen_ki = None
         for pos, mi in enumerate(visit_order):
@@ -610,8 +1042,12 @@ def _configure_gemini_key_pool(
     ai._recap_key_pool_size = len(key_pool)
     ai._recap_model_pool_size = len(models)
     ai._recap_model_chain = list(models)
+    ai._recap_visit_empty = False
     ai._recap_begin_gemini_call = begin_call
     ai._recap_rotate_gemini_key = rotate_key
+    ai._recap_rotate_key_on_timeout = rotate_key_on_timeout
+    ai._recap_remaining_full_models = _remaining_full_models
+    ai._recap_visit_model_count = lambda: len(visit_order)
     ai._recap_advance_gemini_model = advance_model
     ai._recap_advance_after_key_pool = advance_after_key_pool
     log(f"🔑 Gemini key pool ready — {len(key_pool)} key(s); active: {key_pool[0][0]}")
@@ -1503,10 +1939,10 @@ def _extract_json_payload(raw_text: str) -> Any:
 
 
 # Round 15 Part E: Recap planning stays Gemini PRIMARY -> Groq FALLBACK
-# (llama-3.3-70b-versatile) when the Gemini chain is exhausted. Groq's free
-# 12K tokens/min cap per account means oversize prompts must skip gracefully.
+# (qwen/qwen3.8-27b, non-critical fallback only) when the Gemini chain is exhausted.
+# Groq free-tier org caps (7K ITPM / 1K OTPM) require tight prompt & output caps.
 GROQ_RECAP_FALLBACK_MODEL = "qwen/qwen3.8-27b"
-GROQ_RECAP_MAX_PROMPT_TOKENS = 12000
+GROQ_RECAP_MAX_PROMPT_TOKENS = 6000
 
 
 def _try_groq_json_fallback(
@@ -1515,10 +1951,10 @@ def _try_groq_json_fallback(
     log: LogFn | None = None,
     requester: Callable[..., Any] | None = None,
 ) -> tuple[bool, Any]:
-    """Attempt Groq llama-3.3-70b-versatile JSON fallback after Gemini exhaustion.
+    """Attempt Groq qwen/qwen3.8-27b JSON fallback (non-critical calls only, 7K ITPM / 1K OTPM).
 
     Returns ``(True, parsed_json)`` on recovery, or ``(False, None)`` when no
-    Groq keys are configured, the prompt exceeds the 12K TPM cap, or Groq fails.
+    Groq keys are configured, the prompt exceeds the 6K ITPM guard, or Groq fails.
     """
     if _key_rotation is None:
         return False, None
@@ -1529,7 +1965,7 @@ def _try_groq_json_fallback(
         if log:
             log(
                 f"⏭️ Skipping Groq recap fallback: prompt (~{est_tokens} tokens) "
-                f"exceeds Groq free TPM cap ({GROQ_RECAP_MAX_PROMPT_TOKENS})."
+                f"exceeds Groq free ITPM cap ({GROQ_RECAP_MAX_PROMPT_TOKENS})."
             )
         return False, None
     try:
@@ -1537,7 +1973,7 @@ def _try_groq_json_fallback(
             prompt,
             model=GROQ_RECAP_FALLBACK_MODEL,
             temperature=0.25,
-            max_tokens=4096,
+            max_tokens=1000,
             timeout_seconds=45.0,
             json_mode=True,
             max_prompt_tokens=GROQ_RECAP_MAX_PROMPT_TOKENS,
@@ -1565,18 +2001,57 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
     translation/cleanup/audit batch is resent after each switch.
 
     Batch U: ``rotation_tier`` picks the call's STARTING model via the
-    pool's begin hook — "full" rotates between the two full models,
+    pool's begin hook — "full" rotates between the two full models (and under
+    ``recap_narration_floor_mode="full_only"`` never steps down to lite models),
     "wide" across every non-tail model, None keeps the natural chain
     head. Rotation happens once per logical call, before the retry
     loop, so validation retries keep the call's starting point.
 
-    Round 15 Part E: when the Gemini chain is exhausted, attempts one Groq
-    fallback leg (``llama-3.3-70b-versatile``) unless the prompt exceeds
-    Groq's 12K TPM cap. No Groq call is ever made when Gemini succeeds.
+    Round 15 Part E + Narration Floor: non-critical calls may attempt one Groq
+    fallback leg (``qwen/qwen3.8-27b``, 7K ITPM / 1K OTPM) when the Gemini chain
+    is exhausted and the prompt fits the 6K token guard; critical narration calls
+    keep Groq hard-off. No Groq call is ever made when Gemini succeeds.
     """
+    stage_name = _get_active_planner_stage(ai)
+    floor_mode = _get_narration_floor_mode()
+    is_critical = (stage_name in _CRITICAL_PLANNER_STAGES) or (rotation_tier == "full")
+    is_critical_floor = is_critical and floor_mode == "full_only"
+    if floor_mode == "legacy":
+        allow_groq = True
+    elif is_critical:
+        allow_groq = False
+    else:
+        allow_groq = _get_context_allow_groq_fallback()
+
+    telemetry = getattr(ai, "_recap_telemetry", None) if ai is not None else None
+    attempted_models: list[str] = []
+
     begin = getattr(ai, "_recap_begin_gemini_call", None)
     if callable(begin):
         begin(rotation_tier)
+    if getattr(ai, "_recap_visit_empty", False) and is_critical_floor:
+        pool_size = int(getattr(ai, "_recap_key_pool_size", 1) or 1)
+        _emit_planner_alert(
+            ai,
+            event="full_model_exhausted",
+            stage=stage_name,
+            floor_mode=floor_mode,
+            attempted_models=attempted_models,
+            log=log,
+        )
+        raise PlannerFullModelUnavailableError(_gemini_key_pool_message(pool_size, 0))
+
+    def _effective_model_count() -> int:
+        v_fn = getattr(ai, "_recap_visit_model_count", None)
+        if callable(v_fn):
+            try:
+                v_cnt = int(v_fn() or 0)
+                if v_cnt > 0:
+                    return v_cnt
+            except Exception:
+                pass
+        return int(getattr(ai, "_recap_model_pool_size", 1) or 1)
+
     last: Exception | None = None
     attempt = 1
     http_attempts = 0
@@ -1587,20 +2062,51 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
         # bounded only by pool x chain size.
         http_attempts += 1
         if http_attempts > GEMINI_JSON_MAX_HTTP_ATTEMPTS:
-            ok_groq, groq_payload = _try_groq_json_fallback(prompt, log=log)
-            if ok_groq:
-                return groq_payload
+            if allow_groq:
+                ok_groq, groq_payload = _try_groq_json_fallback(prompt, log=log)
+                if ok_groq:
+                    groq_tag = f"groq:{GROQ_RECAP_FALLBACK_MODEL}"
+                    if isinstance(telemetry, _PlannerTelemetry):
+                        telemetry.record_call(stage_name, groq_tag)
+                    if is_critical:
+                        _emit_planner_alert(
+                            ai,
+                            event="narration_degraded",
+                            stage=stage_name,
+                            floor_mode=floor_mode,
+                            attempted_models=attempted_models,
+                            serving_model=groq_tag,
+                            log=log,
+                        )
+                    return groq_payload
             pool_size = int(getattr(ai, "_recap_key_pool_size", 1) or 1)
-            model_count = int(getattr(ai, "_recap_model_pool_size", 1) or 1)
+            model_count = _effective_model_count()
             if log:
                 log(
                     f"⛔ Gemini attempt budget exhausted "
                     f"({GEMINI_JSON_MAX_HTTP_ATTEMPTS} HTTP attempts for one "
                     "logical call) — failing instead of walking the whole pool."
                 )
+            if is_critical_floor:
+                _emit_planner_alert(
+                    ai,
+                    event="full_model_exhausted",
+                    stage=stage_name,
+                    floor_mode=floor_mode,
+                    attempted_models=attempted_models,
+                    log=log,
+                )
+                raise PlannerFullModelUnavailableError(
+                    _gemini_key_pool_message(pool_size, model_count)
+                ) from last
             raise GeminiKeyPoolExhaustedError(
                 _gemini_key_pool_message(pool_size, model_count)
             ) from last
+        cur_attempt_model = str(
+            getattr(ai, "_recap_active_model", "") or getattr(ai, "text_model", "") or ""
+        )
+        if cur_attempt_model and cur_attempt_model not in attempted_models:
+            attempted_models.append(cur_attempt_model)
         try:
             ai._enable_proxy()
             try:
@@ -1617,6 +2123,9 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
                 )
             finally:
                 ai._disable_proxy()
+            served_model = str(
+                getattr(ai, "_recap_active_model", "") or getattr(ai, "text_model", "") or ""
+            )
             # Batch DN: the request succeeded — count it against the
             # serving (key, model) so the next job's pool order starts
             # from richer keys. The HTTP call consumed quota even if
@@ -1627,30 +2136,52 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
                 try:
                     _key_rotation.health_for("gemini").record_usage(
                         str(getattr(ai, "api_key", "") or ""),
-                        str(getattr(ai, "_recap_active_model", "") or getattr(ai, "text_model", "") or ""),
+                        served_model,
                     )
                 except Exception:
                     pass
             try:
                 _u_meta = getattr(response, "usage_metadata", None)
                 if _u_meta is not None:
-                    _stats = getattr(ai, "_usage_stats", None)
-                    if not isinstance(_stats, dict):
-                        _stats = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "model": ""}
-                        ai._usage_stats = _stats
-                    _stats["requests"] += 1
-                    _stats["input_tokens"] += int(getattr(_u_meta, "prompt_token_count", 0) or 0)
-                    _stats["output_tokens"] += int(getattr(_u_meta, "candidates_token_count", 0) or 0)
-                    _stats["model"] = str(getattr(ai, "_recap_active_model", "") or getattr(ai, "text_model", "") or "")
+                    _ptok = int(getattr(_u_meta, "prompt_token_count", 0) or 0)
+                    _otok = int(getattr(_u_meta, "candidates_token_count", 0) or 0)
+                    if isinstance(telemetry, _PlannerTelemetry):
+                        telemetry.record_usage_tokens(
+                            ai, model=served_model, prompt_tokens=_ptok, output_tokens=_otok
+                        )
+                    else:
+                        _stats = getattr(ai, "_usage_stats", None)
+                        if not isinstance(_stats, dict):
+                            _stats = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "model": ""}
+                            ai._usage_stats = _stats
+                        _stats["requests"] += 1
+                        _stats["input_tokens"] += _ptok
+                        _stats["output_tokens"] += _otok
+                        _stats["model"] = served_model
             except Exception:
                 pass
-            return _extract_json_payload(getattr(response, "text", ""))
+            parsed_payload = _extract_json_payload(getattr(response, "text", ""))
+            if isinstance(telemetry, _PlannerTelemetry):
+                telemetry.record_call(stage_name, served_model)
+            if is_critical and floor_mode != "legacy" and _is_degraded_narration_model(served_model):
+                _emit_planner_alert(
+                    ai,
+                    event="narration_degraded",
+                    stage=stage_name,
+                    floor_mode=floor_mode,
+                    attempted_models=attempted_models,
+                    serving_model=served_model,
+                    log=log,
+                )
+            return parsed_payload
         except Exception as exc:
             last = exc
             active_key = str(getattr(ai, "_recap_active_key_label", "GEMINI_API_KEY"))
             active_model = str(getattr(ai, "_recap_active_model", getattr(ai, "text_model", "Gemini")))
 
             if _is_gemini_key_rejection(exc):
+                if isinstance(telemetry, _PlannerTelemetry):
+                    telemetry.record_switch(stage_name, kind="quota")
                 if log:
                     log(f"⚠️ {active_model} | {active_key} quota/auth rejection; trying next key...")
                 rotate = getattr(ai, "_recap_rotate_gemini_key", None)
@@ -1670,32 +2201,105 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
                     except Exception as model_exc:
                         raise RuntimeError(f"Gemini model switch failed: {model_exc}") from model_exc
 
-                ok_groq, groq_payload = _try_groq_json_fallback(prompt, log=log)
-                if ok_groq:
-                    return groq_payload
+                if allow_groq:
+                    ok_groq, groq_payload = _try_groq_json_fallback(prompt, log=log)
+                    if ok_groq:
+                        groq_tag = f"groq:{GROQ_RECAP_FALLBACK_MODEL}"
+                        if isinstance(telemetry, _PlannerTelemetry):
+                            telemetry.record_call(stage_name, groq_tag)
+                        if is_critical:
+                            _emit_planner_alert(
+                                ai,
+                                event="narration_degraded",
+                                stage=stage_name,
+                                floor_mode=floor_mode,
+                                attempted_models=attempted_models,
+                                serving_model=groq_tag,
+                                log=log,
+                            )
+                        return groq_payload
                 pool_size = int(getattr(ai, "_recap_key_pool_size", 1) or 1)
-                model_count = int(getattr(ai, "_recap_model_pool_size", 1) or 1)
+                model_count = _effective_model_count()
                 if log:
                     log(f"⛔ Gemini fallback exhausted at {active_model}; no model/key remains.")
+                if is_critical_floor:
+                    _emit_planner_alert(
+                        ai,
+                        event="full_model_exhausted",
+                        stage=stage_name,
+                        floor_mode=floor_mode,
+                        attempted_models=attempted_models,
+                        log=log,
+                    )
+                    raise PlannerFullModelUnavailableError(
+                        _gemini_key_pool_message(pool_size, model_count)
+                    ) from exc
                 raise GeminiKeyPoolExhaustedError(_gemini_key_pool_message(pool_size, model_count)) from exc
 
             if _is_gemini_transient_model_error(exc):
-                # Required behavior: 503 / high-demand / timeout skips the rest of
-                # the current model's keys and starts the next model from Key 1.
-                if log:
-                    log(f"⚠️ {active_model} service/timeout error; switching to next model from Key 1...")
-                next_model = getattr(ai, "_recap_advance_gemini_model", None)
-                if callable(next_model):
-                    try:
-                        if next_model("503/high-demand/timeout"):
-                            continue  # exact same prompt; validation retry is untouched
-                    except Exception as model_exc:
-                        raise RuntimeError(f"Gemini model switch failed: {model_exc}") from model_exc
-                ok_groq, groq_payload = _try_groq_json_fallback(prompt, log=log)
-                if ok_groq:
-                    return groq_payload
+                if isinstance(telemetry, _PlannerTelemetry):
+                    telemetry.record_switch(stage_name, kind="transient")
+                # D3: on critical stages (non-legacy), HTTP 504 / client timeout retries
+                # one strided alternate key on the same full model before advancing;
+                # HTTP 503 advances to the next model immediately.
+                if (
+                    is_critical
+                    and floor_mode != "legacy"
+                    and _is_gemini_timeout_or_504(exc)
+                ):
+                    rem_full_fn = getattr(ai, "_recap_remaining_full_models", None)
+                    rem_full = int(rem_full_fn()) if callable(rem_full_fn) else 0
+                    if http_attempts + rem_full < MAX_CRITICAL_TRANSIENT_HTTP_ATTEMPTS:
+                        retry_timeout_fn = getattr(ai, "_recap_rotate_key_on_timeout", None)
+                        if callable(retry_timeout_fn):
+                            try:
+                                if retry_timeout_fn():
+                                    continue  # exact same prompt; validation retry is untouched
+                            except Exception as retry_exc:
+                                raise RuntimeError(f"Gemini timeout key switch failed: {retry_exc}") from retry_exc
+                if (not is_critical_floor) or (http_attempts < MAX_CRITICAL_TRANSIENT_HTTP_ATTEMPTS):
+                    if log:
+                        log(f"⚠️ {active_model} service/timeout error; switching to next model from Key 1...")
+                    next_model = getattr(ai, "_recap_advance_gemini_model", None)
+                    if callable(next_model):
+                        try:
+                            if next_model("503/high-demand/timeout"):
+                                continue  # exact same prompt; validation retry is untouched
+                        except Exception as model_exc:
+                            raise RuntimeError(f"Gemini model switch failed: {model_exc}") from model_exc
+                if allow_groq:
+                    ok_groq, groq_payload = _try_groq_json_fallback(prompt, log=log)
+                    if ok_groq:
+                        groq_tag = f"groq:{GROQ_RECAP_FALLBACK_MODEL}"
+                        if isinstance(telemetry, _PlannerTelemetry):
+                            telemetry.record_call(stage_name, groq_tag)
+                        if is_critical:
+                            _emit_planner_alert(
+                                ai,
+                                event="narration_degraded",
+                                stage=stage_name,
+                                floor_mode=floor_mode,
+                                attempted_models=attempted_models,
+                                serving_model=groq_tag,
+                                log=log,
+                            )
+                        return groq_payload
                 if log:
                     log(f"⛔ Final Gemini model failed with service/timeout error: {exc}")
+                if is_critical_floor:
+                    pool_size = int(getattr(ai, "_recap_key_pool_size", 1) or 1)
+                    model_count = _effective_model_count()
+                    _emit_planner_alert(
+                        ai,
+                        event="full_model_exhausted",
+                        stage=stage_name,
+                        floor_mode=floor_mode,
+                        attempted_models=attempted_models,
+                        log=log,
+                    )
+                    raise PlannerFullModelUnavailableError(
+                        _gemini_key_pool_message(pool_size, model_count)
+                    ) from exc
                 raise RuntimeError(f"Gemini fallback chain exhausted after service/timeout error: {exc}") from exc
 
             if log:
@@ -1748,6 +2352,9 @@ def build_story_context(
                 if 0 <= completed <= len(batches) and isinstance(saved_memory, dict):
                     memory = saved_memory
                     if completed:
+                        _ctx_tel = _ensure_planner_telemetry(ai)
+                        if _ctx_tel is not None and isinstance(saved.get("planner_models"), Mapping):
+                            _ctx_tel.merge_snapshot(saved["planner_models"], only_stages=("context",))
                         log(f"♻️ Story Context resume — {completed}/{len(batches)} batches already done")
                 else:
                     completed = 0
@@ -1818,8 +2425,10 @@ EXISTING MEMORY:
 SOURCE CHUNK {i}/{len(batches)}:
 {_source_lines(batch)}
 """
+        _ensure_planner_telemetry(ai)
         try:
-            data = _gemini_json(ai, prompt, log=log, rotation_tier="lite")
+            with _planner_stage(ai, "context"):
+                data = _gemini_json(ai, prompt, log=log, rotation_tier="lite")
             if not isinstance(data, dict):
                 raise RuntimeError("Story context response must be a JSON object")
         except (GeminiKeyPoolExhaustedError, InterruptedError):
@@ -1841,12 +2450,14 @@ SOURCE CHUNK {i}/{len(batches)}:
             "unresolved": list(data.get("unresolved") or []),
         }
         if checkpoint_path:
+            _ctx_tel_now = getattr(ai, "_recap_telemetry", None) if ai is not None else None
             _atomic_json(checkpoint_path, {
                 "planner_mode": PLANNER_MODE,
                 "source_fingerprint": source_fingerprint,
                 "completed_batches": i,
                 "total_batches": len(batches),
                 "context": memory,
+                "planner_models": _ctx_tel_now.to_dict() if isinstance(_ctx_tel_now, _PlannerTelemetry) else {},
             })
         log(f"🧠 Story Context {i}/{len(batches)} updated")
     return memory
@@ -2253,9 +2864,11 @@ CRITICAL OUTPUT ID PROTOCOL:
 """
     prompt = base_prompt
     last: Exception | None = None
+    _ensure_planner_telemetry(ai)
     for attempt in range(1, 4):
         try:
-            payload = _gemini_json(ai, prompt, retries=1, log=log, rotation_tier="full")
+            with _planner_stage(ai, "translate"):
+                payload = _gemini_json(ai, prompt, retries=1, log=log, rotation_tier="full")
             translated = _validate_translation_items(current, payload, log=log)
             for row in translated:
                 row["translation"] = _enforce_style_and_gender_particles(
@@ -2699,8 +3312,10 @@ def _compress_overbudget_rows(
             max_video_slow=slow_cap,
             round_idx=round_idx,
         )
+        _ensure_planner_telemetry(ai)
         try:
-            payload = _gemini_json(ai, compress_prompt, retries=2, log=log, rotation_tier="full")
+            with _planner_stage(ai, "compress"):
+                payload = _gemini_json(ai, compress_prompt, retries=2, log=log, rotation_tier="full")
         except GeminiKeyPoolExhaustedError:
             raise
         except Exception as exc:
@@ -2919,9 +3534,11 @@ Your checks[].id list MUST equal exactly: {exact_ids_json}
 """
         prompt = base_prompt
         last_error: Exception | None = None
+        _ensure_planner_telemetry(ai)
         for attempt in range(1, 3):
             try:
-                payload = _gemini_json(ai, prompt, retries=2, log=log, rotation_tier="full")
+                with _planner_stage(ai, "audit"):
+                    payload = _gemini_json(ai, prompt, retries=2, log=log, rotation_tier="full")
                 checks = payload.get("checks") if isinstance(payload, dict) else None
                 if not isinstance(checks, list):
                     raise ValueError("audit response must contain a checks array")
@@ -3311,6 +3928,8 @@ def translate_batches_in_parallel(
         last_index = unit_index[int(batch[-1]["id"])]
         return units[last_index + 1: last_index + 1 + lookahead] if lookahead else []
 
+    _shared_tel = _ensure_planner_telemetry(ai)
+    _shared_stats = _ensure_shared_usage_stats(ai)
     results: dict[int, list[dict[str, Any]]] = {}
     errors: dict[int, BaseException] = {}
 
@@ -3341,6 +3960,17 @@ def translate_batches_in_parallel(
                 raise InterruptedError("STOP requested during timestamp translation")
             log(f"🌐 Translate batch {bi + 1}/{len(batches)} — IDs {batch[0]['id']:05d}–{batch[-1]['id']:05d}")
             _w_ai = worker_ai_factory(pos % workers) if _factory_accepts_idx else worker_ai_factory()
+            if _w_ai is not None:
+                if _shared_tel is not None:
+                    try:
+                        _w_ai._recap_telemetry = _shared_tel
+                    except Exception:
+                        pass
+                if _shared_stats is not None:
+                    try:
+                        _w_ai._usage_stats = _shared_stats
+                    except Exception:
+                        pass
             results[bi] = translate_batch(
                 _w_ai,
                 source_title=source_title,
@@ -3371,7 +4001,7 @@ def translate_batches_in_parallel(
                 saved = len(translated_all)
                 remaining = len(units) - saved
                 log(f"💾 Translation checkpoint safe — {saved}/{len(units)} units saved; {remaining} remaining")
-                raise GeminiKeyPoolExhaustedError(
+                raise type(exc)(
                     f"{exc}\n\nSaved progress: {saved}/{len(units)} units; "
                     f"remaining: {remaining}. Resume will start at ID {int(batch[0]['id']):05d}."
                 ) from exc
@@ -3727,8 +4357,12 @@ class RecapPlanBuilder:
             else {}
         )
 
-        with _pushd(self.runtime_root):
+        _job_tel: _PlannerTelemetry | None = None
+        try:
+          with _pushd(self.runtime_root):
             ai = ai_mod.AIService()
+            _job_tel = _ensure_planner_telemetry(ai, job_dir_name=job_dir.name)
+            _ensure_shared_usage_stats(ai)
             self.log(f"🤖 Gemini primary text model: {ai.text_model}")
             _configure_gemini_key_pool(
                 ai,
@@ -3758,6 +4392,7 @@ class RecapPlanBuilder:
                 "planner_mode": PLANNER_MODE,
                 "source_fingerprint": context_source_fp,
                 "context": story_context,
+                "planner_models": _job_tel.to_dict() if _job_tel is not None else {},
             })
 
             self.progress(2, 4, "Timestamp translation")
@@ -3765,9 +4400,12 @@ class RecapPlanBuilder:
             t_translate_start = time.monotonic()
             batches = _batch_by_size(units, max_items=self.translation_batch_max_items, max_chars=12000)
             translated_all: list[dict[str, Any]] = []
+            _saved_trans_models: Mapping[str, Any] | None = None
             if reuse and translations_file.is_file():
                 try:
                     saved = json.loads(translations_file.read_text(encoding="utf-8"))
+                    if isinstance(saved.get("planner_models"), Mapping):
+                        _saved_trans_models = saved.get("planner_models")
                     saved_items = saved.get("items") or []
                     if (saved.get("planner_mode") == PLANNER_MODE and saved.get("source_fingerprint") == fp
                             and str(saved.get("segmentation_profile") or "") == segmentation_profile
@@ -3838,6 +4476,7 @@ class RecapPlanBuilder:
                     "completed": len(rows),
                     "total": len(units),
                     "items": list(rows),
+                    "planner_models": _job_tel.to_dict() if _job_tel is not None else {},
                 })
 
             _dead_model_keys: set[tuple[str, str]] = set()
@@ -3871,6 +4510,8 @@ class RecapPlanBuilder:
                     translated_all = [x for x in translated_all if int(x["id"]) < batch_ids[0]]
                     completed_ids = {int(x["id"]) for x in translated_all}
                 pending.append(bi0)
+            if translated_all and _saved_trans_models is not None and _job_tel is not None:
+                _job_tel.merge_snapshot(_saved_trans_models, only_stages=("translate", "audit", "compress"))
 
             if translated_all and _overbudget_rows(
                 translated_all, voice_speed=self.voice_speed, max_video_slow=self.max_video_slow
@@ -3962,7 +4603,7 @@ class RecapPlanBuilder:
                         saved = len(translated_all)
                         remaining = len(units) - saved
                         self.log(f"💾 Translation checkpoint safe — {saved}/{len(units)} units saved; {remaining} remaining")
-                        raise GeminiKeyPoolExhaustedError(
+                        raise type(exc)(
                             f"{exc}\n\nSaved progress: {saved}/{len(units)} units; "
                             f"remaining: {remaining}. Resume will start at ID {batch_ids[0]:05d}."
                         ) from exc
@@ -3991,7 +4632,16 @@ class RecapPlanBuilder:
                     translated_all.extend(translated)
                     completed_ids.update(int(x["id"]) for x in translated)
                     _write_translations_checkpoint(translated_all)
-
+        except GeminiKeyPoolExhaustedError:
+            if _job_tel is not None:
+                try:
+                    _cur_st = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else {}
+                    if isinstance(_cur_st, dict):
+                        _cur_st["planner_models"] = _job_tel.to_dict()
+                        _atomic_json(state_file, _cur_st)
+                except Exception:
+                    pass
+            raise
 
         # Ending-credit audit repair: drop any trailing source-channel credit line before synthesis
         repaired_translated = audit_script_ending_credit(translated_all)
@@ -4035,6 +4685,8 @@ class RecapPlanBuilder:
         plan["part_summary"] = " | ".join(_plot_tail + _tail_lines)[:380]
         stage_timings["plan"] = round(max(0.0, time.monotonic() - t_plan_start), 3)
         plan["stage_timings"] = stage_timings
+        _planner_models_out = _job_tel.to_dict() if _job_tel is not None else {}
+        plan["planner_models"] = _planner_models_out
         _api_usage = getattr(ai, "_usage_stats", None)
         if isinstance(_api_usage, dict):
             plan["api_usage"] = dict(_api_usage)
@@ -4079,7 +4731,22 @@ class RecapPlanBuilder:
             "translation_ready": True,
             "plan_ready": True,
             "atomic_units": len(translated_all),
+            "planner_models": _planner_models_out,
         })
+        if _job_tel is not None:
+            _summary_line = _job_tel.format_summary_line(
+                job_dir_label=job_dir.name,
+                style=self.narrative_style,
+                units_count=len(plan["segments"]),
+                batches_count=len(batches),
+            )
+            _planner_logger.info(_summary_line)
+            self.log(_summary_line)
         self.progress(4, 4, "Plan ready")
         self.log(f"✅ smart_sync_plan.json READY — V2-style local sync units={len(plan['segments'])}")
         return plan_file, plan
+
+
+for _planner_mod_alias in ("app.services.recap_engine.recap_planner", "recap_planner"):
+    sys.modules.setdefault(_planner_mod_alias, sys.modules[__name__])
+

@@ -2280,6 +2280,10 @@ async def _persist_recap_script_ready(entry: dict) -> None:
             state["source_path"] = entry.get("source_path")
             state["segments_count"] = int(entry.get("segments_count") or 0)
             state["script_ready_at"] = entry.get("script_ready_at")
+            if entry.get("stage_timings"):
+                state["stage_timings"] = dict(entry.get("stage_timings") or {})
+            if entry.get("planner_models"):
+                state["planner_models"] = dict(entry.get("planner_models") or {})
             job.recap_config = json.dumps(state, ensure_ascii=False)
             await session.commit()
     except Exception as exc:
@@ -2311,10 +2315,84 @@ async def _persist_recap_warnings(entry: dict) -> None:
             state["warnings"] = list(entry.get("warnings") or [])
             if entry.get("stage_timings"):
                 state["stage_timings"] = dict(entry.get("stage_timings") or {})
+            if entry.get("planner_models"):
+                state["planner_models"] = dict(entry.get("planner_models") or {})
             job.recap_config = json.dumps(state, ensure_ascii=False)
             await session.commit()
     except Exception as exc:
         logger.warning(f"Could not persist recap warnings for {job_id}: {exc}")
+
+
+def _merge_planner_models_dicts(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge one or more ``planner_models`` telemetry dicts (e.g. across split parts)."""
+    valid = [s for s in (snapshots or []) if isinstance(s, dict) and s]
+    if not valid:
+        return {}
+    if len(valid) == 1:
+        return dict(valid[0])
+    try:
+        from app.services.recap_engine.recap_planner import _PlannerTelemetry
+
+        acc = _PlannerTelemetry()
+        first_floor = None
+        for snap in valid:
+            if not first_floor and snap.get("floor_mode"):
+                first_floor = str(snap["floor_mode"])
+            acc.merge_snapshot(snap)
+        return acc.to_dict(floor_mode=first_floor)
+    except Exception:
+        return dict(valid[0])
+
+
+def _read_partial_planner_models(job_dir: Optional[Path]) -> dict[str, Any]:
+    """Extract partial ``planner_models`` from workspace/segment JSON checkpoints on failure."""
+    if job_dir is None or not isinstance(job_dir, Path) or not job_dir.is_dir():
+        return {}
+    cand_dirs: list[Path] = []
+    ws = job_dir / "workspace"
+    if ws.is_dir():
+        cand_dirs.append(ws)
+    cand_dirs.append(job_dir)
+    try:
+        for child in sorted(job_dir.iterdir(), key=lambda p: p.name):
+            if child.is_dir() and child.name.startswith("seg"):
+                seg_ws = child / "workspace"
+                cand_dirs.append(seg_ws if seg_ws.is_dir() else child)
+    except Exception:
+        pass
+    collected: list[dict[str, Any]] = []
+    seen_dirs: set[Path] = set()
+    for d in cand_dirs:
+        try:
+            rd = d.resolve()
+        except Exception:
+            rd = d
+        if rd in seen_dirs or not d.is_dir():
+            continue
+        seen_dirs.add(rd)
+        best_for_dir: dict[str, Any] = {}
+        for fname in (
+            "smart_sync_plan.json",
+            "planner_checkpoint.json",
+            "timestamp_translations.json",
+            "story_context.json",
+            "story_context_checkpoint.json",
+        ):
+            fp = d / fname
+            if not fp.is_file():
+                continue
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                pm = data.get("planner_models") if isinstance(data, dict) else None
+                if isinstance(pm, dict) and pm:
+                    best_for_dir = pm
+                    if fname in ("smart_sync_plan.json", "planner_checkpoint.json"):
+                        break
+            except Exception:
+                continue
+        if best_for_dir:
+            collected.append(best_for_dir)
+    return _merge_planner_models_dicts(collected)
 
 
 def _restore_script_ready_from_db(job, user=None) -> Optional[dict]:
@@ -9653,6 +9731,7 @@ async def _execute_recap_background_job(
         RecapFreeQuotaExhaustedError,
         RecapParkRequested,
     )
+    from app.services.recap_engine.recap_planner import PlannerFullModelUnavailableError
     entry = RECAP_JOBS_REGISTRY.get(job_id)
     if not entry:
         return
@@ -9943,6 +10022,10 @@ async def _execute_recap_background_job(
             entry["is_vip"] = bool(is_vip)
             entry["credit_deducted"] = bool(credit_deducted)
             entry["segments_count"] = int(plan_res.get("segments") or 0)
+            if isinstance(plan_res.get("stage_timings"), dict) and plan_res["stage_timings"]:
+                entry["stage_timings"] = dict(plan_res["stage_timings"])
+            if isinstance(plan_res.get("planner_models"), dict) and plan_res["planner_models"]:
+                entry["planner_models"] = dict(plan_res["planner_models"])
             entry["status"] = "SCRIPT_READY"
             entry["progress_percent"] = 100
             entry["progress_step"] = "2/4"
@@ -10157,6 +10240,7 @@ async def _execute_recap_background_job(
         _seg_voice_outcomes: list[dict] = []
         _seg_media_records: list[tuple[int, Optional[str], Optional[str], Optional[float]]] = []
         _seg_stage_timings: list[dict] = []
+        _seg_planner_models: list[dict] = []
         _seg_api_usage: dict[str, Any] = {"requests": 0, "input_tokens": 0, "output_tokens": 0, "model": ""}
         _total_tts_runtime: float = 0.0
         _partial_delivered: bool = False
@@ -10224,6 +10308,8 @@ async def _execute_recap_background_job(
                         _seg_voice_outcomes.append(seg_res["voice_outcome"])
                     if isinstance(seg_res.get("stage_timings"), dict):
                         _seg_stage_timings.append(seg_res["stage_timings"])
+                    if isinstance(seg_res.get("planner_models"), dict) and seg_res["planner_models"]:
+                        _seg_planner_models.append(seg_res["planner_models"])
                     _su = seg_res.get("api_usage") or {}
                     if isinstance(_su, dict):
                         _seg_api_usage["requests"] += int(_su.get("requests") or 0)
@@ -10267,9 +10353,11 @@ async def _execute_recap_background_job(
                     RecapParkRequested,
                     RecapFreeQuotaExhaustedError,
                     RecapCloneSynthesisError,
+                    PlannerFullModelUnavailableError,
                 ):
-                    # Part 1 (#2) & Part 2: NEVER swallow park or clone-quota/synthesis
-                    # errors into a partial-video delivery on part 2+!
+                    # Part 1 (#2), Part 2 & Narration Floor D4: NEVER swallow park,
+                    # clone-quota/synthesis, or full-model exhaustion errors into a
+                    # partial-video delivery on part 2+!
                     raise
                 except Exception as _seg_err:
                     if len(part_urls) >= 1:
@@ -10400,9 +10488,14 @@ async def _execute_recap_background_job(
                     if isinstance(_sv, (int, float)):
                         _agg_st[_sk] = round(_agg_st.get(_sk, 0.0) + float(_sv), 3)
             entry["stage_timings"] = _agg_st
+            _merged_pm = _merge_planner_models_dicts(_seg_planner_models)
+            if _merged_pm:
+                entry["planner_models"] = _merged_pm
         else:
             entry["warnings"] = list(recap_res.get("warnings") or [])
             entry["stage_timings"] = dict(recap_res.get("stage_timings") or {})
+            if isinstance(recap_res.get("planner_models"), dict) and recap_res["planner_models"]:
+                entry["planner_models"] = dict(recap_res["planner_models"])
 
         entry["video_path"] = video_path
         entry["audio_path"] = audio_path
@@ -10613,6 +10706,8 @@ async def _execute_recap_background_job(
                     recap_cfg_dict["final_script"] = final_script_text
                 if entry.get("stage_timings"):
                     recap_cfg_dict["stage_timings"] = entry["stage_timings"]
+                if entry.get("planner_models"):
+                    recap_cfg_dict["planner_models"] = entry["planner_models"]
                 if "script_ready" in recap_cfg_dict:
                     recap_cfg_dict["script_ready"] = False
                 recap_cfg_dict["partial_delivered"] = bool(_partial_delivered)
@@ -10701,12 +10796,22 @@ async def _execute_recap_background_job(
 
                     # Record Cost Telemetry (actual measured tokens / audio / runtime / bandwidth)
                     if _seg_api_usage["requests"] > 0 or _seg_api_usage["input_tokens"] > 0:
+                        _pm_narr = list(
+                            (recap_cfg_dict.get("planner_models") or entry.get("planner_models") or {})
+                            .get("narration_models")
+                            or []
+                        )
+                        _cost_model = (
+                            (_pm_narr[0] if _pm_narr else "")
+                            or _seg_api_usage["model"]
+                            or "gemini-3.6-flash"
+                        )
                         await record_cost_telemetry(
                             session,
                             job_id=job_id,
                             user_id=user_id,
                             provider="gemini_text",
-                            model_name=_seg_api_usage["model"] or "gemini-2.5-flash",
+                            model_name=_cost_model,
                             requests_count=_seg_api_usage["requests"],
                             input_tokens=_seg_api_usage["input_tokens"],
                             output_tokens=_seg_api_usage["output_tokens"],
@@ -11106,6 +11211,8 @@ async def _execute_recap_background_job(
                 eta=_eta_str,
                 bal=_bal_str,
             )
+        elif isinstance(e, PlannerFullModelUnavailableError):
+            display_err = t("recap_failure_reason_planner_congestion", _err_lang)
         elif isinstance(e, RecapCloneSynthesisError):
             _low_ce = str(e).lower()
             if (
@@ -11123,14 +11230,39 @@ async def _execute_recap_background_job(
                 "ခဏစောင့်ပြီး ပြန်စမ်းကြည့်ပါ ခင်ဗျာ။"
             )
         entry["error_message"] = display_err
+        _partial_pm: dict[str, Any] = {}
+        if isinstance(entry.get("planner_models"), dict) and entry["planner_models"]:
+            _partial_pm = dict(entry["planner_models"])
+        else:
+            _partial_snaps = list(_seg_planner_models) if "_seg_planner_models" in locals() else []
+            _disk_pm = _read_partial_planner_models(job_dir) if ("job_dir" in locals() and job_dir) else {}
+            if _disk_pm:
+                _partial_snaps.append(_disk_pm)
+            _partial_pm = _merge_planner_models_dicts(_partial_snaps)
+            if _partial_pm:
+                entry["planner_models"] = _partial_pm
         try:
             from app.db.session import AsyncSessionLocal
             async with AsyncSessionLocal() as session:
+                _extra_fail_vals: dict[str, Any] = {}
+                if _partial_pm:
+                    _fail_job = await session.get(Job, job_id)
+                    _fail_cfg: dict[str, Any] = {}
+                    if _fail_job is not None and _fail_job.recap_config:
+                        try:
+                            _parsed_fc = json.loads(_fail_job.recap_config)
+                            if isinstance(_parsed_fc, dict):
+                                _fail_cfg = _parsed_fc
+                        except Exception:
+                            _fail_cfg = {}
+                    _fail_cfg["planner_models"] = _partial_pm
+                    _extra_fail_vals["recap_config"] = json.dumps(_fail_cfg, ensure_ascii=False)
                 await session.execute(
                     update(Job).where(Job.id == job_id).values(
                         status=JobStatus.FAILED.value,
                         error_message=display_err,
                         finished_at=func.now(),
+                        **_extra_fail_vals,
                     )
                 )
                 await session.commit()
@@ -15690,9 +15822,15 @@ def _aggregate_recap_stage_timings(
     stage_buckets: dict[str, list[float]] = {k: [] for k in _RECAP_STAGE_TIMINGS_STAGES}
     totals: list[float] = []
     jobs_with_timings = 0
+    pm_jobs_with_models = 0
+    pm_degraded_count = 0
+    pm_degraded_job_ids: list[str] = []
+    pm_narration_model_counts: dict[str, int] = {}
+    pm_transient_switch_jobs = 0
 
     for _job_id, raw_cfg, started_at, finished_at in rows:
         timings: dict[str, float] = {}
+        blob = None
         if raw_cfg:
             try:
                 blob = json.loads(raw_cfg)
@@ -15734,6 +15872,39 @@ def _aggregate_recap_stage_timings(
         if has_any_stage or timings:
             jobs_with_timings += 1
 
+        raw_pm = blob.get("planner_models") if isinstance(blob, dict) else None
+        if isinstance(raw_pm, dict) and raw_pm:
+            pm_jobs_with_models += 1
+            if bool(raw_pm.get("narration_degraded")) or bool(raw_pm.get("degraded_stages")):
+                pm_degraded_count += 1
+                pm_degraded_job_ids.append(str(_job_id))
+            narr_list = raw_pm.get("narration_models")
+            seen_job_models: list[str] = []
+            if isinstance(narr_list, list) and narr_list:
+                for m in narr_list:
+                    ms = str(m or "").strip()
+                    if ms and ms not in seen_job_models:
+                        seen_job_models.append(ms)
+            elif isinstance(raw_pm.get("stages"), dict):
+                for crit_st in ("translate", "audit", "compress"):
+                    st_map = (raw_pm["stages"].get(crit_st) or {}).get("models") if isinstance(raw_pm["stages"].get(crit_st), dict) else None
+                    if isinstance(st_map, dict):
+                        for m, cnt in st_map.items():
+                            ms = str(m or "").strip()
+                            if ms and int(cnt or 0) > 0 and ms not in seen_job_models:
+                                seen_job_models.append(ms)
+            for ms in seen_job_models:
+                pm_narration_model_counts[ms] = pm_narration_model_counts.get(ms, 0) + 1
+            pm_stages = raw_pm.get("stages")
+            if isinstance(pm_stages, dict):
+                tot_tr_sw = sum(
+                    int((st_v or {}).get("transient_switches") or 0)
+                    for st_v in pm_stages.values()
+                    if isinstance(st_v, dict)
+                )
+                if tot_tr_sw > 0:
+                    pm_transient_switch_jobs += 1
+
     return {
         "sample_limit": sample_limit,
         "jobs_scanned": len(rows),
@@ -15743,6 +15914,13 @@ def _aggregate_recap_stage_timings(
             for stage in _RECAP_STAGE_TIMINGS_STAGES
         },
         "total": _summarize_timing_samples(totals),
+        "planner_models": {
+            "jobs_with_models": pm_jobs_with_models,
+            "degraded_count": pm_degraded_count,
+            "degraded_job_ids": pm_degraded_job_ids,
+            "narration_model_counts": pm_narration_model_counts,
+            "transient_switch_jobs": pm_transient_switch_jobs,
+        },
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "cached": False,
     }
