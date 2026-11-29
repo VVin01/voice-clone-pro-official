@@ -4,7 +4,7 @@ Design source: ``gpu_tier_design_report.md`` (consult 2026-11-29, owner decision
 D1–D13 + the GPU-concurrency amendment). This module owns everything RunPod:
 
 * ``RunPodClient`` — async ``/run`` + ``/status`` polling (never ``/runsync``),
-  ``/cancel``, ``/health`` and the ``myself { clientBalance }`` GraphQL query.
+  ``/cancel``, ``/health`` and the ``myself { clientBalance currentSpendPerHr }`` GraphQL query.
   Every ``/run`` carries the per-request ``policy`` (ttl 900 000 ms as a privacy
   control, executionTimeout from ``gpu_slice_timeout_s``).
 * The error taxonomy the worker relies on (report Q8 trap #2 — load-bearing):
@@ -90,7 +90,10 @@ REFERENCE_FLAC_MAX_BYTES = 7 * 1024 * 1024
 STATE_FRESH_MAX_AGE_S = 900.0  # older balance snapshot = "unknown"
 PROJECTION_MULTIPLIER = 1.5
 STALE_COMFORT_MULTIPLIER = 2.0  # stale snapshot needs >= 2x the floor left after projection
-STUCK_WORKER_ALERT_S = 180.0
+STUCK_WORKER_ALERT_S = 600.0
+STUCK_WORKER_REALERT_S = 3600.0
+PHANTOM_WORKER_LOG_INTERVAL_S = 3600.0
+BALANCE_DROP_EVIDENCE_USD = 0.005
 DEFAULT_RECONCILE_K = 1.15
 RECONCILE_K_MIN = 0.8
 RECONCILE_K_MAX = 3.0
@@ -332,14 +335,31 @@ _STATE_CACHE: tuple[float, dict[str, Any]] | None = None
 def _default_state() -> dict[str, Any]:
     return {
         "breaker": {"open_until": 0.0, "reason": "", "opened_at": 0.0},
-        "balance": {"usd": None, "ts": 0.0, "account": ""},
-        "health": {"ts": 0.0, "workers": {}, "jobs": {}, "throttled_empty_since": None,
-                   "busy_idle_since": None},
+        "balance": {
+            "usd": None,
+            "ts": 0.0,
+            "account": "",
+            "spend_per_hr_usd": 0.0,
+            "prev_usd": None,
+        },
+        "health": {
+            "ts": 0.0,
+            "workers": {},
+            "jobs": {},
+            "throttled_empty_since": None,
+            "busy_idle_since": None,
+            "busy_idle_alerted": False,
+            "prev_no_jobs": False,
+        },
         "spend_since_snapshot_usd": 0.0,
         "reconcile": {"k": DEFAULT_RECONCILE_K, "day": "", "est_sum_usd": 0.0,
                       "raw_sum_usd": 0.0, "actual_delta_usd": None, "ts": 0.0,
                       "day_start_balance": None},
-        "alerts": {"low_balance_alerted": False, "stuck_alerted_ts": 0.0},
+        "alerts": {
+            "low_balance_alerted": False,
+            "stuck_alerted_ts": 0.0,
+            "phantom_logged_ts": 0.0,
+        },
         "last_check_ts": 0.0,
     }
 
@@ -706,6 +726,30 @@ def _ms_to_s(val: Any) -> float:
         return 0.0
 
 
+class BalanceResult(float):
+    """RunPod GraphQL ``myself`` balance in USD (a ``float``) carrying
+    ``spend_per_hr_usd`` from the same single GraphQL query."""
+
+    spend_per_hr_usd: float
+
+    def __new__(cls, usd: float, spend_per_hr_usd: float = 0.0) -> "BalanceResult":
+        obj = super().__new__(cls, float(usd))
+        try:
+            sp = float(spend_per_hr_usd or 0.0)
+        except (TypeError, ValueError):
+            sp = 0.0
+        obj.spend_per_hr_usd = sp if (math.isfinite(sp) and sp > 0.0) else 0.0
+        return obj
+
+    @property
+    def usd(self) -> float:
+        return float(self)
+
+    @property
+    def current_spend_per_hr(self) -> float:
+        return self.spend_per_hr_usd
+
+
 @dataclass
 class SliceResult:
     output: dict[str, Any]
@@ -835,8 +879,8 @@ class RunPodClient:
         except Exception:
             return None
 
-    def balance(self) -> Optional[float]:
-        query = {"query": "query { myself { clientBalance } }"}
+    def balance(self) -> Optional[BalanceResult]:
+        query = {"query": "query { myself { clientBalance currentSpendPerHr } }"}
         attempts = (
             (RUNPOD_GRAPHQL_URL, self._headers()),
             (f"{RUNPOD_GRAPHQL_URL}?api_key={self.account.api_key}", {"Content-Type": "application/json"}),
@@ -850,8 +894,22 @@ class RunPodClient:
                 if not (200 <= code < 300):
                     return None
                 data = resp.json()
-                val = (((data or {}).get("data") or {}).get("myself") or {}).get("clientBalance")
-                return None if val is None else float(val)
+                myself = ((data or {}).get("data") or {}).get("myself")
+                if not isinstance(myself, Mapping):
+                    return None
+                val = myself.get("clientBalance")
+                if val is None:
+                    return None
+                raw_spend = myself.get("currentSpendPerHr")
+                spend_hr = 0.0
+                if raw_spend is not None:
+                    try:
+                        parsed_spend = float(raw_spend)
+                        if math.isfinite(parsed_spend) and parsed_spend > 0.0:
+                            spend_hr = parsed_spend
+                    except (TypeError, ValueError):
+                        spend_hr = 0.0
+                return BalanceResult(float(val), spend_hr)
             except Exception:
                 return None
         return None
@@ -1203,13 +1261,30 @@ def guard_tick(
         if own_client:
             cl.close()
 
+    bal_usd: Optional[float] = None
+    spend_per_hr_usd: float = 0.0
+    if bal is not None:
+        bal_usd = float(bal)
+        try:
+            raw_sp = float(getattr(bal, "spend_per_hr_usd", 0.0) or 0.0)
+            if math.isfinite(raw_sp) and raw_sp > 0.0:
+                spend_per_hr_usd = raw_sp
+        except (TypeError, ValueError):
+            spend_per_hr_usd = 0.0
+
     def _mut(st: dict[str, Any]) -> None:
         st["last_check_ts"] = ts
         rec = st.setdefault("reconcile", {})
         day = _yangon_day(ts)
+        prev_bal = st.get("balance") or {}
+        prev_usd = prev_bal.get("usd")
+        prev_account = str(prev_bal.get("account") or "")
+        same_account = (not prev_account) or (prev_account == cl.account.name)
+        prev_tick_usd: Optional[float] = (
+            float(prev_usd) if (prev_usd is not None and same_account) else None
+        )
+        prev_no_jobs = bool((st.get("health") or {}).get("prev_no_jobs", False))
         if bal is not None:
-            prev = st.get("balance") or {}
-            prev_usd = prev.get("usd")
             est_since = float(st.get("spend_since_snapshot_usd") or 0.0)
             # Reconcile `k` against measured balance delta (`actual_delta_usd / raw_sum_usd`
             # since `day_start_balance`, idempotent across intra-day snapshots + day rollover).
@@ -1246,7 +1321,13 @@ def guard_tick(
                     rec["raw_sum_usd"] = 0.0
                     rec["ts"] = ts
             del est_since
-            st["balance"] = {"usd": float(bal), "ts": ts, "account": cl.account.name}
+            st["balance"] = {
+                "usd": float(bal),
+                "ts": ts,
+                "account": cl.account.name,
+                "spend_per_hr_usd": spend_per_hr_usd,
+                "prev_usd": prev_tick_usd,
+            }
             st["spend_since_snapshot_usd"] = 0.0
             al = st.setdefault("alerts", {})
             if float(bal) <= alert_balance_usd():
@@ -1265,6 +1346,8 @@ def guard_tick(
                 br["reason"] = "balance_zero"
                 br.setdefault("opened_at", ts)
                 logger.warning("gpu_breaker transition=open reason=balance_zero")
+        else:
+            st.setdefault("balance", {})["spend_per_hr_usd"] = 0.0
         if hp is not None:
             h = st.setdefault("health", {})
             h["ts"] = ts
@@ -1291,19 +1374,60 @@ def guard_tick(
                 except (TypeError, ValueError):
                     return 0
 
-            busy_no_jobs = _n(w, "running") > 0 and _n(j, "inProgress") == 0 and _n(j, "inQueue") == 0
-            if busy_no_jobs:
-                since_b = h.get("busy_idle_since") or ts
-                h["busy_idle_since"] = since_b
-                al = st.setdefault("alerts", {})
-                if (ts - float(since_b)) >= STUCK_WORKER_ALERT_S and (ts - float(al.get("stuck_alerted_ts") or 0.0)) >= 3600:
+            running_n = _n(w, "running")
+            no_jobs = _n(j, "inProgress") == 0 and _n(j, "inQueue") == 0
+            bal_dropped = (
+                bal_usd is not None
+                and prev_tick_usd is not None
+                and prev_no_jobs
+                and no_jobs
+                and round(prev_tick_usd - bal_usd, 9) >= BALANCE_DROP_EVIDENCE_USD
+            )
+            spend_evidence = (spend_per_hr_usd > 0.0) or bal_dropped
+            h["prev_no_jobs"] = no_jobs
+            al = st.setdefault("alerts", {})
+            if no_jobs and spend_evidence:
+                since_b = h.get("busy_idle_since")
+                if since_b is None:
+                    since_b = ts
+                    h["busy_idle_since"] = since_b
+                    h["busy_idle_alerted"] = False
+                last_stuck_ts = float(al.get("stuck_alerted_ts") or 0.0)
+                throttle_ok = last_stuck_ts <= 0.0 or (ts - last_stuck_ts) >= STUCK_WORKER_REALERT_S
+                if (
+                    not h.get("busy_idle_alerted")
+                    and (ts - float(since_b)) >= STUCK_WORKER_ALERT_S
+                    and throttle_ok
+                ):
+                    h["busy_idle_alerted"] = True
                     al["stuck_alerted_ts"] = ts
+                    worker_n = max(1, running_n)
+                    rate_suffix = (
+                        f" (တစ်နာရီ ${spend_per_hr_usd:.2f} နှုန်းဖြင့် ကုန်နေပါသည်)"
+                        if spend_per_hr_usd > 0.0
+                        else ""
+                    )
                     alerts.append(
-                        f"⚠️ RunPod GPU ({cl.account.name}) တွင် အလုပ်မရှိဘဲ Worker {_n(w, 'running')} ခု "
-                        f"{int(STUCK_WORKER_ALERT_S // 60)} မိနစ်ကျော် ဆက်တိုက် ပွင့်နေပါသည်ရှင့် — Endpoint ကို စစ်ဆေးပေးပါရှင့်။"
+                        f"⚠️ RunPod GPU ({cl.account.name}) တွင် အလုပ်မရှိဘဲ Worker {worker_n} ခု "
+                        f"{int(STUCK_WORKER_ALERT_S // 60)} မိနစ်ကျော် ဆက်တိုက် ပွင့်နေပါသည်ရှင့်{rate_suffix} — "
+                        f"Endpoint ကို စစ်ဆေးပေးပါရှင့်။"
                     )
             else:
                 h["busy_idle_since"] = None
+                h["busy_idle_alerted"] = False
+                if running_n > 0 and no_jobs and not spend_evidence:
+                    last_phantom_ts = float(al.get("phantom_logged_ts") or 0.0)
+                    if last_phantom_ts <= 0.0 or (ts - last_phantom_ts) >= PHANTOM_WORKER_LOG_INTERVAL_S:
+                        al["phantom_logged_ts"] = ts
+                        logger.info(
+                            "gpu_busy_idle_no_spend running=%d spend_per_hr=0 — treating as phantom",
+                            running_n,
+                        )
+        else:
+            h = st.setdefault("health", {})
+            h["busy_idle_since"] = None
+            h["busy_idle_alerted"] = False
+            h["prev_no_jobs"] = False
 
     st = update_state(_mut)
     for msg in alerts:
@@ -1316,7 +1440,8 @@ def guard_tick(
     est, fresh = balance_estimate(st, now=ts)
     return {
         "skipped": False,
-        "balance_usd": bal,
+        "balance_usd": bal_usd,
+        "spend_per_hr_usd": spend_per_hr_usd,
         "balance_est_usd": est,
         "health_ok": hp is not None,
         "breaker_open": breaker_open(st, now=ts),
@@ -1383,6 +1508,7 @@ __all__ = [
     "GpuJobError",
     "GpuEmptyResultError",
     "GpuRouteDecision",
+    "BalanceResult",
     "RunPodAccount",
     "RunPodClient",
     "SliceResult",
