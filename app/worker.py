@@ -626,6 +626,35 @@ async def _voice_job_cancelled(session: AsyncSession, job: Job) -> bool:
     return job.status == JobStatus.CANCELLED.value
 
 
+async def _probe_job_cancelled_fresh(job_id: str) -> bool:
+    try:
+        async with AsyncSessionLocal() as s_chk:
+            st = (
+                await s_chk.execute(select(Job.status).where(Job.id == str(job_id)))
+            ).scalar_one_or_none()
+            return st == JobStatus.CANCELLED.value
+    except Exception:
+        return False
+
+
+def _make_gpu_cancel_checker(loop: asyncio.AbstractEventLoop, job_id: str):
+    """Thread-safe throttled cancel check so an in-flight RunPod slice calls /cancel."""
+    last_probe = [0.0]
+
+    def _chk() -> bool:
+        now_m = time.monotonic()
+        if (now_m - last_probe[0]) < 5.0:
+            return False
+        last_probe[0] = now_m
+        try:
+            fut = asyncio.run_coroutine_threadsafe(_probe_job_cancelled_fresh(str(job_id)), loop)
+            return bool(fut.result(timeout=2.0))
+        except Exception:
+            return False
+
+    return _chk
+
+
 def _synthesize_voxcpm_voice_job(
     engine,
     *,
@@ -644,6 +673,8 @@ def _synthesize_voxcpm_voice_job(
     gender_preset: str = "",
     checkpoint_dir: Path | None = None,
     checkpoint_progress: dict[str, Any] | None = None,
+    route: str | None = None,
+    gpu_route_ctx: dict[str, Any] | None = None,
 ) -> Path:
     """Batch CH + Prosody Phase 1 + HF Pool Phase 1: VoxCPM synthesis for a voice-clone job.
 
@@ -659,6 +690,7 @@ def _synthesize_voxcpm_voice_job(
     import inspect as _inspect
     import statistics as _statistics
     from app.services import clone_prosody as _cp
+    from app.services import gpu_runpod as _gpu_mod
     from app.services import voxcpm_engine as _vx_mod
     from app.services.voxcpm_engine import (
         DEFAULT_CLONE_FIDELITY_CONTROL,
@@ -668,9 +700,19 @@ def _synthesize_voxcpm_voice_job(
         master_voxcpm_audio,
     )
 
-    _pool_metrics = _hf_ledger.compute_pool_metrics()
-    _allow_optional_regen = bool(_pool_metrics.allow_optional_gpu_regen)
-    _max_prosody_retries = _cp.MAX_PROSODY_RETRIES_PER_JOB if _allow_optional_regen else 0
+    _is_gpu_route = str(route or "").strip().lower() == "gpu"
+    if _is_gpu_route and str(tier or "free").strip().lower() != "paid":
+        raise ValueError("VoxCPM GPU route is forbidden for non-paid tiers.")
+
+    if _is_gpu_route:
+        # Trap #7: GPU optional regens are bounded by the per-job GPU slice-call cap,
+        # never by the HF pool watermark (`compute_pool_metrics`).
+        _allow_optional_regen = True
+        _max_prosody_retries = 0
+    else:
+        _pool_metrics = _hf_ledger.compute_pool_metrics()
+        _allow_optional_regen = bool(_pool_metrics.allow_optional_gpu_regen)
+        _max_prosody_retries = _cp.MAX_PROSODY_RETRIES_PER_JOB if _allow_optional_regen else 0
 
     try:
         _synth_sig = _inspect.signature(engine.synthesize)
@@ -681,22 +723,34 @@ def _synthesize_voxcpm_voice_job(
         _accepts_tier = _accepts_var_kw or ("tier" in _synth_sig.parameters)
         _accepts_session = _accepts_var_kw or ("session_mode" in _synth_sig.parameters)
         _accepts_pin_override = _accepts_var_kw or ("pin_space_override" in _synth_sig.parameters)
+        _accepts_route = _accepts_var_kw or ("route" in _synth_sig.parameters)
     except Exception:
+        _accepts_var_kw = True
         _accepts_allow_fb = True
         _accepts_tier = True
         _accepts_session = True
         _accepts_pin_override = True
+        _accepts_route = True
 
     _dp_kwargs: dict = {}
-    if tier != "free" and _accepts_tier:
+    if (tier != "free" or _is_gpu_route) and _accepts_tier:
         _dp_kwargs["tier"] = tier
     if _accepts_allow_fb:
         # Part 2 (#1): Edge/persona fallback is unconditionally forbidden on clone paths.
         _dp_kwargs["allow_fallback"] = False
+    if _is_gpu_route and _accepts_route:
+        _dp_kwargs["route"] = "gpu"
+        if gpu_route_ctx is not None and _accepts_var_kw:
+            _dp_kwargs["gpu_route_ctx"] = gpu_route_ctx
+            if callable(gpu_route_ctx.get("cancel_check")):
+                _dp_kwargs["gpu_cancel_check"] = gpu_route_ctx["cancel_check"]
 
     def _call_unit_with_bounded_retry(
         call_kw: dict[str, Any], *, req_gate_s: float | None = None
     ) -> Any:
+        # Trap #3: GPU errors bypass the HF-token-solvency bounded retry.
+        if _is_gpu_route:
+            return engine.synthesize(**call_kw)
         try:
             return engine.synthesize(**call_kw)
         except Exception as exc:
@@ -756,6 +810,13 @@ def _synthesize_voxcpm_voice_job(
             backup_wav = None
         try:
             engine.synthesize(**unit_kw)
+        except (_gpu_mod.GpuUnavailableError, _gpu_mod.GpuJobError):
+            if backup_wav is not None and backup_wav.is_file():
+                try:
+                    shutil.copy2(backup_wav, unit_wav)
+                except Exception:
+                    pass
+            raise
         except Exception as exc_bloat:
             if backup_wav is not None and backup_wav.is_file():
                 try:
@@ -792,18 +853,26 @@ def _synthesize_voxcpm_voice_job(
     is_gender_flip = norm_gender in ("m2f", "f2m")
     is_custom_clone = bool(reference_wav is not None and not preset_voice)
     _ref_only_global = _vx_mod.is_voxcpm_reference_only_mode_enabled()
-    _engine_pin_eligible = (
-        getattr(engine, "token_bind_index", None) is None
-        and bool(getattr(engine, "pin_space_enabled", True))
-    )
-    use_session_mode = bool(is_clone_session_slices_enabled() and _engine_pin_eligible)
-
     manifest: dict[str, Any] = {}
     if checkpoint_dir is not None and (checkpoint_dir / "manifest.json").is_file():
         try:
             manifest = json.loads((checkpoint_dir / "manifest.json").read_text(encoding="utf-8"))
         except Exception:
             manifest = {}
+
+    _engine_pin_eligible = (
+        getattr(engine, "token_bind_index", None) is None
+        and bool(getattr(engine, "pin_space_enabled", True))
+    )
+    # D6 / trap #5: GPU route forces slice mode ON regardless of clone_session_slices_enabled;
+    # a job resuming an already-checkpointed session manifest also stays in slice mode.
+    use_session_mode = bool(
+        _is_gpu_route
+        or (
+            (is_clone_session_slices_enabled() or manifest.get("session_mode") is True)
+            and _engine_pin_eligible
+        )
+    )
 
     if manifest.get("pinned_space") and getattr(engine, "pinned_space", None) is None:
         try:
@@ -886,6 +955,11 @@ def _synthesize_voxcpm_voice_job(
             saved_slice_status = {}
 
         slice_status_map: dict[int, dict[str, Any]] = dict(saved_slice_status)
+        if _is_gpu_route and getattr(engine, "gpu_slice_call_cap", None) is None:
+            try:
+                engine.gpu_slice_call_cap = _gpu_mod.slice_call_cap(len(slices))
+            except Exception:
+                pass
 
         def _rem_session_gpu_s(done_slices: int) -> float:
             rem_sl = slices[max(0, int(done_slices)) :]
@@ -1019,8 +1093,12 @@ def _synthesize_voxcpm_voice_job(
                             continue
 
                 part_s = output_wav.parent / f"{output_wav.stem}.slice{idx:02d}.wav"
-                slice_gate_s = _hf_ledger.effective_session_admission_gate_s(
-                    len(slice_text), getattr(engine, "pinned_space", None)
+                slice_gate_s = (
+                    None
+                    if _is_gpu_route
+                    else _hf_ledger.effective_session_admission_gate_s(
+                        len(slice_text), getattr(engine, "pinned_space", None)
+                    )
                 )
                 sess_kw: dict[str, Any] = {
                     "text": slice_text,
@@ -1034,10 +1112,20 @@ def _synthesize_voxcpm_voice_job(
                     **extra_prompt_kw_sess,
                     **_dp_kwargs,
                     **({"session_mode": True} if _accepts_session else {}),
+                    **({"gpu_slice_ordinal": idx} if (_is_gpu_route and _accepts_var_kw) else {}),
                 }
                 try:
                     _call_unit_with_bounded_retry(sess_kw, req_gate_s=slice_gate_s)
-                    if _allow_optional_regen and is_wav_edge_clipped(part_s):
+                    _can_opt_regen = (
+                        (
+                            getattr(engine, "gpu_slice_call_cap", None) is None
+                            or int(getattr(engine, "gpu_slice_calls_made", 0) or 0)
+                            < int(engine.gpu_slice_call_cap)
+                        )
+                        if _is_gpu_route
+                        else _allow_optional_regen
+                    )
+                    if _can_opt_regen and is_wav_edge_clipped(part_s):
                         logger.warning(
                             "VoxCPM session slice %d/%d clipped at edge for job %s; regenerating once",
                             idx,
@@ -1046,6 +1134,8 @@ def _synthesize_voxcpm_voice_job(
                         )
                         try:
                             engine.synthesize(**sess_kw)
+                        except (_gpu_mod.GpuUnavailableError, _gpu_mod.GpuJobError):
+                            raise
                         except Exception as e_regen:
                             logger.warning(
                                 "VoxCPM session slice %d retry failed (%s); keeping existing slice",
@@ -1074,6 +1164,18 @@ def _synthesize_voxcpm_voice_job(
                     assembled_texts.append(slice_text)
                 except Exception as exc_sess:
                     part_s.unlink(missing_ok=True)
+                    # Trap #4: disable <=385-char legacy-chunk slice fallback on the GPU route
+                    # so a failing endpoint never amplifies billing; go straight to re-route.
+                    if _is_gpu_route or isinstance(
+                        exc_sess, (_gpu_mod.GpuUnavailableError, _gpu_mod.GpuJobError)
+                    ):
+                        _persist_session_checkpoint(completed_slices)
+                        if checkpoint_progress is not None:
+                            checkpoint_progress["completed_units"] = completed_slices
+                            checkpoint_progress["pinned_space"] = getattr(engine, "pinned_space", None)
+                            checkpoint_progress["session_fallback_used"] = bool(session_fallback_used)
+                            checkpoint_progress["remaining_gpu_s"] = _rem_session_gpu_s(completed_slices)
+                        raise
                     logger.warning(
                         "Session slice %d/%d exhausted retries for job %s (%s); "
                         "re-synthesizing slice via <=385-char legacy /generate chunks",
@@ -1853,14 +1955,20 @@ async def process_single_job(
     # the tier: PURCHASED or admin. ``_dp_choice_state`` is the
     # owner's previously recorded choice when this run IS a resume.
     parked = False
+    gpu_rerouted = False
+    _hf_in_flight_acquired = False
+    _use_gpu_route = False
+    _was_gpu_rerouted = False
+    _prior_reroute_reason: str | None = None
     _dp_choice_state = _vc.parse_choice_state(
         getattr(job, "voice_choice_state", None)
     )
+    _dp_is_admin = settings.is_admin(job.user_id)
     _dp_paid = bool(
-        settings.is_admin(job.user_id)
+        _dp_is_admin
         or (
             user is not None
-            and user.account_category == AccountCategory.PURCHASED.value
+            and user.account_category in (AccountCategory.PURCHASED.value, "VIP")
         )
     )
 
@@ -2110,38 +2218,82 @@ async def process_single_job(
                     except Exception:
                         pass
 
-                _est_units, _est_gate_s, _est_needed_gpu_s = _hf_ledger.estimate_voxcpm_units_and_budget(
-                    kind="clone",
-                    text=clean_text,
-                    reference_transcript=reference_transcript,
-                    control_instruction=control_instruction or "",
-                    reference_seconds=reference_seconds,
-                )
-                _prev_done = int((_dp_choice_state or {}).get("completed_units") or 0)
-                _rem_units = max(1, _est_units - _prev_done)
-                if is_clone_session_slices_enabled():
-                    _sess_slices_est = plan_session_slices(clean_text)
-                    _rem_slices_est = _sess_slices_est[_prev_done:] or _sess_slices_est[-1:]
-                    _rem_needed_gpu_s = round(
-                        sum(_hf_ledger.session_call_gate_s(len(s)) for s in _rem_slices_est)
-                        * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER,
-                        2,
-                    )
-                else:
-                    _rem_needed_gpu_s = round(
-                        _rem_units * _est_gate_s * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER, 2
-                    )
+                from app.services import gpu_runpod as _gpu_mod
+
                 _ckpt_dir = settings.storage_root / "dp_refs" / str(job.id)
+                _prior_reroute = _gpu_mod.get_job_rerouted_info(str(job.id))
+                if _prior_reroute is not None:
+                    _was_gpu_rerouted = True
+                    _prior_reroute_reason = str(_prior_reroute.get("reroute_reason") or "unavailable")
+                elif (_ckpt_dir / "manifest.json").is_file():
+                    try:
+                        _m_prev = json.loads((_ckpt_dir / "manifest.json").read_text(encoding="utf-8"))
+                        if _m_prev.get("gpu_rerouted") is True:
+                            _was_gpu_rerouted = True
+                            _prior_reroute_reason = str(_m_prev.get("gpu_reroute_reason") or "unavailable")
+                    except Exception:
+                        pass
+
+                # Round 3 engine/worker-side routing (dark when gpu_tier_mode=off).
+                # Enforcement #2: worker passes route="gpu" ONLY when _dp_paid and allowed.
+                if _dp_paid and not _was_gpu_rerouted and _gpu_mod.gpu_tier_enabled():
+                    _proj_usd = _gpu_mod.projected_job_cost_usd(len(clean_text))
+                    _gpu_dec = _gpu_mod.gpu_route_for_user(
+                        job.user_id,
+                        is_paid=_dp_paid,
+                        is_admin=_dp_is_admin,
+                        projected_cost_usd=_proj_usd,
+                    )
+                    _use_gpu_route = bool(_gpu_dec.allowed)
+
+                _prev_done = int((_dp_choice_state or {}).get("completed_units") or 0)
+                if _use_gpu_route:
+                    _gpu_slices_est = plan_session_slices(clean_text)
+                    _est_units = max(1, len(_gpu_slices_est))
+                    _est_gate_s = 0.0
+                    _rem_needed_gpu_s = 0.0
+                else:
+                    _est_units, _est_gate_s, _est_needed_gpu_s = _hf_ledger.estimate_voxcpm_units_and_budget(
+                        kind="clone",
+                        text=clean_text,
+                        reference_transcript=reference_transcript,
+                        control_instruction=control_instruction or "",
+                        reference_seconds=reference_seconds,
+                    )
+                    _rem_units = max(1, _est_units - _prev_done)
+                    if is_clone_session_slices_enabled():
+                        _sess_slices_est = plan_session_slices(clean_text)
+                        _rem_slices_est = _sess_slices_est[_prev_done:] or _sess_slices_est[-1:]
+                        _rem_needed_gpu_s = round(
+                            sum(_hf_ledger.session_call_gate_s(len(s)) for s in _rem_slices_est)
+                            * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER,
+                            2,
+                        )
+                    else:
+                        _rem_needed_gpu_s = round(
+                            _rem_units * _est_gate_s * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER, 2
+                        )
+                    _hf_ledger.acquire_in_flight_gpu(str(job.id), _rem_needed_gpu_s)
+                    _hf_in_flight_acquired = True
+
                 _ckpt_progress: dict[str, Any] = {
                     "completed_units": _prev_done,
                     "total_units": _est_units,
                     "pinned_space": getattr(engine_inst, "pinned_space", None),
                 }
 
-                _hf_ledger.acquire_in_flight_gpu(str(job.id), _rem_needed_gpu_s)
                 _vox_t0 = time.monotonic()
                 try:
                     loop = asyncio.get_running_loop()
+                    _gpu_ctx: dict[str, Any] | None = None
+                    if _use_gpu_route:
+                        _gpu_ctx = {
+                            "user_id": job.user_id,
+                            "is_paid": _dp_paid,
+                            "is_admin": _dp_is_admin,
+                            "claim_wait_s": 0.0,
+                            "cancel_check": _make_gpu_cancel_checker(loop, str(job.id)),
+                        }
                     await loop.run_in_executor(
                         None,
                         functools.partial(
@@ -2162,10 +2314,152 @@ async def process_single_job(
                             gender_preset=_job_gender,
                             checkpoint_dir=_ckpt_dir,
                             checkpoint_progress=_ckpt_progress,
+                            route="gpu" if _use_gpu_route else None,
+                            gpu_route_ctx=_gpu_ctx,
                         ),
                     )
+                    if _hf_in_flight_acquired:
+                        _hf_ledger.release_in_flight_gpu(str(job.id))
+                        _hf_in_flight_acquired = False
+                    if _use_gpu_route:
+                        _done_sl = int(getattr(engine_inst, "gpu_slices_completed", 0) or 0)
+                        _calls_sl = int(getattr(engine_inst, "gpu_slice_calls_made", 0) or 0)
+                        _rep_s = float(getattr(engine_inst, "gpu_reported_s_total", 0.0) or 0.0)
+                        _exec_s = float(getattr(engine_inst, "gpu_execution_s_total", 0.0) or 0.0)
+                        _delay_s = float(getattr(engine_inst, "gpu_delay_s_total", 0.0) or 0.0)
+                        _cold_s = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
+                        _cost_usd = _gpu_mod.job_cost_estimate_usd(_exec_s, _cold_s)
+                        logger.info(
+                            "gpu_job_summary job=%s user=%s outcome=completed gpu_rerouted=False "
+                            "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
+                            "execution_s=%.3f delay_s=%.3f cold_start_s=%.2f cost_est_usd=%.6f "
+                            "reroute_reason=none",
+                            job.id,
+                            job.user_id,
+                            _done_sl,
+                            _est_units,
+                            _calls_sl,
+                            _rep_s,
+                            _exec_s,
+                            _delay_s,
+                            _cold_s,
+                            _cost_usd,
+                        )
+                    elif _was_gpu_rerouted:
+                        logger.info(
+                            "gpu_job_summary job=%s user=%s outcome=completed_on_hf gpu_rerouted=True "
+                            "reroute_reason=%s",
+                            job.id,
+                            job.user_id,
+                            _prior_reroute_reason or "unavailable",
+                        )
                 except Exception as e_vox:
-                    _hf_ledger.release_in_flight_gpu(str(job.id))
+                    if _hf_in_flight_acquired:
+                        _hf_ledger.release_in_flight_gpu(str(job.id))
+                        _hf_in_flight_acquired = False
+
+                    # §4.3: GPU availability/capacity failure -> RUNNING to QUEUED with
+                    # sticky route=hf (D8), preserving finished slices & reference audio;
+                    # placed BEFORE the generic ZeroGPU capacity/congestion classifier.
+                    if isinstance(e_vox, _gpu_mod.GpuUnavailableError):
+                        if await _voice_job_cancelled(session, job):
+                            _gpu_mod.clear_job_rerouted(str(job.id))
+                            if not settings.is_admin(job.user_id):
+                                res_ref = await refund_or_release_job(
+                                    session, job.user_id, str(job.id), reason="USER_CANCELLED"
+                                )
+                                if not res_ref.get("found"):
+                                    from app.services.ledger import refund_job_seconds
+                                    await refund_job_seconds(session, job.user_id, str(job.id))
+                                await session.commit()
+                            return False
+
+                        _src_path = getattr(job, "source_audio_path", None)
+                        if _src_path and Path(_src_path).is_file() and "temp" in str(_src_path):
+                            _dp_ref_dir = settings.storage_root / "dp_refs"
+                            _dp_ref_dir.mkdir(parents=True, exist_ok=True)
+                            _dp_ref_copy = _dp_ref_dir / f"{job.id}{Path(_src_path).suffix or '.wav'}"
+                            shutil.copy2(_src_path, _dp_ref_copy)
+                            job.source_audio_path = str(_dp_ref_copy)
+
+                        _done_gpu_u = int(
+                            _ckpt_progress.get("completed_units")
+                            or getattr(engine_inst, "gpu_slices_completed", 0)
+                            or 0
+                        )
+                        _tot_gpu_u = max(
+                            1, int(_ckpt_progress.get("total_units") or _est_units or 1)
+                        )
+                        _gpu_mod.mark_job_rerouted_to_hf(
+                            str(job.id),
+                            e_vox.kind,
+                            slices_on_gpu=_done_gpu_u,
+                        )
+                        if (_ckpt_dir / "manifest.json").is_file():
+                            try:
+                                _mf = json.loads((_ckpt_dir / "manifest.json").read_text(encoding="utf-8"))
+                                _mf["gpu_rerouted"] = True
+                                _mf["gpu_reroute_reason"] = e_vox.kind
+                                (_ckpt_dir / "manifest.json").write_text(
+                                    json.dumps(_mf, ensure_ascii=False), encoding="utf-8"
+                                )
+                            except Exception:
+                                pass
+
+                        _requeue_res = await session.execute(
+                            update(Job)
+                            .where(Job.id == job.id, Job.status == JobStatus.RUNNING.value)
+                            .values(
+                                status=JobStatus.QUEUED.value,
+                                source_audio_path=getattr(job, "source_audio_path", None),
+                            )
+                            .execution_options(synchronize_session=False)
+                        )
+                        if not _requeue_res.rowcount:
+                            await session.rollback()
+                            if await _voice_job_cancelled(session, job):
+                                _gpu_mod.clear_job_rerouted(str(job.id))
+                                if not settings.is_admin(job.user_id):
+                                    res_ref = await refund_or_release_job(
+                                        session, job.user_id, str(job.id), reason="USER_CANCELLED"
+                                    )
+                                    if not res_ref.get("found"):
+                                        from app.services.ledger import refund_job_seconds
+                                        await refund_job_seconds(session, job.user_id, str(job.id))
+                                    await session.commit()
+                                return False
+                            job.status = JobStatus.QUEUED.value
+                            await session.commit()
+                        else:
+                            await session.commit()
+                            job.status = JobStatus.QUEUED.value
+
+                        gpu_rerouted = True
+                        _exec_s_part = float(getattr(engine_inst, "gpu_execution_s_total", 0.0) or 0.0)
+                        _delay_s_part = float(getattr(engine_inst, "gpu_delay_s_total", 0.0) or 0.0)
+                        _cold_s_part = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
+                        _rep_s_part = float(getattr(engine_inst, "gpu_reported_s_total", 0.0) or 0.0)
+                        _calls_part = int(getattr(engine_inst, "gpu_slice_calls_made", 0) or 0)
+                        _cost_part = _gpu_mod.job_cost_estimate_usd(_exec_s_part, _cold_s_part)
+                        logger.info(
+                            "gpu_job_summary job=%s user=%s outcome=rerouted_to_hf gpu_rerouted=True "
+                            "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
+                            "execution_s=%.3f delay_s=%.3f cold_start_s=%.2f cost_est_usd=%.6f "
+                            "reroute_reason=%s",
+                            job.id,
+                            job.user_id,
+                            _done_gpu_u,
+                            _tot_gpu_u,
+                            _calls_part,
+                            _rep_s_part,
+                            _exec_s_part,
+                            _delay_s_part,
+                            _cold_s_part,
+                            _cost_part,
+                            e_vox.kind,
+                        )
+                        return False
+
                     _is_cap_err = (
                         isinstance(e_vox, VoxCPMQuotaExhaustedError)
                         or is_voxcpm_capacity_or_congestion_error(e_vox)
@@ -2835,12 +3129,20 @@ async def process_single_job(
         return False
 
     finally:
-        _hf_ledger.release_in_flight_gpu(str(job.id))
+        if _hf_in_flight_acquired:
+            _hf_ledger.release_in_flight_gpu(str(job.id))
+        if not (parked or gpu_rerouted):
+            try:
+                from app.services import gpu_runpod as _gpu_cleanup_mod
+
+                _gpu_cleanup_mod.clear_job_rerouted(str(job.id))
+            except Exception:
+                pass
         if tracker:
             await tracker.stop_ticker()
         # Safe cleanup of intermediate files
         shutil.rmtree(temp_dir, ignore_errors=True)
-        if not parked:
+        if not (parked or gpu_rerouted):
             _vc.cleanup_clone_park_artifacts(str(job.id), getattr(job, "source_audio_path", None))
             if getattr(job, "source_audio_path", None):
                 try:

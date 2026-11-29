@@ -384,6 +384,27 @@ class Settings(BaseSettings):
         default=False, alias="HF_EXPIRING_QUOTA_FIRST_ENABLED"
     )
 
+    # GPU tier (RunPod Serverless, paid voice clone only; design report 2026-11-29).
+    # Secrets (RUNPOD_API_KEY / RUNPOD_ENDPOINT_ID and their _RESERVE pair) are read
+    # from the process environment by app.services.gpu_runpod and are deliberately
+    # NOT Settings fields, so no settings dump / admin surface can ever expose them.
+    gpu_tier_mode: str = Field(default="off", alias="GPU_TIER_MODE")  # off | admin | canary | paid
+    gpu_canary_user_ids: str = Field(default="", alias="GPU_CANARY_USER_IDS")
+    gpu_active_account: str = Field(default="primary", alias="GPU_ACTIVE_ACCOUNT")  # primary | reserve
+    gpu_max_concurrent_jobs: int = Field(default=10, alias="GPU_MAX_CONCURRENT_JOBS")
+    gpu_valve_wait_s: int = Field(default=600, alias="GPU_VALVE_WAIT_S")
+    gpu_cold_allowance_s: int = Field(default=300, alias="GPU_COLD_ALLOWANCE_S")
+    gpu_queue_wait_later_slices_s: int = Field(default=90, alias="GPU_QUEUE_WAIT_LATER_SLICES_S")
+    gpu_slice_timeout_s: int = Field(default=150, alias="GPU_SLICE_TIMEOUT_S")
+    gpu_breaker_cooldown_s: int = Field(default=600, alias="GPU_BREAKER_COOLDOWN_S")
+    gpu_balance_check_interval_s: int = Field(default=300, alias="GPU_BALANCE_CHECK_INTERVAL_S")
+    gpu_alert_balance_usd: float = Field(default=1.50, alias="GPU_ALERT_BALANCE_USD")
+    gpu_low_balance_usd: float = Field(default=0.75, alias="GPU_LOW_BALANCE_USD")
+    # RTX 4090 Serverless list rate from the design report; recalibrated in practice by the
+    # daily reconcile factor `k` (aj_gpu:state), never by hardware names (D13).
+    gpu_cost_per_s_usd: float = Field(default=0.00037, alias="GPU_COST_PER_S_USD")
+    gpu_max_slice_calls_per_job_mult: float = Field(default=3.0, alias="GPU_MAX_SLICE_CALLS_PER_JOB_MULT")
+
     # Versioned AI Prompt Registry profile ("v2" upgraded default, "v1" instant rollback)
     ai_prompt_profile: str = Field(default="v2", alias="AI_PROMPT_PROFILE")
     # Myanmar intake impossible-collision syllable drift repair mode ("repair" | "log_only" | "off")

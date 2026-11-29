@@ -26,7 +26,7 @@ import hashlib
 import logging
 import threading
 from pathlib import Path
-from typing import Optional, Any, Callable, List, Tuple
+from typing import Optional, Any, Callable, List, Mapping, Tuple
 
 from app.services.speed import DEFAULT_SPEED, resolve_speed_tempo
 
@@ -1436,6 +1436,17 @@ class VoxCPMEngine:
         self.pin_space_enabled: bool = (
             True if space_pin is not None else ((token_bind_index is None) if pin_space is None else bool(pin_space))
         )
+        # GPU tier (RunPod Serverless) per-job telemetry & runaway cap.
+        self.gpu_slice_calls_made: int = 0
+        self.gpu_slice_call_cap: Optional[int] = None
+        self.gpu_slices_completed: int = 0
+        self.gpu_execution_s_total: float = 0.0
+        self.gpu_delay_s_total: float = 0.0
+        self.gpu_queue_wait_s_total: float = 0.0
+        self.gpu_reported_s_total: float = 0.0
+        self.gpu_cold_start_s_total: float = 0.0
+        self.gpu_first_slice_delay_s: Optional[float] = None
+        self.gpu_seen_cold_workers: set[str] = set()
 
     @property
     def pinned_space(self) -> Optional[str]:
@@ -1624,6 +1635,240 @@ class VoxCPMEngine:
                 raise
         return client
 
+    def _synthesize_gpu(
+        self,
+        *,
+        clean_text: str,
+        out_path: Path,
+        control_instruction: str,
+        reference_wav: Optional[Path | str],
+        prompt_text: str,
+        cfg_value: float,
+        preset_voice: Optional[str],
+        speed: float | str | None,
+        progress_cb: Optional[Callable[[str], None]],
+        tier: str,
+        skip_mastering: bool,
+        eff_ref_only: bool,
+        is_persona_ref: bool,
+        cached_file: Optional[Path],
+        **kwargs: Any,
+    ) -> Path:
+        """Sibling RunPod Serverless transport for PAID standalone clone slices.
+
+        Never touches `hf_pool_ledger`, `gradio_client`, or the HF 45s/60s caps.
+        """
+        from app.services import gpu_runpod as _gpu_mod
+
+        # Free never reaches GPU — enforcement #3 (report Q4 / brief §4.3).
+        if str(tier or "free").strip().lower() != "paid":
+            raise ValueError("VoxCPM GPU route is forbidden for non-paid tiers.")
+
+        # Re-check the kill switch + breaker + balance floor before each slice.
+        route_ctx = kwargs.get("gpu_route_ctx")
+        chk = _gpu_mod.midjob_route_allowed(route_ctx)
+        if not chk.allowed:
+            raise _gpu_mod.GpuUnavailableError(
+                f"killswitch_{chk.reason}", "route disabled before slice"
+            )
+
+        # Runaway guard (§4.4): total GPU slice calls per job <= mult * planned slices.
+        if (
+            self.gpu_slice_call_cap is not None
+            and self.gpu_slice_calls_made >= self.gpu_slice_call_cap
+        ):
+            raise _gpu_mod.GpuUnavailableError(
+                "slice_call_cap", "per-job GPU slice call cap reached"
+            )
+
+        adapted_ref: Optional[Path] = None
+        ref_payload: Optional[dict[str, Any]] = None
+        if reference_wav:
+            ref_path = Path(reference_wav)
+            if ref_path.is_file():
+                adapted_ref = self._adapt_reference_for_clone(ref_path)
+                ref_payload = _gpu_mod.encode_reference_payload(adapted_ref, self.work_dir)
+                self._log(
+                    f"🎵 [GPU] VoxCPM 2 Reference Audio loaded: {adapted_ref.name} "
+                    f"({adapted_ref.stat().st_size} bytes, fmt={ref_payload['fmt']})"
+                )
+            else:
+                logger.warning(
+                    "VoxCPM reference_wav not found: %s — proceeding with Voice Design",
+                    reference_wav,
+                )
+
+        # Conditioning parity (§4.2): uploads / own-voice force use_prompt_text=False;
+        # persona jobs mirror the HF session path.
+        if ref_payload is not None and not preset_voice:
+            eff_prompt_text = ""
+            use_pt = False
+        else:
+            eff_prompt_text = (prompt_text or "") if not eff_ref_only else ""
+            use_pt = bool(eff_prompt_text.strip())
+
+        effective_control = control_instruction or DEFAULT_BURMESE_CONTROL
+        if ref_payload and use_pt:
+            effective_control = ""
+        elif ref_payload and not use_pt and (
+            not control_instruction or control_instruction == DEFAULT_BURMESE_CONTROL
+        ):
+            effective_control = DEFAULT_CLONE_FIDELITY_CONTROL
+
+        # GPU path uses its own timeouts (trap #1): executionTimeout from
+        # gpu_slice_timeout_s (150s); IN_QUEUE limit = cold_allowance_s (300s)
+        # on the first slice, later_slice_queue_wait_s (90s) thereafter, clamped
+        # to the remaining valve budget.
+        exec_timeout_s = _gpu_mod.slice_timeout_s()
+        slice_ord = int(kwargs.get("gpu_slice_ordinal") or (self.gpu_slices_completed + 1))
+        is_first_slice = (self.gpu_slices_completed == 0 and slice_ord <= 1)
+        base_q_limit = (
+            _gpu_mod.cold_allowance_s()
+            if is_first_slice
+            else _gpu_mod.later_slice_queue_wait_s()
+        )
+        claim_wait_s = max(
+            0.0,
+            float((route_ctx or {}).get("claim_wait_s") or 0.0)
+            if isinstance(route_ctx, Mapping)
+            else 0.0,
+        )
+        rem_valve_s = _gpu_mod.valve_wait_s() - (claim_wait_s + self.gpu_queue_wait_s_total)
+        if rem_valve_s <= 0.0:
+            raise _gpu_mod.GpuUnavailableError(
+                "valve_exhausted", "valve wait budget exhausted"
+            )
+        queue_limit_s = min(base_q_limit, rem_valve_s)
+
+        payload: dict[str, Any] = {
+            "op": "synth",
+            "text": clean_text,
+            "control_instruction": effective_control,
+            "cfg_value": float(cfg_value or 2.0),
+            "do_normalize": True,
+            "use_prompt_text": use_pt,
+            "prompt_text": eff_prompt_text,
+            "reference": ref_payload,
+        }
+        if kwargs.get("seed") is not None:
+            payload["seed"] = int(kwargs["seed"])
+
+        client = _gpu_mod.make_client()
+        if client is None:
+            raise _gpu_mod.GpuUnavailableError(
+                "not_configured", "RunPod account not configured"
+            )
+
+        if progress_cb:
+            try:
+                progress_cb("🎙️ အသံ ဖန်တီးနေပါသည်…")
+            except Exception:
+                pass
+
+        self.gpu_slice_calls_made += 1
+        call_idx = self.gpu_slice_calls_made
+        raw_cancel = kwargs.get("gpu_cancel_check")
+        cancel_fn: Optional[Callable[[], bool]] = (
+            (lambda: bool(raw_cancel())) if callable(raw_cancel) else None
+        )
+        try:
+            res = client.run_slice(
+                payload,
+                queue_limit_s=queue_limit_s,
+                execution_timeout_s=exec_timeout_s,
+                cancel_check=cancel_fn,
+            )
+        except _gpu_mod.GpuEmptyResultError:
+            raise RuntimeError("VoxCPM 2 returned empty result from GPU endpoint") from None
+        finally:
+            client.close()
+
+        raw_slice_path = self.work_dir / f"gpu_raw_{call_idx}_{os.getpid()}.wav"
+        try:
+            audio_b64 = str(res.output.get("audio_b64") or "")
+            expected_sha = str(res.output.get("pcm16_sha256") or "").strip() or None
+            sr_hint = int(res.output.get("sample_rate") or 48000)
+            try:
+                sr_decoded, samples, pcm_digest = _gpu_mod.decode_audio_to_wav(
+                    audio_b64,
+                    raw_slice_path,
+                    sample_rate=sr_hint,
+                    expected_pcm16_sha256=expected_sha,
+                )
+            except _gpu_mod.GpuEmptyResultError:
+                raise RuntimeError("VoxCPM 2 returned empty result from GPU endpoint") from None
+
+            if not raw_slice_path.is_file() or raw_slice_path.stat().st_size <= 1000:
+                raise RuntimeError("VoxCPM 2 returned empty result from GPU endpoint")
+
+            if skip_mastering:
+                shutil.copy2(raw_slice_path, out_path)
+            else:
+                master_voxcpm_audio(
+                    raw_slice_path,
+                    out_path,
+                    speed=speed,
+                    preset_voice=preset_voice,
+                )
+                if cached_file and (not adapted_ref or is_persona_ref):
+                    try:
+                        shutil.copy2(out_path, cached_file)
+                    except Exception:
+                        pass
+        finally:
+            raw_slice_path.unlink(missing_ok=True)
+
+        reported_gpu_s = max(0.0, float(res.output.get("gpu_seconds_used") or 0.0))
+        raw_cold_s = max(0.0, float(res.output.get("cold_start_s") or 0.0))
+        worker_id = str(res.output.get("worker_id") or "")
+        attributed_cold_s = 0.0
+        if raw_cold_s > 0.0:
+            wk_key = worker_id or "__anon_first__"
+            if wk_key not in self.gpu_seen_cold_workers:
+                self.gpu_seen_cold_workers.add(wk_key)
+                attributed_cold_s = raw_cold_s
+
+        self.gpu_execution_s_total = round(self.gpu_execution_s_total + res.execution_s, 3)
+        self.gpu_delay_s_total = round(self.gpu_delay_s_total + res.delay_s, 3)
+        self.gpu_queue_wait_s_total = round(self.gpu_queue_wait_s_total + res.queue_wait_s, 3)
+        self.gpu_reported_s_total = round(self.gpu_reported_s_total + reported_gpu_s, 3)
+        self.gpu_cold_start_s_total = round(self.gpu_cold_start_s_total + attributed_cold_s, 3)
+        if self.gpu_first_slice_delay_s is None:
+            self.gpu_first_slice_delay_s = res.delay_s
+        self.gpu_slices_completed += 1
+
+        slice_cost_usd = _gpu_mod.job_cost_estimate_usd(res.execution_s, attributed_cold_s)
+        _gpu_mod.record_spend(slice_cost_usd)
+
+        text_sha = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()[:16]
+        ref_sha = ref_payload["sha256"][:16] if ref_payload else "none"
+        ref_fmt = ref_payload["fmt"] if ref_payload else "none"
+        dur_s = round(samples / float(sr_decoded), 3) if sr_decoded > 0 else 0.0
+        logger.info(
+            "gpu_slice_event call=%d slice=%d chars=%d text_sha=%s ref_sha=%s ref_fmt=%s "
+            "pcm16_sha=%s samples=%d sr=%d duration_s=%.3f gpu_seconds_used=%.2f "
+            "execution_s=%.3f delay_s=%.3f queue_wait_s=%.3f cold_start_s=%.2f "
+            "worker_id=%s runpod_job_id=%s",
+            call_idx,
+            slice_ord,
+            len(clean_text),
+            text_sha,
+            ref_sha,
+            ref_fmt,
+            pcm_digest[:16],
+            samples,
+            sr_decoded,
+            dur_s,
+            reported_gpu_s,
+            res.execution_s,
+            res.delay_s,
+            res.queue_wait_s,
+            raw_cold_s,
+            worker_id or "unknown",
+            res.job_id,
+        )
+        return out_path
+
     def synthesize(
         self,
         text: str,
@@ -1643,6 +1888,7 @@ class VoxCPMEngine:
         session_mode: bool = False,
         pin_space_override: Optional[bool] = None,
         reference_only: Optional[bool] = None,
+        route: Optional[str] = None,
         **kwargs: Any,
     ) -> Path:
         """
@@ -1712,6 +1958,28 @@ class VoxCPMEngine:
                 shutil.copy2(cached_file, out_path)
                 self._log(f"♻️ VoxCPM 2 Cache Hit: {out_path.name}")
                 return out_path
+
+        # GPU tier (RunPod Serverless) sibling transport — entered ONLY when the
+        # standalone voice-clone worker explicitly passes `route="gpu"`. Returns
+        # before any HF ledger / gradio_client import or state read.
+        if str(route or "").strip().lower() == "gpu":
+            return self._synthesize_gpu(
+                clean_text=clean_text,
+                out_path=out_path,
+                control_instruction=control_instruction,
+                reference_wav=reference_wav,
+                prompt_text=prompt_text,
+                cfg_value=cfg_value,
+                preset_voice=preset_voice,
+                speed=speed,
+                progress_cb=progress_cb,
+                tier=tier,
+                skip_mastering=skip_mastering,
+                eff_ref_only=eff_ref_only,
+                is_persona_ref=is_persona_ref,
+                cached_file=cached_file,
+                **kwargs,
+            )
 
         # Phase 1 Part 5: reload shared `aj_hf:pool_state` on its 30 s TTL across processes.
         ledger_state = self._ensure_cooldowns_restored(self.hf_tokens)
