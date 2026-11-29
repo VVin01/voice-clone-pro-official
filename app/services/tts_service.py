@@ -32,7 +32,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import settings
@@ -835,57 +835,72 @@ async def _deliver_tts_to_chat(job: Job, out_path: Path) -> None:
 async def execute_tts_job(job_id: str) -> None:
     """Run one TTS job in-process (spawned as a background task by the
     /tts/generate endpoint, mirroring the recap runner): claim
-    QUEUED → RUNNING, synthesize, settle the referral draw against the
-    measured duration, deliver to the bot chat. Any failure marks the
-    job FAILED and refunds the referral draw in full."""
+    QUEUED → RUNNING, synthesize session-free, settle the referral draw
+    against the measured duration in a fresh session, and deliver to the
+    bot chat. Any failure marks the job FAILED and refunds the referral
+    draw in full."""
     from app.db.session import AsyncSessionLocal
 
+    route_ctx = None
     async with AsyncSessionLocal() as session:
+        claim_res = await session.execute(
+            update(Job)
+            .where(Job.id == job_id, Job.status == JobStatus.QUEUED.value)
+            .values(
+                status=JobStatus.RUNNING.value,
+                started_at=datetime.now(timezone.utc),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if not claim_res.rowcount:
+            await session.rollback()
+            return
         job = (
             await session.execute(select(Job).where(Job.id == job_id))
-        ).scalar_one_or_none()
-        if job is None or job.status != JobStatus.QUEUED.value:
-            return
-        job.status = JobStatus.RUNNING.value
-        job.started_at = datetime.now(timezone.utc)
+        ).scalar_one()
+        # Batch CG: resolve the Gemini route (own key → pool →
+        # Edge) for Gemini-picked jobs BEFORE synthesis; the
+        # context rides the job object as a transient attribute
+        # (memory only — the key value is never persisted).
+        if job.engine == "gemini":
+            try:
+                from app.services.gemini_key_service import (
+                    resolve_gemini_route,
+                )
+
+                _owner, _ = await get_or_create_user(session, job.user_id)
+                route_ctx = await resolve_gemini_route(
+                    session, _owner, is_admin=settings.is_admin(job.user_id)
+                )
+                job._cg_route_ctx = route_ctx
+            except Exception:
+                logger.warning(
+                    "TTS job %s: CG route resolution failed; legacy pool path",
+                    job_id, exc_info=True,
+                )
+                route_ctx = None
         await session.commit()
+        session.expunge(job)
 
     try:
+        out_path, duration = await asyncio.to_thread(_synthesize_tts_audio_sync, job)
+        _synth_fallback_used = bool(getattr(job, "tts_fallback_used", False))
+        _synth_edge_voice = getattr(job, "edge_voice", None)
+        _synth_tts_route = getattr(job, "tts_route", None)
+        _synth_key_broken = bool(getattr(job, "gemini_key_broken", False))
+        _cg_outcome = getattr(job, "_cg_outcome", None)
+
         async with AsyncSessionLocal() as session:
             job = (
                 await session.execute(select(Job).where(Job.id == job_id))
-            ).scalar_one()
-            # Batch CG: resolve the Gemini route (own key → pool →
-            # Edge) for Gemini-picked jobs BEFORE synthesis; the
-            # context rides the job object as a transient attribute
-            # (memory only — the key value is never persisted).
-            route_ctx = None
-            if job.engine == "gemini":
-                try:
-                    from app.services.gemini_key_service import (
-                        resolve_gemini_route,
-                    )
-
-                    _owner, _ = await get_or_create_user(session, job.user_id)
-                    route_ctx = await resolve_gemini_route(
-                        session, _owner, is_admin=settings.is_admin(job.user_id)
-                    )
-                    job._cg_route_ctx = route_ctx
-                except Exception:
-                    logger.warning(
-                        "TTS job %s: CG route resolution failed; legacy pool path",
-                        job_id, exc_info=True,
-                    )
-                    route_ctx = None
-            out_path, duration = await asyncio.to_thread(_synthesize_tts_audio_sync, job)
-            # Re-read status only (not full refresh, which would clobber uncommitted
-            # in-memory mutations like job.tts_route / job.gemini_key_broken) so a
-            # mid-synthesis cancel request stays CANCELLED and refunded.
-            latest_status = (
-                await session.execute(select(Job.status).where(Job.id == job.id))
             ).scalar_one_or_none()
-            if latest_status == JobStatus.CANCELLED.value:
-                job.status = JobStatus.CANCELLED.value
+            if job is None:
+                try:
+                    out_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return
+            if job.status == JobStatus.CANCELLED.value:
                 logger.info("TTS job %s was cancelled during synthesis; keeping CANCELLED.", job_id)
                 net_cancelled = await tts_referral_net_draw(session, job.user_id, job.id)
                 if net_cancelled > 0:
@@ -902,6 +917,14 @@ async def execute_tts_job(job_id: str) -> None:
                 except OSError:
                     pass
                 return
+            if _synth_fallback_used:
+                job.tts_fallback_used = True
+            if _synth_edge_voice is not None:
+                job.edge_voice = _synth_edge_voice
+            if _synth_tts_route is not None:
+                job.tts_route = _synth_tts_route
+            if _synth_key_broken:
+                job.gemini_key_broken = True
             job.result_path = str(out_path)
             job.seconds_consumed = int(round(duration))
             job.status = JobStatus.SUCCESS.value
@@ -910,7 +933,6 @@ async def execute_tts_job(job_id: str) -> None:
             # (taste/budget — FREE only, enforced inside the helper)
             # and flag a key Google rejected mid-job so the user is
             # told (caption note) and routing skips it from now on.
-            _cg_outcome = getattr(job, "_cg_outcome", None)
             if _cg_outcome is not None:
                 try:
                     from app.services.gemini_key_service import (
@@ -942,14 +964,9 @@ async def execute_tts_job(job_id: str) -> None:
                     note=f"TTS job {job_id} settled (Referral)",
                 )
             await session.commit()
-            user_id = job.user_id
+            session.expunge(job)
         logger.info("TTS job %s SUCCESS (%.1fs)", job_id, duration)
-        async with AsyncSessionLocal() as session:
-            job = (
-                await session.execute(select(Job).where(Job.id == job_id))
-            ).scalar_one()
-            await _deliver_tts_to_chat(job, out_path)
-        _ = user_id
+        await _deliver_tts_to_chat(job, out_path)
     except Exception as exc:  # noqa: BLE001 — job failure path
         logger.exception("TTS job %s failed", job_id)
         try:
@@ -957,7 +974,10 @@ async def execute_tts_job(job_id: str) -> None:
                 job = (
                     await session.execute(select(Job).where(Job.id == job_id))
                 ).scalar_one_or_none()
-                if job is not None and job.status != JobStatus.SUCCESS.value:
+                if job is not None and job.status not in (
+                    JobStatus.SUCCESS.value,
+                    JobStatus.CANCELLED.value,
+                ):
                     job.status = JobStatus.FAILED.value
                     job.error_message = str(exc)[:500]
                     job.finished_at = datetime.now(timezone.utc)

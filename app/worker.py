@@ -575,6 +575,39 @@ async def sync_recap_bundle_to_cloud(
     }
 
 
+async def _end_clean_readonly_txn(session: Any) -> None:
+    """End a clean read-only autobegin transaction without expiring loaded ORM attributes."""
+    if not isinstance(session, AsyncSession):
+        return
+    if session.new or session.dirty or session.deleted:
+        return
+    in_tx_fn = getattr(session, "in_transaction", None)
+    if callable(in_tx_fn) and not in_tx_fn():
+        return
+    try:
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        sync_sess = getattr(session, "sync_session", None)
+        snapshots: list[tuple[Any, dict[str, Any]]] = []
+        if sync_sess is not None:
+            for obj in list(sync_sess.identity_map.values()):
+                st = sa_inspect(obj)
+                loaded_cols = {
+                    attr.key: st.dict[attr.key]
+                    for attr in st.mapper.column_attrs
+                    if attr.key in st.dict
+                }
+                if loaded_cols:
+                    snapshots.append((obj, loaded_cols))
+        await session.rollback()
+        for obj, loaded_cols in snapshots:
+            for col_key, col_val in loaded_cols.items():
+                set_committed_value(obj, col_key, col_val)
+    except Exception:
+        pass
+
+
 async def _voice_job_cancelled(session: AsyncSession, job: Job) -> bool:
     """Batch AJ (H5): re-read the job's status from the DB.
 
@@ -2478,7 +2511,16 @@ async def process_single_job(
             await session.commit()
             return False
 
-        # Batch AJ (H7): billing comes FIRST now. Charge -> persist -> deliver.
+        # End the clean read-only transaction opened by _voice_job_cancelled
+        # and upload the rendered output BEFORE opening the wallet settlement
+        # transaction so no wallet FOR UPDATE lock or DB transaction is held
+        # across the HTTP upload (and retries).
+        await _end_clean_readonly_txn(session)
+        synced = await sync_output_to_cloud(job.id, converted_wav_path)
+        if not synced and not getattr(settings, "instance_primary", True) and (getattr(settings, "worker_token", "") or "").strip():
+            raise RuntimeError("Failed to upload rendered output to cloud server")
+
+        # Batch AJ (H7): billing comes FIRST before persisting outputs/ or result_path.
         settled_voice_sec = 0 if used_fallback else duration_seconds
         if not settings.is_admin(job.user_id):
             if used_fallback:
@@ -2558,11 +2600,6 @@ async def process_single_job(
         out_bytes = int(permanent_wav_path.stat().st_size) if permanent_wav_path.is_file() else 0
         job.output_size_bytes = out_bytes
 
-        # Upload audio result to Render Cloud server so Mini App & Bot can stream / download it
-        final_audio_path = permanent_wav_path if permanent_wav_path.is_file() else converted_wav_path
-        synced = await sync_output_to_cloud(job.id, final_audio_path)
-        if not synced and not getattr(settings, "instance_primary", True) and (getattr(settings, "worker_token", "") or "").strip():
-            raise RuntimeError("Failed to upload rendered output to cloud server")
         if synced and out_bytes > 0:
             await record_cost_telemetry(
                 session,
@@ -2589,6 +2626,11 @@ async def process_single_job(
             job.result_path = None
             await session.commit()
             return False
+
+        # End the read-only transaction opened by _voice_job_cancelled BEFORE
+        # Telegram audio upload so a >60 s upload cannot kill the session used
+        # by the post-delivery UPDATE Job SET status=SUCCESS below.
+        await _end_clean_readonly_txn(session)
 
         # Send completion audio or notification alert to user via Telegram Bot
         if bot and target_chat_id:

@@ -13585,6 +13585,7 @@ async def save_tts_gemini_key(
         raise HTTPException(
             status_code=400, detail=t("gemini_key_invalid_error", lang)
         )
+    await _end_clean_readonly_txn(db)
     accepted, reason = await asyncio.to_thread(validate_gemini_key, candidate)
     if not accepted:
         raise HTTPException(
