@@ -1960,6 +1960,9 @@ async def process_single_job(
     _use_gpu_route = False
     _was_gpu_rerouted = False
     _prior_reroute_reason: str | None = None
+    _gpu_cost_usd_final: float | None = None
+    _gpu_reported_s_final: float = 0.0
+    _gpu_calls_final: int = 0
     _dp_choice_state = _vc.parse_choice_state(
         getattr(job, "voice_choice_state", None)
     )
@@ -2221,8 +2224,22 @@ async def process_single_job(
                 from app.services import gpu_runpod as _gpu_mod
 
                 _ckpt_dir = settings.storage_root / "dp_refs" / str(job.id)
+                _persisted_gr = (
+                    _gpu_mod.parse_gpu_route_state(getattr(job, "gpu_route_state", None))
+                    if _gpu_mod.gpu_tier_enabled()
+                    else {}
+                )
+                _claim_wait_s = 0.0
+                if _persisted_gr.get("wait_since"):
+                    _st_dt = getattr(job, "started_at", None)
+                    _st_epoch = _st_dt.timestamp() if _st_dt is not None else time.time()
+                    _claim_wait_s = max(0.0, _st_epoch - float(_persisted_gr["wait_since"]))
+
                 _prior_reroute = _gpu_mod.get_job_rerouted_info(str(job.id))
-                if _prior_reroute is not None:
+                if _persisted_gr.get("route") == "hf":
+                    _was_gpu_rerouted = bool(_persisted_gr.get("reroute_reason"))
+                    _prior_reroute_reason = str(_persisted_gr.get("reroute_reason") or "unavailable")
+                elif _prior_reroute is not None:
                     _was_gpu_rerouted = True
                     _prior_reroute_reason = str(_prior_reroute.get("reroute_reason") or "unavailable")
                 elif (_ckpt_dir / "manifest.json").is_file():
@@ -2234,17 +2251,23 @@ async def process_single_job(
                     except Exception:
                         pass
 
-                # Round 3 engine/worker-side routing (dark when gpu_tier_mode=off).
-                # Enforcement #2: worker passes route="gpu" ONLY when _dp_paid and allowed.
-                if _dp_paid and not _was_gpu_rerouted and _gpu_mod.gpu_tier_enabled():
-                    _proj_usd = _gpu_mod.projected_job_cost_usd(len(clean_text))
-                    _gpu_dec = _gpu_mod.gpu_route_for_user(
-                        job.user_id,
-                        is_paid=_dp_paid,
-                        is_admin=_dp_is_admin,
-                        projected_cost_usd=_proj_usd,
-                    )
-                    _use_gpu_route = bool(_gpu_dec.allowed)
+                # Round 4 (§5.2): claim-side `gpu_route_state` is authoritative when set;
+                # direct `process_single_job` callers without a prior claim fall back to
+                # `gpu_route_for_user`. Ignored completely when `gpu_tier_mode='off'`.
+                if _dp_paid and _gpu_mod.gpu_tier_enabled():
+                    if _persisted_gr.get("route") == "gpu":
+                        _use_gpu_route = True
+                    elif _persisted_gr.get("route") == "hf" or _was_gpu_rerouted:
+                        _use_gpu_route = False
+                    else:
+                        _proj_usd = _gpu_mod.projected_job_cost_usd(len(clean_text))
+                        _gpu_dec = _gpu_mod.gpu_route_for_user(
+                            job.user_id,
+                            is_paid=_dp_paid,
+                            is_admin=_dp_is_admin,
+                            projected_cost_usd=_proj_usd,
+                        )
+                        _use_gpu_route = bool(_gpu_dec.allowed)
 
                 _prev_done = int((_dp_choice_state or {}).get("completed_units") or 0)
                 if _use_gpu_route:
@@ -2291,7 +2314,7 @@ async def process_single_job(
                             "user_id": job.user_id,
                             "is_paid": _dp_paid,
                             "is_admin": _dp_is_admin,
-                            "claim_wait_s": 0.0,
+                            "claim_wait_s": _claim_wait_s,
                             "cancel_check": _make_gpu_cancel_checker(loop, str(job.id)),
                         }
                     await loop.run_in_executor(
@@ -2329,6 +2352,9 @@ async def process_single_job(
                         _delay_s = float(getattr(engine_inst, "gpu_delay_s_total", 0.0) or 0.0)
                         _cold_s = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
                         _cost_usd = _gpu_mod.job_cost_estimate_usd(_exec_s, _cold_s)
+                        _gpu_cost_usd_final = _cost_usd
+                        _gpu_reported_s_final = _rep_s
+                        _gpu_calls_final = max(1, _calls_sl)
                         logger.info(
                             "gpu_job_summary job=%s user=%s outcome=completed gpu_rerouted=False "
                             "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
@@ -2406,15 +2432,44 @@ async def process_single_job(
                             except Exception:
                                 pass
 
+                        _exec_s_part_pre = float(getattr(engine_inst, "gpu_execution_s_total", 0.0) or 0.0)
+                        _cold_s_part_pre = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
+                        _rep_s_part_pre = float(getattr(engine_inst, "gpu_reported_s_total", 0.0) or 0.0)
+                        _calls_part_pre = int(getattr(engine_inst, "gpu_slice_calls_made", 0) or 0)
+                        _cost_part_pre = _gpu_mod.job_cost_estimate_usd(_exec_s_part_pre, _cold_s_part_pre)
+                        if _done_gpu_u > 0 and _cost_part_pre > 0.0:
+                            await record_cost_telemetry(
+                                session,
+                                job_id=str(job.id),
+                                user_id=job.user_id,
+                                provider="runpod",
+                                model_name=str(getattr(model, "name", "VoxCPM") or "VoxCPM"),
+                                requests_count=max(1, _calls_part_pre),
+                                audio_seconds=0.0,
+                                runtime_seconds=_rep_s_part_pre,
+                                usd_override=_cost_part_pre,
+                                cost_basis="runpod_reconciled",
+                            )
+
+                        _new_gr_json = _gpu_mod.dump_gpu_route_state(
+                            {
+                                **_persisted_gr,
+                                "route": "hf",
+                                "reroute_reason": e_vox.kind,
+                                "slices_on_gpu": _done_gpu_u,
+                            }
+                        )
                         _requeue_res = await session.execute(
                             update(Job)
                             .where(Job.id == job.id, Job.status == JobStatus.RUNNING.value)
                             .values(
                                 status=JobStatus.QUEUED.value,
                                 source_audio_path=getattr(job, "source_audio_path", None),
+                                gpu_route_state=_new_gr_json,
                             )
                             .execution_options(synchronize_session=False)
                         )
+                        job.gpu_route_state = _new_gr_json
                         if not _requeue_res.rowcount:
                             await session.rollback()
                             if await _voice_job_cancelled(session, job):
@@ -2865,16 +2920,30 @@ async def process_single_job(
                 )
             )
 
-        await record_cost_telemetry(
-            session,
-            job_id=str(job.id),
-            user_id=job.user_id,
-            provider="edge_tts" if used_fallback else "voxcpm",
-            model_name=str(getattr(model, "name", "VoxCPM") or "VoxCPM"),
-            requests_count=1,
-            audio_seconds=float(duration_seconds or 0.0),
-            runtime_seconds=0.0 if used_fallback else float(_vox_runtime_seconds),
-        )
+        if _use_gpu_route and not used_fallback:
+            await record_cost_telemetry(
+                session,
+                job_id=str(job.id),
+                user_id=job.user_id,
+                provider="runpod",
+                model_name=str(getattr(model, "name", "VoxCPM") or "VoxCPM"),
+                requests_count=max(1, int(_gpu_calls_final or 1)),
+                audio_seconds=float(duration_seconds or 0.0),
+                runtime_seconds=float(_gpu_reported_s_final),
+                usd_override=float(_gpu_cost_usd_final or 0.0),
+                cost_basis="runpod_reconciled",
+            )
+        else:
+            await record_cost_telemetry(
+                session,
+                job_id=str(job.id),
+                user_id=job.user_id,
+                provider="edge_tts" if used_fallback else "voxcpm",
+                model_name=str(getattr(model, "name", "VoxCPM") or "VoxCPM"),
+                requests_count=1,
+                audio_seconds=float(duration_seconds or 0.0),
+                runtime_seconds=0.0 if used_fallback else float(_vox_runtime_seconds),
+            )
 
         # Batch CH (Item 2): fallback-delivered jobs consumed no voice minutes.
         job.seconds_consumed = 0 if used_fallback else settled_voice_sec

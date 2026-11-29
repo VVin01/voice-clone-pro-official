@@ -790,11 +790,39 @@ async def lifespan(app: FastAPI):
             except Exception:
                 _log.warning("HF daily calibration scheduler check failed", exc_info=True)
 
+    # GPU Tier Round 4 (§5.3): RunPod balance + /health guard loop (every 300 s,
+    # primary instance only, duplicate-loop-safe via aj_gpu:state.last_check_ts + jitter).
+    async def gpu_guard_loop():
+        import logging
+        import random
+
+        from app.config import settings as _gpu_settings
+        from app.services import gpu_runpod as _gpu_mod
+
+        _log = logging.getLogger("GpuGuardLoop")
+        if not getattr(_gpu_settings, "instance_primary", True):
+            _log.info("Secondary instance (INSTANCE_PRIMARY=0): GPU guard loop disabled.")
+            return
+        db_url = str(getattr(_gpu_settings, "database_url", "") or "").lower()
+        if not db_url or "sqlite" in db_url:
+            return
+        # Initial jitter so a multi-process deploy stagger never collides on tick 0.
+        await asyncio.sleep(random.uniform(1.0, 5.0))
+        while not _SHUTTING_DOWN:
+            try:
+                if _gpu_mod.gpu_configured():
+                    await _gpu_mod.run_gpu_guard_tick()
+            except Exception:
+                _log.warning("GPU guard loop cycle failed", exc_info=True)
+            interval = _gpu_mod.balance_check_interval_s()
+            await asyncio.sleep(interval + random.uniform(0.0, 5.0))
+
     cleanup_task = asyncio.create_task(_periodic_cleanup())
     recap_worker_task = asyncio.create_task(_recap_queue_worker())
     voice_choice_task = asyncio.create_task(_voice_choice_resumer())
     hf_reconciler_task = asyncio.create_task(_hf_pool_reconciler())
     hf_calibration_task = asyncio.create_task(_hf_calibration_scheduler())
+    gpu_guard_task = asyncio.create_task(gpu_guard_loop())
 
     # Telegram webhook registration when in webhook mode and bot attached
     try:
@@ -831,6 +859,7 @@ async def lifespan(app: FastAPI):
         voice_choice_task.cancel()
         hf_reconciler_task.cancel()
         hf_calibration_task.cancel()
+        gpu_guard_task.cancel()
 
         try:
             from app.services.key_rotation import flush_all_persistence

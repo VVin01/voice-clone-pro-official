@@ -283,6 +283,7 @@ async def init_db() -> None:
                 # uses IF EXISTS and the re-ADD is a no-op in effect
                 # when the constraint already carries the new set.
                 connection.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS voice_choice_state TEXT"))
+                connection.execute(text("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS gpu_route_state TEXT"))
                 connection.execute(text("ALTER TABLE jobs DROP CONSTRAINT IF EXISTS chk_job_status"))
                 connection.execute(text(
                     "ALTER TABLE jobs ADD CONSTRAINT chk_job_status CHECK "
@@ -387,6 +388,8 @@ async def init_db() -> None:
                     connection.execute(text("ALTER TABLE jobs ADD COLUMN recap_config TEXT"))
                 if "voice_choice_state" not in cols_jobs:
                     connection.execute(text("ALTER TABLE jobs ADD COLUMN voice_choice_state TEXT"))
+                if "gpu_route_state" not in cols_jobs:
+                    connection.execute(text("ALTER TABLE jobs ADD COLUMN gpu_route_state TEXT"))
                 if "reference_trimmed" not in cols_jobs:
                     connection.execute(text("ALTER TABLE jobs ADD COLUMN reference_trimmed BOOLEAN DEFAULT 0"))
                 if "tts_fallback_used" not in cols_jobs:

@@ -94,7 +94,7 @@ STUCK_WORKER_ALERT_S = 180.0
 DEFAULT_RECONCILE_K = 1.15
 RECONCILE_K_MIN = 0.8
 RECONCILE_K_MAX = 3.0
-RECONCILE_MIN_SAMPLE_USD = 0.05
+RECONCILE_MIN_SAMPLE_USD = 0.02
 
 # Cost projection (report Q6 formula; conservative constants until the
 # daily reconcile calibrates k — D13: measured, never hardware names).
@@ -337,7 +337,8 @@ def _default_state() -> dict[str, Any]:
                    "busy_idle_since": None},
         "spend_since_snapshot_usd": 0.0,
         "reconcile": {"k": DEFAULT_RECONCILE_K, "day": "", "est_sum_usd": 0.0,
-                      "actual_delta_usd": None, "ts": 0.0, "day_start_balance": None},
+                      "raw_sum_usd": 0.0, "actual_delta_usd": None, "ts": 0.0,
+                      "day_start_balance": None},
         "alerts": {"low_balance_alerted": False, "stuck_alerted_ts": 0.0},
         "last_check_ts": 0.0,
     }
@@ -429,6 +430,44 @@ def get_job_rerouted_info(job_id: str) -> Optional[dict[str, Any]]:
 def clear_job_rerouted(job_id: str) -> None:
     with _REROUTE_LOCK:
         _REROUTED_JOBS.pop(str(job_id), None)
+
+
+def parse_gpu_route_state(raw: str | None) -> dict[str, Any]:
+    """Parse ``Job.gpu_route_state`` JSON into a normalized dict ({} when unset/invalid)."""
+    if not raw or not str(raw).strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(parsed, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    route = str(parsed.get("route") or "").strip().lower()
+    if route in ("gpu", "hf"):
+        out["route"] = route
+    ws = parsed.get("wait_since")
+    if ws is not None:
+        try:
+            ws_f = float(ws)
+            if ws_f > 0:
+                out["wait_since"] = round(ws_f, 3)
+        except (TypeError, ValueError):
+            pass
+    rr = parsed.get("reroute_reason")
+    if rr:
+        out["reroute_reason"] = str(rr)[:80]
+    if "slices_on_gpu" in parsed and parsed.get("slices_on_gpu") is not None:
+        try:
+            out["slices_on_gpu"] = max(0, int(parsed.get("slices_on_gpu") or 0))
+        except (TypeError, ValueError):
+            out["slices_on_gpu"] = 0
+    return out
+
+
+def dump_gpu_route_state(state: Mapping[str, Any]) -> str:
+    clean = parse_gpu_route_state(json.dumps(dict(state), ensure_ascii=False))
+    return json.dumps(clean, separators=(",", ":"), ensure_ascii=False)
 
 
 def reset_gpu_state_for_tests() -> None:
@@ -533,7 +572,7 @@ def job_cost_estimate_usd(
     return round(cost_per_s_usd() * secs * reconcile_k(state), 6)
 
 
-def record_spend(cost_usd: float) -> None:
+def record_spend(cost_usd: float, *, raw_usd: float | None = None) -> None:
     """Accumulate a slice/job cost estimate against the balance snapshot."""
     amt = max(0.0, float(cost_usd or 0.0))
     if amt <= 0:
@@ -542,7 +581,10 @@ def record_spend(cost_usd: float) -> None:
     def _mut(st: dict[str, Any]) -> None:
         st["spend_since_snapshot_usd"] = round(float(st.get("spend_since_snapshot_usd") or 0.0) + amt, 6)
         rec = st.setdefault("reconcile", {})
+        cur_k = reconcile_k(st)
+        eff_raw = max(0.0, float(raw_usd)) if raw_usd is not None else (amt / cur_k if cur_k > 0 else amt)
         rec["est_sum_usd"] = round(float(rec.get("est_sum_usd") or 0.0) + amt, 6)
+        rec["raw_sum_usd"] = round(float(rec.get("raw_sum_usd") or 0.0) + eff_raw, 6)
 
     try:
         update_state(_mut)
@@ -1169,24 +1211,40 @@ def guard_tick(
             prev = st.get("balance") or {}
             prev_usd = prev.get("usd")
             est_since = float(st.get("spend_since_snapshot_usd") or 0.0)
-            # Daily reconcile: actual balance delta vs Σ cost_est.
-            if rec.get("day") != day:
-                if rec.get("day_start_balance") is not None and prev_usd is not None:
-                    actual = max(0.0, float(rec["day_start_balance"]) - float(bal))
-                    est_sum = float(rec.get("est_sum_usd") or 0.0)
-                    rec["actual_delta_usd"] = round(actual, 6)
-                    if est_sum >= RECONCILE_MIN_SAMPLE_USD and actual > 0:
-                        k_old = float(rec.get("k") or DEFAULT_RECONCILE_K)
-                        k_new = min(RECONCILE_K_MAX, max(RECONCILE_K_MIN, k_old * (actual / est_sum)))
-                        rec["k"] = round(k_new, 4)
-                        logger.info(
-                            "gpu_reconcile day=%s est_sum_usd=%.4f actual_delta_usd=%.4f k_old=%.3f k_new=%.3f",
-                            rec.get("day"), est_sum, actual, k_old, k_new,
-                        )
+            # Reconcile `k` against measured balance delta (`actual_delta_usd / raw_sum_usd`
+            # since `day_start_balance`, idempotent across intra-day snapshots + day rollover).
+            if prev_usd is not None and float(bal) > float(prev_usd) + 0.01:
+                # Account top-up or reserve account switch: re-anchor day baseline cleanly.
                 rec["day"] = day
                 rec["day_start_balance"] = float(bal)
                 rec["est_sum_usd"] = 0.0
+                rec["raw_sum_usd"] = 0.0
+                rec["actual_delta_usd"] = 0.0
                 rec["ts"] = ts
+            else:
+                if rec.get("day_start_balance") is not None:
+                    actual = max(0.0, float(rec["day_start_balance"]) - float(bal))
+                    est_sum = float(rec.get("est_sum_usd") or 0.0)
+                    raw_sum = float(rec.get("raw_sum_usd") or 0.0)
+                    if raw_sum <= 0.0 and est_sum > 0.0:
+                        raw_sum = est_sum / max(0.01, float(rec.get("k") or DEFAULT_RECONCILE_K))
+                    rec["actual_delta_usd"] = round(actual, 6)
+                    if raw_sum >= RECONCILE_MIN_SAMPLE_USD and actual > 0:
+                        k_old = float(rec.get("k") or DEFAULT_RECONCILE_K)
+                        k_new = min(RECONCILE_K_MAX, max(RECONCILE_K_MIN, actual / raw_sum))
+                        rec["k"] = round(k_new, 4)
+                        rec["ts"] = ts
+                        if abs(k_new - k_old) >= 0.0005:
+                            logger.info(
+                                "gpu_reconcile day=%s est_sum_usd=%.4f raw_sum_usd=%.4f actual_delta_usd=%.4f k_old=%.3f k_new=%.3f",
+                                rec.get("day") or day, est_sum, raw_sum, actual, k_old, k_new,
+                            )
+                if rec.get("day") != day:
+                    rec["day"] = day
+                    rec["day_start_balance"] = float(bal)
+                    rec["est_sum_usd"] = 0.0
+                    rec["raw_sum_usd"] = 0.0
+                    rec["ts"] = ts
             del est_since
             st["balance"] = {"usd": float(bal), "ts": ts, "account": cl.account.name}
             st["spend_since_snapshot_usd"] = 0.0
@@ -1195,8 +1253,9 @@ def guard_tick(
                 if not al.get("low_balance_alerted"):
                     al["low_balance_alerted"] = True
                     alerts.append(
-                        f"GPU (RunPod {cl.account.name}) balance ${float(bal):.2f} is at or below "
-                        f"${alert_balance_usd():.2f}. Paid jobs auto-route to HF at ${low_balance_usd():.2f}."
+                        f"⚠️ RunPod GPU ({cl.account.name}) လက်ကျန်ငွေ ${float(bal):.2f} သာ ကျန်ရှိတော့ပါသည်ရှင့် "
+                        f"(သတိပေး သတ်မှတ်ချက် ${alert_balance_usd():.2f})။ ${low_balance_usd():.2f} အောက် ရောက်ပါက "
+                        f"ဝယ်ယူထားသူများ၏ အလုပ်များကို HF လမ်းကြောင်းသို့ အလိုအလျောက် လွှဲပေးပါမည်ရှင့်။"
                     )
             else:
                 al["low_balance_alerted"] = False
@@ -1240,8 +1299,8 @@ def guard_tick(
                 if (ts - float(since_b)) >= STUCK_WORKER_ALERT_S and (ts - float(al.get("stuck_alerted_ts") or 0.0)) >= 3600:
                     al["stuck_alerted_ts"] = ts
                     alerts.append(
-                        f"GPU (RunPod {cl.account.name}): {_n(w, 'running')} worker(s) running with no job "
-                        f"in flight for over {int(STUCK_WORKER_ALERT_S // 60)} min — check the endpoint."
+                        f"⚠️ RunPod GPU ({cl.account.name}) တွင် အလုပ်မရှိဘဲ Worker {_n(w, 'running')} ခု "
+                        f"{int(STUCK_WORKER_ALERT_S // 60)} မိနစ်ကျော် ဆက်တိုက် ပွင့်နေပါသည်ရှင့် — Endpoint ကို စစ်ဆေးပေးပါရှင့်။"
                     )
             else:
                 h["busy_idle_since"] = None
@@ -1262,7 +1321,59 @@ def guard_tick(
         "health_ok": hp is not None,
         "breaker_open": breaker_open(st, now=ts),
         "alerts": len(alerts),
+        "alert_messages": list(alerts),
     }
+
+
+async def run_gpu_guard_tick(
+    bot: Any = None,
+    *,
+    client: Optional[RunPodClient] = None,
+    now: float | None = None,
+    min_interval_s: float | None = None,
+) -> dict[str, Any]:
+    """Async wrapper for ``guard_tick`` delivering owner DMs via Telegram Bot."""
+    import asyncio as _aio
+
+    emitted: list[str] = []
+    summary = await _aio.to_thread(
+        guard_tick,
+        client=client,
+        now=now,
+        alert_fn=emitted.append,
+        min_interval_s=min_interval_s,
+    )
+    if emitted and settings.admin_ids:
+        own_bot = False
+        sender = bot
+        if sender is None and getattr(settings, "bot_token", ""):
+            try:
+                from aiogram.client.default import DefaultBotProperties
+                from aiogram.enums import ParseMode
+                from app.services.telegram_bot_factory import create_telegram_bot
+
+                sender = create_telegram_bot(
+                    token=settings.bot_token,
+                    default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+                )
+                own_bot = True
+            except Exception:
+                sender = None
+        if sender is not None:
+            try:
+                for admin_id in sorted(settings.admin_ids):
+                    for msg in emitted:
+                        try:
+                            await sender.send_message(int(admin_id), msg)
+                        except Exception:
+                            logger.warning("gpu_alert DM to admin %s failed", admin_id, exc_info=True)
+            finally:
+                if own_bot:
+                    try:
+                        await sender.session.close()
+                    except Exception:
+                        pass
+    return summary
 
 
 __all__ = [
@@ -1298,5 +1409,8 @@ __all__ = [
     "encode_reference_payload",
     "decode_audio_to_wav",
     "health_throttled_empty",
+    "parse_gpu_route_state",
+    "dump_gpu_route_state",
     "guard_tick",
+    "run_gpu_guard_tick",
 ]

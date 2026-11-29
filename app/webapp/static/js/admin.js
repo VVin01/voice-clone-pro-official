@@ -4733,6 +4733,9 @@ function refreshAdminLanguageSurfaces() {
     if (Array.isArray(window._lastAdminUserJobs) && typeof renderAdminUserJobsList === "function") {
         renderAdminUserJobsList(window._lastAdminUserJobs);
     }
+    if (window._lastAdminGpuStatus && typeof renderAdminGpuStatus === "function") {
+        renderAdminGpuStatus(window._lastAdminGpuStatus);
+    }
     _syncBroadcastSubtitle();
     mountSettingsAuxUi();
 }
@@ -4749,4 +4752,113 @@ window.saveGeminiModelSettings = saveGeminiModelSettings;
 window.updateAdminSettingsSaveBar = updateAdminSettingsSaveBar;
 window.renderAdminPricingList = renderAdminPricingList;
 window.loadAdminPricing = loadAdminPricing;
+
+
+async function loadAdminGpuStatus(forceRefresh = false) {
+    if (!state.user?.is_admin) return;
+    const jobsEl = document.getElementById("adm-gpu-jobs-list");
+    try {
+        const qs = forceRefresh ? "?refresh=1" : "";
+        const res = await fetchWithTimeout(`/api/admin/gpu${qs}`, { headers: getAuthHeaders() });
+        if (!res.ok) {
+            if (jobsEl) admStateError(jobsEl, "loadAdminGpuStatus()");
+            return;
+        }
+        const d = await res.json();
+        window._lastAdminGpuStatus = d;
+        renderAdminGpuStatus(d);
+    } catch (_e) {
+        if (jobsEl) admStateError(jobsEl, "loadAdminGpuStatus()");
+    }
+}
+
+function renderAdminGpuStatus(d) {
+    if (!d) return;
+    const bal = d.balance || {};
+    const hp = d.health || {};
+    const w = hp.workers || {};
+    const hj = hp.jobs || {};
+    const br = d.breaker || {};
+    const rec = d.reconcile || {};
+    const td = d.today || {};
+
+    const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.innerText = v;
+    };
+
+    const liveUsd = bal.live_usd != null ? `$${Number(bal.live_usd).toFixed(4)}` : "—";
+    const estUsd = bal.balance_est_usd != null ? `$${Number(bal.balance_est_usd).toFixed(4)}` : "—";
+    setTxt("adm-gpu-bal-val", estUsd);
+    const acctLbl = d.active_account === "reserve"
+        ? _admL("အရန်", "Reserve")
+        : _admL("ပင်မ", "Primary");
+    setTxt("adm-gpu-bal-sub", `${acctLbl} · ${_admL("အစစ်", "Live")} ${liveUsd}`);
+
+    const todayUsd = `$${Number(td.total_cost_est_usd || 0).toFixed(4)}`;
+    setTxt("adm-gpu-today-val", todayUsd);
+    setTxt(
+        "adm-gpu-today-sub",
+        `${Number(td.jobs_count || 0)} ${_admL("ခု", "jobs")} · ${Number(td.total_gpu_seconds_used || 0).toFixed(1)}s`
+    );
+
+    const wRun = Number(w.running || 0);
+    const wIdle = Number(w.idle || 0);
+    const wReady = Number(w.ready || 0);
+    const wInit = Number(w.initializing || 0);
+    const wThr = Number(w.throttled || 0);
+    setTxt("adm-gpu-workers-val", `${wRun} ${_admL("လုပ်ဆောင်ဆဲ", "run")} · ${wIdle + wReady} ${_admL("အသင့်", "warm")}`);
+    setTxt(
+        "adm-gpu-workers-sub",
+        `${_admL("စတင်ဆဲ", "init")} ${wInit} · ${_admL("ကန့်သတ်", "throttled")} ${wThr} · ✓${Number(hj.completed || 0)} / ✗${Number(hj.failed || 0)}`
+    );
+
+    const brTxt = !d.configured
+        ? _admL("မချိတ်ရသေး", "Unconfigured")
+        : br.is_open
+            ? _admL("ခေတ္တပိတ်", "Breaker Open")
+            : _admL("ကောင်းမွန်", "Healthy");
+    setTxt("adm-gpu-breaker-val", brTxt);
+    const kVal = Number(rec.k || 1.15).toFixed(3);
+    setTxt("adm-gpu-breaker-sub", `k=${kVal} · ${escapeHtml(d.gpu_tier_mode || "off")}`);
+
+    const modeSel = document.getElementById("adm-gpu-mode-sel");
+    if (modeSel && d.gpu_tier_mode) modeSel.value = d.gpu_tier_mode;
+    const accSel = document.getElementById("adm-gpu-account-sel");
+    if (accSel && d.configured_account_setting) accSel.value = d.configured_account_setting;
+
+    const jobsEl = document.getElementById("adm-gpu-jobs-list");
+    if (jobsEl) {
+        const items = Array.isArray(td.jobs) ? td.jobs : [];
+        if (!items.length) {
+            jobsEl.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+        } else {
+            jobsEl.innerHTML = items.map(it => `
+                <div class="vcp-tx-row">
+                    <div>
+                        <b>${escapeHtml(String(it.job_id || "").slice(0, 12))}</b> · ${_admL("အသုံးပြုသူ", "User")} ${escapeHtml(String(it.user_id || "—"))}
+                        <br><span class="text-xs text-muted">${Number(it.gpu_seconds_used || 0).toFixed(2)}s GPU · ${Number(it.audio_seconds || 0).toFixed(1)}s ${_admL("အသံ", "audio")} · ${it.created_at ? admFmtDate(it.created_at) : ""}</span>
+                    </div>
+                    <b>$${Number(it.cost_est_usd || 0).toFixed(4)}</b>
+                </div>
+            `).join("");
+        }
+    }
+}
+
+async function saveAdminGpuQuickSettings(btnEl) {
+    const modeSel = document.getElementById("adm-gpu-mode-sel");
+    const accSel = document.getElementById("adm-gpu-account-sel");
+    const payload = {};
+    if (modeSel && modeSel.value) payload.gpu_tier_mode = modeSel.value;
+    if (accSel && accSel.value) payload.gpu_active_account = accSel.value;
+    const r = await _admMutate("/api/admin/settings", { method: "POST", body: payload }, btnEl);
+    if (!r.ok) return;
+    showStudioToast(r.data?.message || _admL("သိမ်းပြီးပါပြီ", "Saved"), "success");
+    await loadAdminGpuStatus(false);
+}
+
+window.loadAdminGpuStatus = loadAdminGpuStatus;
+window.renderAdminGpuStatus = renderAdminGpuStatus;
+window.saveAdminGpuQuickSettings = saveAdminGpuQuickSettings;
 window.loadAdminSettings = loadAdminSettings;

@@ -2371,6 +2371,66 @@
                             </div>
                         </div>
                     </details>
+
+                    <details class="card glass mt-3 adm-accordion" id="adm-gpu-card" ontoggle="if(this.open&&typeof loadAdminGpuStatus==='function')loadAdminGpuStatus(false)">
+                        <summary class="adm-acc-head">
+                            <span class="adm-acc-title" data-i18n="adm_gpu_card_title">⚡ အမြန် အသံပွား ဆာဗာ</span>
+                            <span class="adm-acc-meta"><span class="adm-acc-chev" aria-hidden="true">▾</span></span>
+                        </summary>
+                        <div class="adm-acc-body">
+                            <div class="card-header-row">
+                                <span class="text-xs text-muted" id="adm-gpu-subhead" data-i18n="adm_gpu_subhead">အသံပွား အခပေး လမ်းကြောင်း အခြေအနေ</span>
+                                <button type="button" class="mini-chip" onclick="loadAdminGpuStatus(true)">🔄 <span data-i18n="btn_refresh">ပြန်စစ်မည်</span></button>
+                            </div>
+                            <div class="adm-gpu-tiles-grid mt-2" id="adm-gpu-tiles-grid">
+                                <div class="adm-gpu-tile">
+                                    <span class="adm-gpu-tile-lbl" data-i18n="adm_gpu_bal_lbl">လက်ကျန်ငွေ</span>
+                                    <span class="adm-gpu-tile-num" id="adm-gpu-bal-val">—</span>
+                                    <span class="adm-gpu-tile-sub" id="adm-gpu-bal-sub">—</span>
+                                </div>
+                                <div class="adm-gpu-tile">
+                                    <span class="adm-gpu-tile-lbl" data-i18n="adm_gpu_today_lbl">ယနေ့ သုံးစွဲငွေ</span>
+                                    <span class="adm-gpu-tile-num" id="adm-gpu-today-val">—</span>
+                                    <span class="adm-gpu-tile-sub" id="adm-gpu-today-sub">—</span>
+                                </div>
+                                <div class="adm-gpu-tile">
+                                    <span class="adm-gpu-tile-lbl" data-i18n="adm_gpu_workers_lbl">အလုပ်သမား အခြေအနေ</span>
+                                    <span class="adm-gpu-tile-num" id="adm-gpu-workers-val">—</span>
+                                    <span class="adm-gpu-tile-sub" id="adm-gpu-workers-sub">—</span>
+                                </div>
+                                <div class="adm-gpu-tile">
+                                    <span class="adm-gpu-tile-lbl" data-i18n="adm_gpu_breaker_lbl">လမ်းကြောင်း အခြေအနေ</span>
+                                    <span class="adm-gpu-tile-num" id="adm-gpu-breaker-val">—</span>
+                                    <span class="adm-gpu-tile-sub" id="adm-gpu-breaker-sub">—</span>
+                                </div>
+                            </div>
+                            <div class="admp-stack mt-3" id="adm-gpu-controls-stack">
+                                <div class="admp-field">
+                                    <label class="text-xs font-bold" for="adm-gpu-mode-sel" data-i18n="adm_gpu_mode_lbl">လမ်းကြောင်း ရွေးချယ်မှု</label>
+                                    <select id="adm-gpu-mode-sel" class="studio-input text-xs">
+                                        <option value="off" data-i18n="adm_gpu_mode_off">ပိတ်ထားမည်</option>
+                                        <option value="admin" data-i18n="adm_gpu_mode_admin">ပိုင်ရှင် စမ်းသပ်မှုသာ</option>
+                                        <option value="canary" data-i18n="adm_gpu_mode_canary">စမ်းသပ် အသုံးပြုသူများသာ</option>
+                                        <option value="paid" data-i18n="adm_gpu_mode_paid">ဝယ်ယူထားသူ အားလုံး</option>
+                                    </select>
+                                </div>
+                                <div class="admp-field">
+                                    <label class="text-xs font-bold" for="adm-gpu-account-sel" data-i18n="adm_gpu_account_lbl">အသုံးပြုမည့် အကောင့်</label>
+                                    <select id="adm-gpu-account-sel" class="studio-input text-xs">
+                                        <option value="primary" data-i18n="adm_gpu_acc_primary">ပင်မ အကောင့်</option>
+                                        <option value="reserve" data-i18n="adm_gpu_acc_reserve">အရန် အကောင့်</option>
+                                    </select>
+                                </div>
+                                <button type="button" class="btn-primary full-width" id="btn-adm-gpu-save" onclick="saveAdminGpuQuickSettings(this)" data-i18n="adm_gpu_save_btn">💾 လမ်းကြောင်း ဆက်တင် သိမ်းမည်</button>
+                            </div>
+                            <div class="mt-3">
+                                <div class="text-xs font-bold" data-i18n="adm_gpu_jobs_title">ယနေ့ အလုပ်များနှင့် ကုန်ကျစရိတ်</div>
+                                <div id="adm-gpu-jobs-list" class="mt-2">
+                                    <p class="text-muted text-xs" data-i18n="admin_loading">ရယူနေသည်…</p>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
                 </div>
 
                 <!-- ── SCREEN: Payments ─────────────────────────────── -->

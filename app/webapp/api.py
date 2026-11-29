@@ -15766,6 +15766,127 @@ async def get_admin_audit_log(
     ]
 
 
+@api_router.get("/admin/gpu")
+async def get_admin_gpu_status(
+    refresh: int = 0,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db_session),
+):
+    """GPU Tier Round 4 (§5.5): Admin RunPod Serverless status, balance, breaker,
+    reconcile factor `k`, and today's GPU jobs from `usage_cost_events` + `aj_gpu:state`."""
+    from app.models.schema import JobCostTelemetry
+    from app.services import gpu_runpod as _gpu_mod
+    from app.services.dynamic_settings import refresh_dynamic_settings_if_changed
+
+    await refresh_dynamic_settings_if_changed(db)
+    if refresh and _gpu_mod.gpu_configured():
+        await _end_clean_readonly_txn(db)
+        try:
+            await _gpu_mod.run_gpu_guard_tick(min_interval_s=0.0)
+        except Exception:
+            logger.debug("On-demand admin GPU guard refresh failed", exc_info=True)
+
+    y_tz = _get_yangon_tz()
+    now_ts = time.time()
+    today_cutoff = (
+        datetime.now(timezone.utc)
+        .astimezone(y_tz)
+        .replace(hour=0, minute=0, second=0, microsecond=0)
+        .astimezone(timezone.utc)
+    )
+    stmt = (
+        select(
+            JobCostTelemetry.job_id,
+            JobCostTelemetry.user_id,
+            JobCostTelemetry.requests_count,
+            JobCostTelemetry.audio_seconds,
+            JobCostTelemetry.runtime_seconds,
+            JobCostTelemetry.estimated_cost_usd,
+            JobCostTelemetry.cost_basis,
+            JobCostTelemetry.created_at,
+        )
+        .where(
+            JobCostTelemetry.provider == "runpod",
+            JobCostTelemetry.created_at >= today_cutoff,
+        )
+        .order_by(JobCostTelemetry.created_at.desc())
+    )
+    rows = (await db.execute(stmt)).all()
+
+    today_jobs: list[dict[str, Any]] = []
+    today_cost_usd = 0.0
+    today_gpu_s = 0.0
+    for jid, uid, reqs, aud_s, rt_s, c_usd, c_basis, c_at in rows:
+        usd_f = round(float(c_usd or 0.0), 6)
+        gpu_s_f = round(float(rt_s or 0.0), 2)
+        today_cost_usd += usd_f
+        today_gpu_s += gpu_s_f
+        today_jobs.append(
+            {
+                "job_id": str(jid or ""),
+                "user_id": int(uid) if uid is not None else None,
+                "slice_calls": int(reqs or 0),
+                "audio_seconds": round(float(aud_s or 0.0), 1),
+                "gpu_seconds_used": gpu_s_f,
+                "cost_est_usd": usd_f,
+                "cost_basis": str(c_basis or "runpod_reconciled"),
+                "created_at": c_at.isoformat() if c_at is not None else None,
+            }
+        )
+
+    st = _gpu_mod.load_state(force=True)
+    acct = _gpu_mod.resolve_account()
+    bal_info = st.get("balance") or {}
+    bal_est, bal_fresh = _gpu_mod.balance_estimate(st, now=now_ts)
+    br_info = st.get("breaker") or {}
+    hp_info = st.get("health") or {}
+    rec_info = st.get("reconcile") or {}
+
+    return {
+        "configured": acct is not None,
+        "active_account": acct.name if acct is not None else str(getattr(settings, "gpu_active_account", "primary") or "primary"),
+        "configured_account_setting": str(getattr(settings, "gpu_active_account", "primary") or "primary"),
+        "endpoint_id": acct.endpoint_id if acct is not None else "",
+        "gpu_tier_mode": _gpu_mod.gpu_tier_mode(),
+        "gpu_canary_user_ids": str(getattr(settings, "gpu_canary_user_ids", "") or ""),
+        "gpu_max_concurrent_jobs": _gpu_mod.max_concurrent_gpu_jobs(),
+        "balance": {
+            "live_usd": bal_info.get("usd"),
+            "balance_est_usd": bal_est,
+            "fresh": bool(bal_fresh),
+            "checked_at": float(bal_info.get("ts") or 0.0),
+            "spend_since_snapshot_usd": round(float(st.get("spend_since_snapshot_usd") or 0.0), 6),
+            "alert_usd": _gpu_mod.alert_balance_usd(),
+            "low_usd": _gpu_mod.low_balance_usd(),
+        },
+        "health": {
+            "checked_at": float(hp_info.get("ts") or 0.0),
+            "workers": dict(hp_info.get("workers") or {}),
+            "jobs": dict(hp_info.get("jobs") or {}),
+        },
+        "breaker": {
+            "is_open": _gpu_mod.breaker_open(st, now=now_ts),
+            "reason": str(br_info.get("reason") or ""),
+            "open_until": float(br_info.get("open_until") or 0.0),
+            "opened_at": float(br_info.get("opened_at") or 0.0),
+        },
+        "reconcile": {
+            "k": _gpu_mod.reconcile_k(st),
+            "day": str(rec_info.get("day") or ""),
+            "est_sum_usd": round(float(rec_info.get("est_sum_usd") or 0.0), 6),
+            "raw_sum_usd": round(float(rec_info.get("raw_sum_usd") or 0.0), 6),
+            "actual_delta_usd": rec_info.get("actual_delta_usd"),
+            "updated_at": float(rec_info.get("ts") or 0.0),
+        },
+        "today": {
+            "jobs_count": len(today_jobs),
+            "total_cost_est_usd": round(today_cost_usd, 6),
+            "total_gpu_seconds_used": round(today_gpu_s, 2),
+            "jobs": today_jobs[:50],
+        },
+    }
+
+
 @api_router.get("/admin/key-health")
 async def get_admin_key_health(
     refresh: int = 0,
@@ -17267,6 +17388,9 @@ class AdminSettingsPayload(BaseModel):
     recap_worker_concurrency: Optional[int] = None
     ai_prompt_profile: Optional[str] = None
     usd_to_mmk_rate: Optional[float] = None
+    gpu_tier_mode: Optional[str] = None
+    gpu_active_account: Optional[str] = None
+    gpu_canary_user_ids: Optional[str] = None
 
 
 @api_router.get("/admin/settings")
@@ -17354,6 +17478,9 @@ async def get_admin_settings(
         "recap_worker_concurrency": int(getattr(settings, "recap_worker_concurrency", 1) or 1),
         "ai_prompt_profile": str(getattr(settings, "ai_prompt_profile", "v2") or "v2"),
         "usd_to_mmk_rate": float(getattr(settings, "usd_to_mmk_rate", 4500.0) or 4500.0),
+        "gpu_tier_mode": str(getattr(settings, "gpu_tier_mode", "off") or "off"),
+        "gpu_active_account": str(getattr(settings, "gpu_active_account", "primary") or "primary"),
+        "gpu_canary_user_ids": str(getattr(settings, "gpu_canary_user_ids", "") or ""),
     }
 
 
@@ -17731,6 +17858,21 @@ def _validate_admin_settings_updates(updates: dict) -> dict:
             if fx < 500.0 or fx > 50000.0:
                 raise HTTPException(status_code=400, detail="USD to MMK rate must be between 500 and 50,000")
             cleaned[key] = fx
+        elif key == "gpu_tier_mode":
+            g_mode = str(value).strip().lower()
+            if g_mode not in ("off", "admin", "canary", "paid"):
+                raise HTTPException(status_code=400, detail="gpu_tier_mode must be off, admin, canary, or paid")
+            cleaned[key] = g_mode
+        elif key == "gpu_active_account":
+            g_acc = str(value).strip().lower()
+            if g_acc not in ("primary", "reserve"):
+                raise HTTPException(status_code=400, detail="gpu_active_account must be primary or reserve")
+            cleaned[key] = g_acc
+        elif key == "gpu_canary_user_ids":
+            raw_ids = str(value or "").strip()
+            if len(raw_ids) > 500:
+                raise HTTPException(status_code=400, detail="gpu_canary_user_ids too long")
+            cleaned[key] = raw_ids
     return cleaned
 
 

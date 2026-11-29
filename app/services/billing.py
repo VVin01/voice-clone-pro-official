@@ -2042,6 +2042,7 @@ async def record_cost_telemetry(
     runtime_seconds: float = 0.0,
     bytes_transferred: int = 0,
     cost_basis: str | None = None,
+    usd_override: float | None = None,
 ) -> JobCostTelemetry:
     """Persist real measured API / GPU / storage / bandwidth usage telemetry."""
     prov = str(provider or "").lower()
@@ -2051,6 +2052,9 @@ async def record_cost_telemetry(
     if is_own_key:
         usd = 0.0
         basis = "free_tier"
+    elif usd_override is not None:
+        usd = max(0.0, float(usd_override))
+        basis = cost_basis or "runpod_reconciled"
     elif prov == "gemini_text":
         usd = (
             (max(0, int(input_tokens)) / 1_000_000.0) * float(settings.gemini_input_cost_per_1m_usd)
@@ -2094,3 +2098,6 @@ async def record_cost_telemetry(
     )
     session.add(row)
     return row
+
+
+record_job_cost_telemetry = record_cost_telemetry

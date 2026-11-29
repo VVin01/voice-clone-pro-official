@@ -6,12 +6,14 @@ import math
 import time
 import uuid
 from datetime import timezone
+from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.enums import AccountCategory, JobStatus, JobType
 from app.models.schema import Job, User, VoiceModel, utc_now
+from app.services import gpu_runpod as _gpu_mod
 from app.services import hf_pool_ledger as _hf_ledger
 from app.services import voice_choice as _vc
 from app.services.billing import (
@@ -444,9 +446,23 @@ async def create_voice_clone_job(
         logger.info("Voice job reserve rejected for user %s: %s", user_id, exc)
         return None, "INSUFFICIENT_BALANCE"
 
+    # Round 4 (§5.2): GPU-eligible paid users skip the HF submit-time park block so
+    # a GPU job is never parked in WAITING_CHOICE by an HF ledger it will not use.
+    _submit_gpu_eligible = False
+    if is_paid_tier and _gpu_mod.gpu_tier_enabled():
+        _submit_proj_usd = _gpu_mod.projected_job_cost_usd(len(valid_text or text or ""))
+        _submit_gpu_eligible = bool(
+            _gpu_mod.gpu_route_for_user(
+                user_id,
+                is_paid=is_paid_tier,
+                is_admin=is_admin,
+                projected_cost_usd=_submit_proj_usd,
+            ).allowed
+        )
+
     initial_status = JobStatus.QUEUED.value
     initial_choice_state: str | None = None
-    if not admission.admitted and is_paid_tier:
+    if not admission.admitted and is_paid_tier and not _submit_gpu_eligible:
         # Part 6 (#3) & Part 7: Paid submit when pool cannot finish -> park immediately
         # in WAITING_CHOICE (reservation held, 0 settled, live refill ETA).
         initial_status = JobStatus.WAITING_CHOICE.value
@@ -536,8 +552,19 @@ def is_job_voxcpm_bound(job: Job) -> bool:
     return bool(job.engine == "voxcpm" or job.job_type == JobType.VOICE_CLONE.value)
 
 
+def is_job_gpu_routed(job: Job) -> bool:
+    """True when `job` is actively assigned to the RunPod GPU route (`route='gpu'`)
+    and `gpu_tier_mode` is not `off` (§5.1 / §5.2)."""
+    if not _gpu_mod.gpu_tier_enabled():
+        return False
+    if _is_recap_row(job):
+        return False
+    st = _gpu_mod.parse_gpu_route_state(getattr(job, "gpu_route_state", None))
+    return st.get("route") == "gpu"
+
+
 async def count_active_voxcpm_jobs(session: AsyncSession) -> int:
-    """Count currently `RUNNING` VoxCPM jobs across standalone clone and recap."""
+    """Count currently `RUNNING` HF-pool VoxCPM jobs (excludes `route='gpu'` rows)."""
     from sqlalchemy.orm import defer
 
     running_rows = (
@@ -551,7 +578,31 @@ async def count_active_voxcpm_jobs(session: AsyncSession) -> int:
             .where(Job.status == JobStatus.RUNNING.value)
         )
     ).scalars().all()
-    return sum(1 for row in running_rows if is_job_voxcpm_bound(row))
+    return sum(
+        1
+        for row in running_rows
+        if is_job_voxcpm_bound(row) and not is_job_gpu_routed(row)
+    )
+
+
+async def count_active_gpu_jobs(session: AsyncSession) -> int:
+    """Count currently `RUNNING` standalone voice-clone jobs routed to RunPod GPU."""
+    if not _gpu_mod.gpu_tier_enabled():
+        return 0
+    from sqlalchemy.orm import defer
+
+    running_rows = (
+        await session.execute(
+            select(Job)
+            .options(
+                defer(Job.input_text),
+                defer(Job.final_script),
+                defer(Job.recap_config),
+            )
+            .where(Job.status == JobStatus.RUNNING.value)
+        )
+    ).scalars().all()
+    return sum(1 for row in running_rows if is_job_gpu_routed(row))
 
 
 async def count_queued_voxcpm_jobs(session: AsyncSession) -> int:
@@ -721,17 +772,29 @@ def order_voxcpm_fair_queue(
     return ordered
 
 
-async def claim_job_for_running(session: AsyncSession, job_id: str) -> bool:
+_UNSET_GPU_ROUTE_STATE: Any = object()
+
+
+async def claim_job_for_running(
+    session: AsyncSession,
+    job_id: str,
+    *,
+    gpu_route_state: Any = _UNSET_GPU_ROUTE_STATE,
+) -> bool:
     """Atomically transition a job from QUEUED to RUNNING.
 
     Returns True if this caller exclusively claimed the job.
     Returns False if the job was already claimed, completed, failed, or cancelled.
     """
     from sqlalchemy import update
+
+    vals: dict[str, Any] = {"status": JobStatus.RUNNING.value, "started_at": utc_now()}
+    if gpu_route_state is not _UNSET_GPU_ROUTE_STATE:
+        vals["gpu_route_state"] = gpu_route_state
     stmt = (
         update(Job)
         .where(Job.id == job_id, Job.status == JobStatus.QUEUED.value)
-        .values(status=JobStatus.RUNNING.value, started_at=utc_now())
+        .values(**vals)
     )
     res = await session.execute(stmt)
     await session.commit()
@@ -814,17 +877,20 @@ async def claim_next_queued_job(
     skip_local_source: bool | None = None,
     allow_recap: bool | None = None,
     hydrate_winner: bool = True,
+    now_ts: float | None = None,
 ) -> Job | None:
     """Find the next eligible QUEUED job and atomically transition it to RUNNING.
 
-    Enforces (HF Pool Phase 1):
-    - Global VoxCPM concurrency cap (`MAX_CONCURRENT_VOXCPM_JOBS = 2`).
+    Enforces (HF Pool Phase 1 + GPU Tier Round 4):
+    - Authoritative claim-side GPU vs HF routing for Paid standalone VOICE_CLONE jobs
+      (`Job.gpu_route_state`), with independent `gpu_max_concurrent_jobs` cap, 600 s
+      `wait_since` safety valve -> sticky `route='hf'`, and immediate HF route on open breaker.
+    - Global HF VoxCPM concurrency cap (`MAX_CONCURRENT_VOXCPM_JOBS = 2`, excluding GPU rows).
     - 15-minute worker host affinity for resumed parked jobs (`Part 3 #3`).
-    - Shortest-remaining-GPU-first with 2:1 Paid/Free interleaving and 15-minute
-      anti-starvation ceiling (`Part 6 #4`).
-    - Pre-execution ledger admission check (`QUEUED -> RUNNING` only when
-      `effective_usable_gpu_s - in_flight_gpu_s >= needed_gpu_s` and `solvent_slots >= units`).
+    - Shortest-remaining-GPU-first with 2:1 Paid/Free interleaving on HF candidates only.
+    - Pre-execution HF ledger admission check on HF candidates only.
     """
+    from sqlalchemy import update as _sa_update
     from sqlalchemy.orm import defer
 
     global _paid_dispatch_streak
@@ -853,6 +919,295 @@ async def claim_next_queued_job(
     candidates = list((await session.execute(candidate_stmt)).scalars().all())
     if not candidates:
         return None
+
+    now_claim = time.time() if now_ts is None else float(now_ts)
+    gpu_enabled = _gpu_mod.gpu_tier_enabled()
+    active_voxcpm = await count_active_voxcpm_jobs(session)
+    active_gpu = (await count_active_gpu_jobs(session)) if gpu_enabled else 0
+    max_gpu = _gpu_mod.max_concurrent_gpu_jobs() if gpu_enabled else 0
+
+    user_ids = {int(c.user_id) for c in candidates if c.user_id is not None}
+    paid_users: set[int] = set()
+    if user_ids:
+        u_rows = (
+            await session.execute(
+                select(User.id, User.account_category).where(User.id.in_(user_ids))
+            )
+        ).all()
+        for uid, cat in u_rows:
+            if settings.is_admin(uid) or cat in (AccountCategory.PURCHASED.value, "VIP"):
+                paid_users.add(int(uid))
+        for uid in user_ids:
+            if settings.is_admin(uid):
+                paid_users.add(int(uid))
+
+    is_paid_map: dict[str, bool] = {}
+    gpu_s_map: dict[str, float] = {}
+    units_map: dict[str, int] = {}
+    est_sec_map: dict[str, float] = {}
+    vox_candidates: list[Job] = []
+    non_vox_candidates: list[Job] = []
+
+    for cand in candidates:
+        jid = str(cand.id)
+        is_recap_c = _is_recap_row(cand)
+        if _vc.is_host_affinity_blocked(getattr(cand, "voice_choice_state", None)):
+            logger.debug(
+                "Skipping job %s: worker host affinity active for another host",
+                jid,
+            )
+            continue
+        if is_recap_c:
+            if skip_local_source and not _is_recap_portable(
+                cand.source_audio_path, cand.recap_ref_audio_path
+            ):
+                logger.debug(
+                    "Skipping recap job %s: not portable for clean-disk worker",
+                    jid,
+                )
+                continue
+        else:
+            if skip_local_source and _is_local_source(cand.source_audio_path):
+                logger.debug(
+                    "Skipping job %s: source_audio_path is a local file "
+                    "and this instance has skip_local_source=True",
+                    jid,
+                )
+                continue
+
+        is_paid_map[jid] = int(cand.user_id) in paid_users
+        if is_job_voxcpm_bound(cand):
+            vox_candidates.append(cand)
+        else:
+            non_vox_candidates.append(cand)
+
+    need_text_ids: list[str] = []
+    for cand in vox_candidates:
+        if _is_recap_row(cand):
+            continue
+        jid_c = str(cand.id)
+        if gpu_enabled and is_paid_map.get(jid_c, False):
+            need_text_ids.append(jid_c)
+            continue
+        if active_voxcpm >= MAX_CONCURRENT_VOXCPM_JOBS:
+            continue
+        vc_state = _vc.parse_choice_state(getattr(cand, "voice_choice_state", None))
+        if vc_state and float(vc_state.get("needed_gpu_s") or 0.0) > 0:
+            continue
+        need_text_ids.append(jid_c)
+
+    prefetched_texts: dict[str, str] = {}
+    if need_text_ids:
+        text_rows = (
+            await session.execute(
+                select(Job.id, Job.input_text).where(Job.id.in_(need_text_ids))
+            )
+        ).all()
+        for tid, raw_txt in text_rows:
+            prefetched_texts[str(tid)] = raw_txt or ""
+        for tid in need_text_ids:
+            prefetched_texts.setdefault(tid, "")
+
+    gpu_ready_candidates: list[Job] = []
+    hf_vox_candidates: list[Job] = []
+    claim_gpu_state_by_id: dict[str, str] = {}
+    queued_state_writes: list[tuple[str, str]] = []
+
+    if not gpu_enabled:
+        hf_vox_candidates = list(vox_candidates)
+    else:
+        valve_s = _gpu_mod.valve_wait_s()
+        for cand in vox_candidates:
+            jid = str(cand.id)
+            is_recap_c = _is_recap_row(cand)
+            is_paid_c = is_paid_map.get(jid, False)
+            # Recap jobs and ALL Free jobs NEVER enter the GPU track (§3).
+            if is_recap_c or not is_paid_c or cand.job_type != JobType.VOICE_CLONE.value:
+                hf_vox_candidates.append(cand)
+                continue
+
+            gr_state = _gpu_mod.parse_gpu_route_state(getattr(cand, "gpu_route_state", None))
+            # Sticky re-route to HF (D8): once route=='hf', stay on HF across ticks/restarts.
+            if gr_state.get("route") == "hf":
+                claim_gpu_state_by_id[jid] = _gpu_mod.dump_gpu_route_state(gr_state)
+                hf_vox_candidates.append(cand)
+                continue
+
+            txt_c = prefetched_texts.get(jid, "")
+            proj_usd = _gpu_mod.projected_job_cost_usd(len(txt_c))
+            uid_int = int(cand.user_id)
+            dec = _gpu_mod.gpu_route_for_user(
+                uid_int,
+                is_paid=True,
+                is_admin=settings.is_admin(uid_int),
+                projected_cost_usd=proj_usd,
+                now=now_claim,
+            )
+            if not dec.allowed:
+                # Breaker open / low balance / mode mismatch -> claim straight onto HF (no wait).
+                hf_st = dict(gr_state)
+                hf_st["route"] = "hf"
+                hf_st.setdefault("reroute_reason", dec.reason)
+                claim_gpu_state_by_id[jid] = _gpu_mod.dump_gpu_route_state(hf_st)
+                hf_vox_candidates.append(cand)
+                continue
+
+            if active_gpu < max_gpu:
+                gpu_st = dict(gr_state)
+                gpu_st["route"] = "gpu"
+                claim_gpu_state_by_id[jid] = _gpu_mod.dump_gpu_route_state(gpu_st)
+                gpu_ready_candidates.append(cand)
+                continue
+
+            # All GPU slots busy: stamp wait_since and hold in QUEUED until > gpu_valve_wait_s.
+            wait_since = gr_state.get("wait_since")
+            if wait_since is None or float(wait_since) <= 0.0:
+                gr_state["wait_since"] = round(now_claim, 3)
+                dumped_ws = _gpu_mod.dump_gpu_route_state(gr_state)
+                cand.gpu_route_state = dumped_ws
+                queued_state_writes.append((jid, dumped_ws))
+                waited_s = 0.0
+            else:
+                waited_s = max(0.0, now_claim - float(wait_since))
+
+            if waited_s > valve_s:
+                gr_state["route"] = "hf"
+                gr_state["reroute_reason"] = "valve_wait_exceeded"
+                dumped_hf = _gpu_mod.dump_gpu_route_state(gr_state)
+                cand.gpu_route_state = dumped_hf
+                queued_state_writes.append((jid, dumped_hf))
+                claim_gpu_state_by_id[jid] = dumped_hf
+                logger.info(
+                    "gpu_valve_event action=rerouted_to_hf job=%s user=%s waited_s=%.1f valve_s=%.0f",
+                    jid,
+                    cand.user_id,
+                    waited_s,
+                    valve_s,
+                )
+                hf_vox_candidates.append(cand)
+            # else: remains held in QUEUED waiting for a GPU slot (no WAITING_CHOICE park).
+
+    if queued_state_writes:
+        for q_jid, q_json in queued_state_writes:
+            await session.execute(
+                _sa_update(Job)
+                .where(Job.id == q_jid, Job.status == JobStatus.QUEUED.value)
+                .values(gpu_route_state=q_json)
+                .execution_options(synchronize_session=False)
+            )
+        await session.commit()
+
+    ordered_hf_vox: list[Job] = []
+    if active_voxcpm < MAX_CONCURRENT_VOXCPM_JOBS and hf_vox_candidates:
+        for cand in hf_vox_candidates:
+            jid = str(cand.id)
+            override = prefetched_texts[jid] if jid in prefetched_texts else None
+            u, needed_s, est_s = _estimate_job_voxcpm_budget(
+                cand, text_override=override
+            )
+            units_map[jid] = u
+            gpu_s_map[jid] = needed_s
+            est_sec_map[jid] = est_s
+
+        ordered_hf_vox = order_voxcpm_fair_queue(
+            hf_vox_candidates, is_paid_map, gpu_s_map, now_ts=now_claim
+        )
+
+    gpu_ready_ids = {str(c.id) for c in gpu_ready_candidates}
+    hf_vox_ids = {str(c.id) for c in hf_vox_candidates}
+    non_vox_ids = {str(nv.id) for nv in non_vox_candidates}
+    gpu_iter = iter(gpu_ready_candidates)
+    hf_vox_iter = iter(ordered_hf_vox)
+    ordered_all: list[Job] = []
+    for cand in candidates:
+        cid = str(cand.id)
+        if cid in gpu_ready_ids:
+            nxt_g = next(gpu_iter, None)
+            if nxt_g is not None:
+                ordered_all.append(nxt_g)
+        elif cid in hf_vox_ids:
+            nxt_h = next(hf_vox_iter, None)
+            if nxt_h is not None:
+                ordered_all.append(nxt_h)
+        elif cid in non_vox_ids:
+            ordered_all.append(cand)
+
+    for cand in ordered_all:
+        candidate_id = str(cand.id)
+        is_gpu_claim = candidate_id in gpu_ready_ids
+        is_recap = _is_recap_row(cand)
+        is_vox = is_job_voxcpm_bound(cand)
+
+        if (not is_gpu_claim) and is_vox and active_voxcpm >= MAX_CONCURRENT_VOXCPM_JOBS:
+            continue
+
+        # Part 3 (#3): prefer the checkpoint owner host for 15 minutes after resume/park.
+        if _vc.is_host_affinity_blocked(getattr(cand, "voice_choice_state", None)):
+            logger.debug(
+                "Skipping job %s: worker host affinity active for another host",
+                candidate_id,
+            )
+            continue
+
+        if is_recap:
+            if skip_local_source and not _is_recap_portable(
+                cand.source_audio_path, cand.recap_ref_audio_path
+            ):
+                logger.debug(
+                    "Skipping recap job %s: not portable for clean-disk worker",
+                    candidate_id,
+                )
+                continue
+        else:
+            if skip_local_source and _is_local_source(cand.source_audio_path):
+                logger.debug(
+                    "Skipping job %s: source_audio_path is a local file "
+                    "and this instance has skip_local_source=True",
+                    candidate_id,
+                )
+                continue
+
+        if is_vox and not is_gpu_claim:
+            adm = _hf_ledger.evaluate_voxcpm_admission(
+                kind="recap" if is_recap else "clone",
+                is_paid=is_paid_map.get(candidate_id, False),
+                units=units_map.get(candidate_id, 1),
+                est_audio_seconds=est_sec_map.get(candidate_id, 0.0),
+            )
+            if not adm.admitted:
+                logger.debug(
+                    "Holding queued VoxCPM job %s at claim gate (reason=%s, band=%s, needed=%.1fs, avail=%.1fs)",
+                    candidate_id,
+                    adm.reason,
+                    adm.band,
+                    adm.needed_gpu_s,
+                    adm.available_gpu_s,
+                )
+                continue
+
+        gr_payload = (
+            claim_gpu_state_by_id[candidate_id]
+            if candidate_id in claim_gpu_state_by_id
+            else _UNSET_GPU_ROUTE_STATE
+        )
+        claimed = await claim_job_for_running(
+            session, candidate_id, gpu_route_state=gr_payload
+        )
+        if not claimed:
+            continue
+        if is_vox and not is_gpu_claim:
+            if is_paid_map.get(candidate_id, False):
+                _paid_dispatch_streak += 1
+            else:
+                _paid_dispatch_streak = 0
+        if not hydrate_winner:
+            cand.status = JobStatus.RUNNING.value
+            if gr_payload is not _UNSET_GPU_ROUTE_STATE:
+                cand.gpu_route_state = gr_payload
+            return cand
+        return await session.get(Job, candidate_id, populate_existing=True)
+
+    return None
 
     active_voxcpm = await count_active_voxcpm_jobs(session)
 
