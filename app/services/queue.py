@@ -1017,6 +1017,13 @@ async def claim_next_queued_job(
         hf_vox_candidates = list(vox_candidates)
     else:
         valve_s = _gpu_mod.valve_wait_s()
+        hybrid_active = (
+            _gpu_mod.gpu_tier_mode() == "paid" and _gpu_mod.hybrid_enabled()
+        )
+        hybrid_max_chars = _gpu_mod.hybrid_max_chars() if hybrid_active else 0
+        hybrid_escalate_s = _gpu_mod.hybrid_escalate_s() if hybrid_active else 0.0
+        hybrid_healthy_cached: bool | None = None
+
         for cand in vox_candidates:
             jid = str(cand.id)
             is_recap_c = _is_recap_row(cand)
@@ -1027,14 +1034,81 @@ async def claim_next_queued_job(
                 continue
 
             gr_state = _gpu_mod.parse_gpu_route_state(getattr(cand, "gpu_route_state", None))
-            # Sticky re-route to HF (D8): once route=='hf', stay on HF across ticks/restarts.
-            if gr_state.get("route") == "hf":
+            txt_c = prefetched_texts.get(jid, "")
+            char_len = len(txt_c)
+
+            # Sticky re-route to HF (D8): rows with `reroute_reason`, non-hybrid `route='hf'`,
+            # or any `route='hf'` while hybrid routing is disabled always stay on HF.
+            is_sticky_hf = gr_state.get("route") == "hf" and (
+                bool(gr_state.get("reroute_reason"))
+                or not hybrid_active
+                or not bool(gr_state.get("hybrid"))
+            )
+            if is_sticky_hf:
                 claim_gpu_state_by_id[jid] = _gpu_mod.dump_gpu_route_state(gr_state)
                 hf_vox_candidates.append(cand)
                 continue
 
-            txt_c = prefetched_texts.get(jid, "")
-            proj_usd = _gpu_mod.projected_job_cost_usd(len(txt_c))
+            escalated_this_tick = False
+            escalated_waited_s = 0.0
+
+            if hybrid_active:
+                if char_len > hybrid_max_chars:
+                    # > gpu_hybrid_max_chars: unchanged GPU-first behaviour.
+                    if gr_state.get("hybrid"):
+                        gr_state.pop("hybrid", None)
+                        gr_state.pop("hybrid_since", None)
+                        if gr_state.get("route") == "hf":
+                            gr_state.pop("route", None)
+                elif gr_state.get("hybrid"):
+                    hs_raw = gr_state.get("hybrid_since")
+                    if hs_raw is None or float(hs_raw) <= 0.0:
+                        gr_state["hybrid_since"] = round(now_claim, 3)
+                        dumped_hs = _gpu_mod.dump_gpu_route_state(gr_state)
+                        cand.gpu_route_state = dumped_hs
+                        queued_state_writes.append((jid, dumped_hs))
+                        waited_hyb_s = 0.0
+                    else:
+                        waited_hyb_s = max(0.0, now_claim - float(hs_raw))
+
+                    if waited_hyb_s <= hybrid_escalate_s:
+                        claim_gpu_state_by_id[jid] = _gpu_mod.dump_gpu_route_state(gr_state)
+                        hf_vox_candidates.append(cand)
+                        continue
+
+                    # Past escalate_s while QUEUED: clear hybrid stamp and run GPU-first this tick.
+                    gr_state.pop("hybrid", None)
+                    gr_state.pop("hybrid_since", None)
+                    if gr_state.get("route") == "hf":
+                        gr_state.pop("route", None)
+                    gr_state["hybrid_escalated"] = True
+                    escalated_this_tick = True
+                    escalated_waited_s = waited_hyb_s
+                elif not gr_state.get("hybrid_escalated"):
+                    if hybrid_healthy_cached is None:
+                        pool_metrics = _hf_ledger.compute_pool_metrics(now_ts=now_claim)
+                        hybrid_healthy_cached = _gpu_mod.hybrid_pool_healthy(
+                            pool_metrics, now=now_claim
+                        )
+                    if hybrid_healthy_cached:
+                        hyb_st = dict(gr_state)
+                        hyb_st["route"] = "hf"
+                        hyb_st["hybrid"] = True
+                        hyb_st["hybrid_since"] = round(now_claim, 3)
+                        dumped_hyb = _gpu_mod.dump_gpu_route_state(hyb_st)
+                        cand.gpu_route_state = dumped_hyb
+                        queued_state_writes.append((jid, dumped_hyb))
+                        claim_gpu_state_by_id[jid] = dumped_hyb
+                        logger.info(
+                            "gpu_hybrid_event action=stamped job=%s user=%s chars=%d waited_s=0.0",
+                            jid,
+                            cand.user_id,
+                            char_len,
+                        )
+                        hf_vox_candidates.append(cand)
+                        continue
+
+            proj_usd = _gpu_mod.projected_job_cost_usd(char_len)
             uid_int = int(cand.user_id)
             dec = _gpu_mod.gpu_route_for_user(
                 uid_int,
@@ -1046,14 +1120,41 @@ async def claim_next_queued_job(
             if not dec.allowed:
                 # Breaker open / low balance / mode mismatch -> claim straight onto HF (no wait).
                 hf_st = dict(gr_state)
+                hf_st.pop("hybrid_escalated", None)
                 hf_st["route"] = "hf"
                 hf_st.setdefault("reroute_reason", dec.reason)
-                claim_gpu_state_by_id[jid] = _gpu_mod.dump_gpu_route_state(hf_st)
+                dumped_blk = _gpu_mod.dump_gpu_route_state(hf_st)
+                if escalated_this_tick:
+                    cand.gpu_route_state = dumped_blk
+                    queued_state_writes.append((jid, dumped_blk))
+                    logger.info(
+                        "gpu_hybrid_event action=escalate_blocked job=%s user=%s chars=%d waited_s=%.1f reason=%s",
+                        jid,
+                        cand.user_id,
+                        char_len,
+                        escalated_waited_s,
+                        dec.reason,
+                    )
+                claim_gpu_state_by_id[jid] = dumped_blk
                 hf_vox_candidates.append(cand)
                 continue
 
+            if escalated_this_tick:
+                logger.info(
+                    "gpu_hybrid_event action=escalated job=%s user=%s chars=%d waited_s=%.1f",
+                    jid,
+                    cand.user_id,
+                    char_len,
+                    escalated_waited_s,
+                )
+
             if active_gpu < max_gpu:
+                if escalated_this_tick:
+                    dumped_esc = _gpu_mod.dump_gpu_route_state(gr_state)
+                    cand.gpu_route_state = dumped_esc
+                    queued_state_writes.append((jid, dumped_esc))
                 gpu_st = dict(gr_state)
+                gpu_st.pop("hybrid_escalated", None)
                 gpu_st["route"] = "gpu"
                 claim_gpu_state_by_id[jid] = _gpu_mod.dump_gpu_route_state(gpu_st)
                 gpu_ready_candidates.append(cand)
@@ -1071,6 +1172,7 @@ async def claim_next_queued_job(
                 waited_s = max(0.0, now_claim - float(wait_since))
 
             if waited_s > valve_s:
+                gr_state.pop("hybrid_escalated", None)
                 gr_state["route"] = "hf"
                 gr_state["reroute_reason"] = "valve_wait_exceeded"
                 dumped_hf = _gpu_mod.dump_gpu_route_state(gr_state)

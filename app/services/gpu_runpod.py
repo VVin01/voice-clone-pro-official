@@ -109,6 +109,7 @@ PROJECTION_COLD_START_S = 45.0
 PROJECTION_SLICE_CHARS = 850
 
 STATE_CACHE_TTL_S = 5.0
+HYBRID_SOLVENT_GATE_S = 45.0
 
 # Handler error kinds (report Q1 ERR contract).
 _JOB_ERROR_KINDS = frozenset({"bad_input", "output_too_large", "internal"})
@@ -209,6 +210,20 @@ def _int_setting(name: str, default: int) -> int:
         return int(default)
 
 
+def _bool_setting(name: str, default: bool) -> bool:
+    val = _setting(name, default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    raw = str(val).strip().lower()
+    if raw in ("true", "1", "yes"):
+        return True
+    if raw in ("false", "0", "no", ""):
+        return False
+    return bool(default)
+
+
 def gpu_tier_mode() -> str:
     raw = str(_setting("gpu_tier_mode", "off") or "off").strip().lower()
     return raw if raw in GPU_MODES else "off"
@@ -275,6 +290,161 @@ def cost_per_s_usd() -> float:
 def slice_call_cap(planned_slices: int) -> int:
     mult = max(1.0, _float_setting("gpu_max_slice_calls_per_job_mult", 3.0))
     return max(1, int(math.ceil(mult * max(1, int(planned_slices or 1)))))
+
+
+def hybrid_enabled() -> bool:
+    return _bool_setting("gpu_hybrid_enabled", False)
+
+
+def hybrid_max_chars() -> int:
+    return max(0, _int_setting("gpu_hybrid_max_chars", 1050))
+
+
+def hybrid_escalate_s() -> float:
+    return max(0.0, _float_setting("gpu_hybrid_escalate_s", 75.0))
+
+
+def hybrid_min_solvent() -> int:
+    return max(0, _int_setting("gpu_hybrid_min_solvent", 40))
+
+
+def hybrid_min_total_s() -> float:
+    return max(0.0, _float_setting("gpu_hybrid_min_total_s", 6000.0))
+
+
+def _parse_iso_epoch(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        return f if math.isfinite(f) and f > 0 else None
+    raw = str(val).strip()
+    if not raw:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _has_active_space_cooldown(cooldowns: Any, ts: float) -> bool:
+    if not isinstance(cooldowns, Mapping):
+        return False
+    for val in cooldowns.values():
+        cd_ts = _parse_iso_epoch(val)
+        if cd_ts is not None and cd_ts > ts:
+            return True
+    return False
+
+
+def _hybrid_counts_from_pool_state(state: Mapping[str, Any], ts: float) -> tuple[int, float, bool]:
+    """Compute `(solvent_tokens, available_s, has_recent_space_timeout)` from an HF ledger state."""
+    if _has_active_space_cooldown(state.get("space_cooldowns"), ts):
+        return 0, 0.0, True
+    try:
+        explicit_recent = int(state.get("recent_space_timeouts") or state.get("space_timeouts_10m") or 0)
+    except (TypeError, ValueError):
+        explicit_recent = 0
+    if explicit_recent > 0:
+        return 0, 0.0, True
+
+    tokens_map = state.get("tokens")
+    if not isinstance(tokens_map, Mapping) or not tokens_map:
+        return 0, 0.0, False
+
+    solvent = 0
+    effective_usable = 0.0
+    for row in tokens_map.values():
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("status") or "ok").strip().lower() == "auth_dead":
+            continue
+        try:
+            rem = max(0.0, float(row.get("remaining_s") or 0.0))
+        except (TypeError, ValueError):
+            rem = 0.0
+        cd_ts = _parse_iso_epoch(row.get("cooldown_until"))
+        is_cooling = cd_ts is not None and cd_ts > ts
+        if not (is_cooling and rem <= 0.0) and rem >= 25.0:
+            effective_usable += rem
+        if is_cooling or rem < HYBRID_SOLVENT_GATE_S:
+            continue
+        rg_raw = row.get("refused_gate_s")
+        ru_ts = _parse_iso_epoch(row.get("refused_until"))
+        if rg_raw is not None and ru_ts is not None and ru_ts > ts:
+            try:
+                if HYBRID_SOLVENT_GATE_S >= float(rg_raw):
+                    continue
+            except (TypeError, ValueError):
+                pass
+        solvent += 1
+
+    try:
+        in_flight = max(0.0, float(state.get("in_flight_gpu_s") or 0.0))
+    except (TypeError, ValueError):
+        in_flight = 0.0
+    return solvent, max(0.0, effective_usable - in_flight), False
+
+
+def hybrid_pool_healthy(metrics: Any, *, now: float | None = None) -> bool:
+    """True when the HF pool meets hybrid floors (`min_solvent` >=45s tokens,
+    `min_total_s` remaining seconds, and zero Space timeouts in the last 10m)."""
+    if metrics is None:
+        return False
+    ts = time.time() if now is None else float(now)
+    min_solvent = hybrid_min_solvent()
+    min_total_s = hybrid_min_total_s()
+
+    if isinstance(metrics, Mapping) and "tokens" in metrics:
+        solvent, total_s, has_recent_to = _hybrid_counts_from_pool_state(metrics, ts)
+        if has_recent_to:
+            return False
+        return solvent >= min_solvent and total_s >= min_total_s
+
+    def _field(*names: str) -> Any:
+        for name in names:
+            val = metrics.get(name) if isinstance(metrics, Mapping) else getattr(metrics, name, None)
+            if val is not None:
+                return val
+        return None
+
+    if _field("seeded") is False:
+        return False
+    if bool(_field("has_recent_space_timeout")):
+        return False
+    if _has_active_space_cooldown(_field("space_cooldowns"), ts):
+        return False
+
+    recent_to = _field("recent_space_timeouts", "space_timeouts_10m", "active_space_cooldowns")
+    if recent_to is None and isinstance(metrics, Mapping):
+        recent_to = metrics.get("space_timeouts")
+    if recent_to is not None:
+        if isinstance(recent_to, Mapping):
+            if any(int(v or 0) > 0 for v in recent_to.values()):
+                return False
+        else:
+            try:
+                if int(recent_to) > 0:
+                    return False
+            except (TypeError, ValueError):
+                if bool(recent_to):
+                    return False
+
+    solvent_val = _field("solvent_tokens", "solvent_count", "solvent", "solvent_slots")
+    total_val = _field("available_gpu_s", "total_remaining_s", "effective_usable_gpu_s", "total_s")
+    if solvent_val is None or total_val is None:
+        return False
+    try:
+        return int(solvent_val) >= min_solvent and float(total_val) >= min_total_s
+    except (TypeError, ValueError):
+        return False
 
 
 # ── Accounts (env-only secrets) ─────────────────────────────────────
@@ -482,6 +652,18 @@ def parse_gpu_route_state(raw: str | None) -> dict[str, Any]:
             out["slices_on_gpu"] = max(0, int(parsed.get("slices_on_gpu") or 0))
         except (TypeError, ValueError):
             out["slices_on_gpu"] = 0
+    if parsed.get("hybrid") is True:
+        out["hybrid"] = True
+    hs = parsed.get("hybrid_since")
+    if hs is not None:
+        try:
+            hs_f = float(hs)
+            if math.isfinite(hs_f) and hs_f > 0:
+                out["hybrid_since"] = round(hs_f, 3)
+        except (TypeError, ValueError):
+            pass
+    if parsed.get("hybrid_escalated") is True:
+        out["hybrid_escalated"] = True
     return out
 
 
@@ -1537,6 +1719,12 @@ __all__ = [
     "health_throttled_empty",
     "parse_gpu_route_state",
     "dump_gpu_route_state",
+    "hybrid_enabled",
+    "hybrid_max_chars",
+    "hybrid_escalate_s",
+    "hybrid_min_solvent",
+    "hybrid_min_total_s",
+    "hybrid_pool_healthy",
     "guard_tick",
     "run_gpu_guard_tick",
 ]

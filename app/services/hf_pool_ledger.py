@@ -2205,6 +2205,8 @@ class PoolMetrics:
     allow_optional_gpu_regen: bool
     high_demand_hint: bool
     auth_dead_count: int
+    solvent_tokens: int = 0
+    recent_space_timeouts: int = 0
 
 
 def watermark_band_for_fraction(fraction: float) -> str:
@@ -2236,6 +2238,7 @@ def compute_pool_metrics(
     tokens_map = st.get("tokens") or {}
     eff_gate = float(gate_s) if (gate_s is not None and gate_s > 0) else get_space_gate(state=st)
     eff_gate = max(1.0, eff_gate)
+    recent_space_timeouts = len(st.get("space_cooldowns") or {})
 
     if not tokens_map:
         return PoolMetrics(
@@ -2251,11 +2254,14 @@ def compute_pool_metrics(
             allow_optional_gpu_regen=True,
             high_demand_hint=False,
             auth_dead_count=0,
+            solvent_tokens=0,
+            recent_space_timeouts=recent_space_timeouts,
         )
 
     effective_usable = 0.0
     total_base = 0.0
     solvent_slots = 0
+    solvent_tokens = 0
     auth_dead_count = 0
 
     for row in tokens_map.values():
@@ -2267,12 +2273,17 @@ def compute_pool_metrics(
         base = max(rem, float(row.get("base_s") or DEFAULT_TOKEN_BASE_S))
         total_base += base
         cd_ts = _parse_ts(row.get("cooldown_until"))
-        if cd_ts is not None and cd_ts > now and rem <= 0.0:
+        is_cooling = cd_ts is not None and cd_ts > now
+        if is_cooling and rem <= 0.0:
             continue
         if rem >= MIN_USABLE_DUST_GATE_S:
             effective_usable += rem
         if rem >= eff_gate:
             solvent_slots += int(math.floor(rem / eff_gate))
+        if not is_cooling and rem >= 45.0:
+            rg, _ru = _extract_active_ceiling(row, now)
+            if rg is None or 45.0 < rg:
+                solvent_tokens += 1
 
     in_flight = max(0.0, float(st.get("in_flight_gpu_s") or 0.0))
     available = max(0.0, effective_usable - in_flight)
@@ -2291,6 +2302,8 @@ def compute_pool_metrics(
         allow_optional_gpu_regen=(band == BAND_NORMAL),
         high_demand_hint=(band != BAND_NORMAL),
         auth_dead_count=auth_dead_count,
+        solvent_tokens=solvent_tokens,
+        recent_space_timeouts=recent_space_timeouts,
     )
 
 

@@ -404,6 +404,12 @@ class Settings(BaseSettings):
     # daily reconcile factor `k` (aj_gpu:state), never by hardware names (D13).
     gpu_cost_per_s_usd: float = Field(default=0.00037, alias="GPU_COST_PER_S_USD")
     gpu_max_slice_calls_per_job_mult: float = Field(default=3.0, alias="GPU_MAX_SLICE_CALLS_PER_JOB_MULT")
+    # Hybrid small-job routing (paid clone: HF-first for single-slice, GPU escalation valve)
+    gpu_hybrid_enabled: bool = Field(default=False, alias="GPU_HYBRID_ENABLED")
+    gpu_hybrid_max_chars: int = Field(default=1050, alias="GPU_HYBRID_MAX_CHARS")
+    gpu_hybrid_escalate_s: int = Field(default=75, alias="GPU_HYBRID_ESCALATE_S")
+    gpu_hybrid_min_solvent: int = Field(default=40, alias="GPU_HYBRID_MIN_SOLVENT")
+    gpu_hybrid_min_total_s: int = Field(default=6000, alias="GPU_HYBRID_MIN_TOTAL_S")
 
     # Versioned AI Prompt Registry profile ("v2" upgraded default, "v1" instant rollback)
     ai_prompt_profile: str = Field(default="v2", alias="AI_PROMPT_PROFILE")
