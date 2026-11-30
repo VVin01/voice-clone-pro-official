@@ -52,11 +52,20 @@ KIND_CLONE = "clone"
 
 # Part 3 (#5): 24 h safety valve (matching ZeroGPU's 24 h rolling window).
 PARK_SAFETY_VALVE_SECONDS = 24 * 3600
-FREE_PARK_SAFETY_VALVE_SECONDS = 7200  # 2 h safety valve for Free congestion parks
+FREE_PARK_SAFETY_VALVE_SECONDS = 7200  # 2 h safety valve for Free congestion parks (total park age)
 MAX_FREE_RESUMES_PER_SWEEP = 2
 FREE_PARK_MIN_DWELL_SECONDS = 120.0
 RESUMER_INTERVAL_SECONDS = 600
 WORKER_AFFINITY_SECONDS = 15 * 60  # 15 minutes checkpoint host preference
+
+# §2.1 — Per-job resume cap + escalating backoff ladder.
+# Attempts 1–6; backoff capped at 60 min on attempt 6+.
+FREE_PARK_RESUME_CAP = 6
+FREE_PARK_BACKOFF_LADDER = [120, 300, 600, 1200, 2400, 3600]  # seconds: 2,5,10,20,40,60 min
+
+# §2.5 — Distinct terminal-outcome tags for parked free jobs.
+FREE_PARK_RESUME_CAP_REASON = "free_park_resume_cap"   # 7th would-be resume → expire
+FREE_PARK_EXPIRED_REASON = "free_park_expired"           # 2 h total park age → expire
 
 TIER_FREE = "free"
 TIER_PAID = "paid"
@@ -110,12 +119,18 @@ def new_choice_state(
 ) -> dict:
     """Create a park record carrying progress, GPU budget, pinned space, and host.
     Optional Free-only fields (`tier`, `park_reason`, `next_door_s`) are omitted when unset
-    so Paid park JSON stays byte-identical."""
+    so Paid park JSON stays byte-identical.
+
+    §2.2: `first_parked_at` is set here on initial park. Callers that re-park an existing
+    state dict (worker.py re-park path) must NOT call this function — they mutate the
+    existing dict directly so `first_parked_at` is preserved.
+    """
+    now_ts = time.time()
     st: dict[str, Any] = {
         "v": 2,
         "kind": kind,
         "choice": None,
-        "parked_at": time.time(),
+        "parked_at": now_ts,
         "prompt_chat_id": None,
         "prompt_message_id": None,
         "completed_units": max(0, int(completed_units or 0)),
@@ -126,6 +141,11 @@ def new_choice_state(
     }
     if tier:
         st["tier"] = str(tier)
+        if tier == TIER_FREE:
+            # §2.2: stamp first_parked_at ONCE on the first park of a free job.
+            # Re-parks mutate the existing dict directly so this field never resets.
+            st["first_parked_at"] = now_ts
+            st["resume_count"] = 0
     if park_reason:
         st["park_reason"] = str(park_reason)
     if next_door_s is not None and float(next_door_s) > 0:
@@ -136,6 +156,49 @@ def new_choice_state(
 def is_free_choice_state(state: Optional[dict]) -> bool:
     """True when `state` belongs to a Free-tier congestion park (`tier == 'free'`)."""
     return bool(isinstance(state, dict) and state.get("tier") == TIER_FREE)
+
+
+# ── Free-park helpers (§2.1 resume cap/backoff, §2.2 first_parked_at) ──
+
+def free_park_resume_count(state: Optional[dict]) -> int:
+    """Return the number of times this free job has been resumed from WAITING_CHOICE.
+    Returns 0 for missing/non-free states (safe on legacy rows that pre-date §2.1)."""
+    if not state:
+        return 0
+    return max(0, int(state.get("resume_count") or 0))
+
+
+def free_park_first_parked_at(state: Optional[dict]) -> float:
+    """§2.2: Return `first_parked_at` epoch for the valve.
+    Falls back to `parked_at` for legacy rows that pre-date §2.2 so the
+    very next sweep evaluates them against their (effectively earliest) known park time."""
+    if not state:
+        return 0.0
+    fpa = float(state.get("first_parked_at") or 0.0)
+    if fpa > 0:
+        return fpa
+    # Legacy fallback: treat original parked_at as first_parked_at.
+    return float(state.get("parked_at") or 0.0)
+
+
+def free_park_backoff_eligible(state: Optional[dict], now: float) -> bool:
+    """§2.1: True when the job's backoff after its last resume/re-park has elapsed.
+    A job on attempt N (1-indexed, already-incremented in state) must wait
+    FREE_PARK_BACKOFF_LADDER[N-1] seconds since `parked_at` (the most recent re-park stamp).
+    Backoff is capped at the last ladder entry for attempts beyond the ladder length.
+    Returns True when no backoff applies (e.g. resume_count == 0, or parked_at missing)."""
+    if not state:
+        return True
+    resume_count = int(state.get("resume_count") or 0)
+    if resume_count <= 0:
+        return True  # Never been resumed yet; min-dwell is enforced separately.
+    # After resume N, re-parked job must wait ladder[N-1] seconds (capped at last entry).
+    idx = min(resume_count - 1, len(FREE_PARK_BACKOFF_LADDER) - 1)
+    required_backoff_s = FREE_PARK_BACKOFF_LADDER[idx]
+    parked_at = float(state.get("parked_at") or 0.0)
+    if parked_at <= 0:
+        return True  # No park stamp; don't block indefinitely.
+    return (now - parked_at) >= required_backoff_s
 
 
 def choice_mode(state: Optional[dict]) -> Optional[str]:
@@ -521,6 +584,9 @@ async def apply_user_choice(session, job: Optional[Job], choice: str, actor_id: 
 # ── Resumer sweep ───────────────────────────────────────────────────
 
 async def _flip_to_queued(session, job: Job, state: dict) -> bool:
+    if is_free_choice_state(state):
+        # §2.1: increment the persistent per-job resume counter before queuing (Free only; Paid stays byte-identical).
+        state["resume_count"] = int(state.get("resume_count") or 0) + 1
     state["resumed_at"] = time.time()
     res = await session.execute(
         update(Job)
@@ -532,8 +598,15 @@ async def _flip_to_queued(session, job: Job, state: dict) -> bool:
     return res.rowcount == 1
 
 
-async def _expire_parked_job(session, job: Job, state: dict, bot) -> None:
-    """Safety valve (24 h Paid / 2 h Free): fail an unrecovered parked job and issue 100% auto-refund."""
+async def _expire_parked_job(session, job: Job, state: dict, bot, *, reason_tag: Optional[str] = None) -> None:
+    """Safety valve (24 h Paid / 2 h Free): fail an unrecovered parked job and issue 100% auto-refund.
+
+    §2.5: `reason_tag` overrides the log tag for distinct terminal-outcome accounting:
+      `free_park_resume_cap`  — 7th would-be resume triggered expiry
+      `free_park_expired`     — 2 h total park age valve (default for free jobs)
+    When `reason_tag` is None, the tag defaults to `free_park_expired` for Free jobs
+    and an untagged/legacy path for Paid jobs.
+    """
     from app.models.schema import User, utc_now
 
     is_free = is_free_choice_state(state)
@@ -541,7 +614,10 @@ async def _expire_parked_job(session, job: Job, state: dict, bot) -> None:
     tier_lbl = TIER_FREE if is_free else TIER_PAID
     kind_lbl = str(state.get("kind") or KIND_CLONE)
     parked_at = float(state.get("parked_at") or 0.0)
-    wait_s = max(0.0, time.time() - parked_at) if parked_at > 0 else 0.0
+    age_anchor = free_park_first_parked_at(state) if is_free else parked_at
+    wait_s = max(0.0, time.time() - age_anchor) if age_anchor > 0 else 0.0
+    # §2.5: use caller-supplied tag, or default to free_park_expired for free jobs.
+    effective_reason_tag = reason_tag or (FREE_PARK_EXPIRED_REASON if is_free else None)
 
     _hf_ledger.release_in_flight_gpu(str(job.id))
     user = await session.get(User, job.user_id)
@@ -604,15 +680,27 @@ async def _expire_parked_job(session, job: Job, state: dict, bot) -> None:
             )
         except Exception:
             pass
-        logger.info(
-            "dp_park_event action=expired tier=%s kind=%s job=%s user=%s wait_s=%.1f valve_s=%d",
-            tier_lbl,
-            kind_lbl,
-            job.id,
-            job.user_id,
-            wait_s,
-            valve_s,
-        )
+        if effective_reason_tag:
+            logger.info(
+                "dp_park_event action=expired tier=%s kind=%s job=%s user=%s wait_s=%.1f valve_s=%d reason=%s",
+                tier_lbl,
+                kind_lbl,
+                job.id,
+                job.user_id,
+                wait_s,
+                valve_s,
+                effective_reason_tag,
+            )
+        else:
+            logger.info(
+                "dp_park_event action=expired tier=%s kind=%s job=%s user=%s wait_s=%.1f valve_s=%d",
+                tier_lbl,
+                kind_lbl,
+                job.id,
+                job.user_id,
+                wait_s,
+                valve_s,
+            )
         return
 
     res = await session.execute(
@@ -660,15 +748,27 @@ async def _expire_parked_job(session, job: Job, state: dict, bot) -> None:
             )
         except Exception:
             pass
-    logger.info(
-        "dp_park_event action=expired tier=%s kind=%s job=%s user=%s wait_s=%.1f valve_s=%d",
-        tier_lbl,
-        kind_lbl,
-        job.id,
-        job.user_id,
-        wait_s,
-        valve_s,
-    )
+    if effective_reason_tag:
+        logger.info(
+            "dp_park_event action=expired tier=%s kind=%s job=%s user=%s wait_s=%.1f valve_s=%d reason=%s",
+            tier_lbl,
+            kind_lbl,
+            job.id,
+            job.user_id,
+            wait_s,
+            valve_s,
+            effective_reason_tag,
+        )
+    else:
+        logger.info(
+            "dp_park_event action=expired tier=%s kind=%s job=%s user=%s wait_s=%.1f valve_s=%d",
+            tier_lbl,
+            kind_lbl,
+            job.id,
+            job.user_id,
+            wait_s,
+            valve_s,
+        )
 
 
 async def _sweep_one(
@@ -747,12 +847,41 @@ async def _sweep_one(
         return
 
     # Free congestion park evaluation:
-    # 1. Enforce 2-hour safety valve first so aged Free parks always free the user's slot.
-    if parked_at and (now - parked_at) > FREE_PARK_SAFETY_VALVE_SECONDS:
-        await _expire_parked_job(session, job, state, bot)
+    # §2.2: Use first_parked_at (never reset) for the 2 h total-park-age valve.
+    first_pa = free_park_first_parked_at(state)
+    if first_pa > 0 and (now - first_pa) > FREE_PARK_SAFETY_VALVE_SECONDS:
+        await _expire_parked_job(session, job, state, bot, reason_tag=FREE_PARK_EXPIRED_REASON)
         counts["expired"] += 1
         if sweep_ctx is not None:
             sweep_ctx["expired_free"] += 1
+        return
+
+    # §2.1: Resume cap — if we have already hit FREE_PARK_RESUME_CAP resumes,
+    # the next would-be resume instead expires with the cap tag.
+    resume_count = free_park_resume_count(state)
+    if resume_count >= FREE_PARK_RESUME_CAP:
+        logger.info(
+            "Free parked job %s reached resume cap (%d/%d); expiring with reason=%s",
+            job.id, resume_count, FREE_PARK_RESUME_CAP, FREE_PARK_RESUME_CAP_REASON,
+        )
+        await _expire_parked_job(session, job, state, bot, reason_tag=FREE_PARK_RESUME_CAP_REASON)
+        counts["expired"] += 1
+        if sweep_ctx is not None:
+            sweep_ctx["expired_free"] += 1
+        return
+
+    # §2.4: Paid claim priority — skip free resume attempts while any paid job is QUEUED.
+    # Expire/valve paths above still run; only the actual resume attempt is blocked.
+    if sweep_ctx is not None:
+        paid_yield = bool(sweep_ctx.get("paid_priority_yield"))
+    else:
+        from app.services.queue import has_queued_paid_job
+
+        paid_yield = await has_queued_paid_job(session)
+    if paid_yield:
+        counts["still_parked"] += 1
+        if sweep_ctx is not None:
+            sweep_ctx["still_parked_free"] += 1
         return
 
     ctx = sweep_ctx or {}
@@ -766,16 +895,36 @@ async def _sweep_one(
     free_resumed_so_far = int(ctx.get("free_resumed") or 0)
     virt_committed = float(ctx.get("virtual_committed_gpu_s") or 0.0)
     eff_req = (needed_gpu_s if needed_gpu_s > 0 else float(metrics.gate_s)) * _hf_ledger.RESUMER_SAFETY_MULTIPLIER
-    dwell_ok = parked_at <= 0 or (now - parked_at) >= FREE_PARK_MIN_DWELL_SECONDS
+
+    # §2.1: Backoff — a resumed-then-reparked job is not eligible until its backoff elapses.
+    # Also enforce minimum dwell (120 s) for first-park eligibility.
+    if resume_count > 0:
+        backoff_ok = free_park_backoff_eligible(state, now)
+    else:
+        backoff_ok = parked_at <= 0 or (now - parked_at) >= FREE_PARK_MIN_DWELL_SECONDS
+
     cap_ok = free_resumed_so_far < MAX_FREE_RESUMES_PER_SWEEP
     virt_ok = (not metrics.seeded) or ((float(metrics.available_gpu_s) - virt_committed) >= eff_req)
-    space_ok = _hf_ledger.has_any_non_cooling_space(state=pool_st, now_ts=now)
     door_s = float(state.get("next_door_s") or 45.0)
     token_ok = _hf_ledger.has_solvent_token_at_gate(door_s, state=pool_st, now_ts=now)
 
+    # §2.3: Space-health gate — check pinned Space first, then all-cooling guard.
+    pinned_sp = str(state.get("pinned_space") or "").strip()
+    if pinned_sp:
+        # Pinned Space is in cooldown → skip this job this sweep entirely.
+        pinned_cooling = _hf_ledger.is_space_cooling(pinned_sp, state=pool_st, now_ts=now)
+    else:
+        pinned_cooling = False
+    # If every Space is cooling, skip free resumes this sweep.
+    if "all_spaces_cooling" in ctx:
+        all_cooling = bool(ctx["all_spaces_cooling"])
+    else:
+        all_cooling = not _hf_ledger.has_any_non_cooling_space(state=pool_st, now_ts=now)
+    space_ok = not pinned_cooling and not all_cooling
+
     if (
         cap_ok
-        and dwell_ok
+        and backoff_ok
         and virt_ok
         and space_ok
         and token_ok
@@ -788,13 +937,14 @@ async def _sweep_one(
                 sweep_ctx["free_resumed"] = free_resumed_so_far + 1
                 sweep_ctx["virtual_committed_gpu_s"] = virt_committed + eff_req
             logger.info(
-                "dp_park_event action=resumed tier=free kind=%s job=%s user=%s wait_s=%.1f needed_gpu_s=%.1f avail_gpu_s=%.1f",
+                "dp_park_event action=resumed tier=free kind=%s job=%s user=%s wait_s=%.1f needed_gpu_s=%.1f avail_gpu_s=%.1f resume_count=%d",
                 kind_lbl,
                 job.id,
                 job.user_id,
                 wait_s,
                 needed_gpu_s,
                 max(0.0, float(metrics.available_gpu_s) - virt_committed),
+                resume_count + 1,
             )
         return
 
@@ -806,6 +956,7 @@ async def _sweep_one(
 async def sweep_parked_jobs(bot=None) -> dict:
     """One resumer pass over every `WAITING_CHOICE` job (Paid first, oldest `parked_at` first)."""
     from app.db.session import AsyncSessionLocal
+    from app.services.queue import has_queued_paid_job
 
     counts = {"resumed": 0, "expired": 0, "still_parked": 0}
     async with AsyncSessionLocal() as session:
@@ -814,6 +965,12 @@ async def sweep_parked_jobs(bot=None) -> dict:
         )
         if not rows:
             return counts
+
+        # §2.4: Check once per sweep whether any paid job is waiting for a worker slot.
+        # If so, skip ALL free resume attempts this sweep (expire/valve checks still run).
+        paid_queued = await has_queued_paid_job(session)
+        if paid_queued:
+            logger.info("dp_park_sweep: paid job(s) QUEUED — skipping free resumes this sweep")
 
         def _sort_key(j: Job) -> tuple[int, float, str]:
             st = parse_choice_state(getattr(j, "voice_choice_state", None))
@@ -829,6 +986,9 @@ async def sweep_parked_jobs(bot=None) -> dict:
         now_snap = time.time()
         pool_st = await asyncio.to_thread(_hf_ledger.load_pool_state, force=True, now_ts=now_snap)
         metrics = _hf_ledger.compute_pool_metrics(state=pool_st, now_ts=now_snap)
+        all_spaces_cooling = not _hf_ledger.has_any_non_cooling_space(
+            state=pool_st, now_ts=now_snap
+        )
         sweep_ctx: dict[str, Any] = {
             "pool_state": pool_st,
             "metrics": metrics,
@@ -843,6 +1003,9 @@ async def sweep_parked_jobs(bot=None) -> dict:
             "expired_free": 0,
             "still_parked_paid": 0,
             "still_parked_free": 0,
+            # §2.3 & §2.4: propagated to _sweep_one so free resumes skip on all-cooling or queued paid jobs.
+            "all_spaces_cooling": all_spaces_cooling,
+            "paid_priority_yield": paid_queued,
         }
 
         for job in rows:

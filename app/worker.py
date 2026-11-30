@@ -2694,9 +2694,16 @@ async def process_single_job(
                                 shutil.copy2(_src_path, _dp_ref_copy)
                                 job.source_audio_path = str(_dp_ref_copy)
 
-                            if _dp_repark and _dp_choice_state is not None:
+                            if _dp_choice_state is not None:
+                                _now_park_ts = time.time()
                                 _dp_state = dict(_dp_choice_state)
-                                _dp_state["parked_at"] = time.time()
+                                # §2.2: preserve first_parked_at across re-parks even when prompt_message_id was None;
+                                # backfill from prior parked_at on legacy rows.
+                                if not float(_dp_state.get("first_parked_at") or 0.0):
+                                    _dp_state["first_parked_at"] = float(
+                                        _dp_choice_state.get("parked_at") or _now_park_ts
+                                    )
+                                _dp_state["parked_at"] = _now_park_ts
                                 _dp_state.pop("resumed_at", None)
                                 _dp_state["completed_units"] = _done_u
                                 _dp_state["total_units"] = _tot_u

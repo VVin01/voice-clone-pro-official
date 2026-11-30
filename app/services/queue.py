@@ -691,6 +691,47 @@ async def count_free_parked_clone_jobs(session: AsyncSession) -> int:
     return sum(1 for uid in uids if not settings.is_admin(uid))
 
 
+def _is_free_parked_resume(job: Job) -> bool:
+    """True when `job` is a Free-tier job previously parked in WAITING_CHOICE and resumed."""
+    raw_vc = getattr(job, "voice_choice_state", None)
+    if not raw_vc:
+        return False
+    return _vc.is_free_choice_state(_vc.parse_choice_state(raw_vc))
+
+
+async def has_queued_paid_job(session: AsyncSession) -> bool:
+    """§2.4: True when any PURCHASED/VIP/admin user has a QUEUED non-TTS job awaiting claim.
+
+    Used by both the resumer sweep and claim path to enforce paid claim priority:
+    a free parked-job resume attempt must not start while any paid job is QUEUED.
+    """
+    stmt = (
+        select(Job.user_id)
+        .distinct()
+        .where(
+            Job.status == JobStatus.QUEUED.value,
+            Job.job_type != JobType.TTS.value,
+        )
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    if not rows:
+        return False
+    uid_set = {int(uid) for uid in rows if uid is not None}
+    if not uid_set:
+        return False
+    if any(settings.is_admin(uid) for uid in uid_set):
+        return True
+    u_rows = (
+        await session.execute(
+            select(User.id, User.account_category).where(User.id.in_(uid_set))
+        )
+    ).all()
+    for uid, cat in u_rows:
+        if settings.is_admin(uid) or cat in (AccountCategory.PURCHASED.value, "VIP"):
+            return True
+    return False
+
+
 def _free_resumed_anchor_epoch(job: Job, fallback_now: float) -> float:
     """For Free jobs resumed from `WAITING_CHOICE`, anchor anti-starvation wait at
     `max(created_at, resumed_at)` so woken Free parks do not jump ahead of Paid jobs."""
@@ -723,9 +764,17 @@ def order_voxcpm_fair_queue(
     starved: list[Job] = []
     paid_norm: list[Job] = []
     free_norm: list[Job] = []
+    free_resumed_tail: list[Job] = []
+    has_any_paid = any(bool(is_paid_by_job_id.get(str(c.id), False)) for c in candidates)
 
     for j in candidates:
         is_p = bool(is_paid_by_job_id.get(str(j.id), False))
+        # §2.4: When any paid job is queued alongside a resumed free park, the resumed
+        # free park never jumps ahead of paid jobs (neither via 15m anti-starvation
+        # nor via 2:1 fairness streak).
+        if (not is_p) and has_any_paid and _is_free_parked_resume(j):
+            free_resumed_tail.append(j)
+            continue
         wait_anchor = _job_created_epoch(j, now) if is_p else _free_resumed_anchor_epoch(j, now)
         if (now - wait_anchor) >= ANTI_STARVATION_SECONDS:
             starved.append(j)
@@ -753,6 +802,12 @@ def order_voxcpm_fair_queue(
             _job_created_epoch(j, now),
         )
     )
+    free_resumed_tail.sort(
+        key=lambda j: (
+            round(float(gpu_s_by_job_id.get(str(j.id), 0.0)), 2),
+            _job_created_epoch(j, now),
+        )
+    )
 
     ordered: list[Job] = list(starved)
     p_idx = 0
@@ -769,6 +824,7 @@ def order_voxcpm_fair_queue(
             cur_streak = 0
         else:
             break
+    ordered.extend(free_resumed_tail)
     return ordered
 
 
@@ -980,6 +1036,16 @@ async def claim_next_queued_job(
             vox_candidates.append(cand)
         else:
             non_vox_candidates.append(cand)
+
+    # §2.4: Paid claim priority — a resumed free parked job must not be claimed while any
+    # paid job is QUEUED awaiting claim. Fast in-memory check first; fall back to DB probe
+    # ONLY when a free-parked-resume candidate is present and no paid job was seen in the batch.
+    any_paid_awaiting = any(is_paid_map.values())
+    if (not any_paid_awaiting) and any(
+        (not is_paid_map.get(str(c.id), False)) and _is_free_parked_resume(c)
+        for c in candidates
+    ):
+        any_paid_awaiting = await has_queued_paid_job(session)
 
     need_text_ids: list[str] = []
     for cand in vox_candidates:
@@ -1239,6 +1305,19 @@ async def claim_next_queued_job(
         is_gpu_claim = candidate_id in gpu_ready_ids
         is_recap = _is_recap_row(cand)
         is_vox = is_job_voxcpm_bound(cand)
+
+        # §2.4: Never claim a free parked-job resume attempt while any paid job is QUEUED.
+        if (
+            any_paid_awaiting
+            and (not is_paid_map.get(candidate_id, False))
+            and _is_free_parked_resume(cand)
+        ):
+            logger.info(
+                "dp_park_claim_yield job=%s user=%s reason=paid_job_queued",
+                candidate_id,
+                cand.user_id,
+            )
+            continue
 
         if (not is_gpu_claim) and is_vox and active_voxcpm >= MAX_CONCURRENT_VOXCPM_JOBS:
             continue

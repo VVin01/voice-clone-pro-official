@@ -651,6 +651,8 @@ async def test_2b_billing_invariance_bot_cancel_api_cancel_and_midnight_rollover
             next_door_s=45.0,
         )
         st["parked_at"] = parked_at_ts
+        # §2.2: 2h valve measures total elapsed time from first_parked_at
+        st["first_parked_at"] = parked_at_ts
         st["prompt_chat_id"] = uid
         st["prompt_message_id"] = 888
         async with maker() as s:
@@ -909,6 +911,8 @@ async def test_3a_sweep_paid_first_max_2_free_virtual_capacity_and_2h_vs_24h_val
         j_ft = await s.get(Job, "vc_free_tight")
         st_ft = vc_mod.parse_choice_state(j_ft.voice_choice_state)
         st_ft["parked_at"] = time.time() - 7210
+        # §2.2: 2h Free valve now measures total park age from first_parked_at
+        st_ft["first_parked_at"] = st_ft["parked_at"]
         j_ft.voice_choice_state = vc_mod.dump_choice_state(st_ft)
 
         pst_2h = vc_mod.new_choice_state(vc_mod.KIND_CLONE, needed_gpu_s=60.0)
@@ -1189,7 +1193,8 @@ async def test_3c_free_queue_caps_global_20_cap_and_resumed_anti_starvation_anch
     )
     assert [j.id for j in ordered] == ["j_paid_a", "j_paid_b", "j_free_woken"]
 
-    # Once woken Free job waits >= 15 min AFTER `resumed_at`, anti-starvation kicks in
+    # §2.4: A resumed free parked job must NEVER jump ahead of QUEUED paid jobs,
+    # even >= 15 min after `resumed_at` (never-parked free anti-starvation stays intact in test_j3).
     ordered_after_16m = queue_mod.order_voxcpm_fair_queue(
         [j_free_woken, j_paid_a, j_paid_b],
         {"j_free_woken": False, "j_paid_a": True, "j_paid_b": True},
@@ -1197,7 +1202,7 @@ async def test_3c_free_queue_caps_global_20_cap_and_resumed_anti_starvation_anch
         paid_streak=0,
         now_ts=now_q + 960.0,
     )
-    assert ordered_after_16m[0].id == "j_free_woken"
+    assert [j.id for j in ordered_after_16m] == ["j_paid_a", "j_paid_b", "j_free_woken"]
 
 
 # ---------------------------------------------------------------------------
