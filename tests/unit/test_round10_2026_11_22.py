@@ -88,8 +88,8 @@ def test_part_a_step1_dropzone_header_and_notes():
 
 def test_part_b_step2_simplified_structure_and_removed_ui():
     # B1: Nav pill 2 text updated in both locales
-    assert 'data-i18n="recap_step_nav_preview">Settings ချိန်ရန်<' in INDEX_HTML
-    assert 'recap_step_nav_preview: "Settings ချိန်ရန်"' in I18N_JS
+    assert 'data-i18n="recap_step_nav_preview">ဆက်တင် ချိန်ရန်<' in INDEX_HTML
+    assert 'recap_step_nav_preview: "ဆက်တင် ချိန်ရန်"' in I18N_JS
     assert 'recap_step_nav_preview: "Settings"' in I18N_JS
 
     # B2: Step 2 in-card header removed
