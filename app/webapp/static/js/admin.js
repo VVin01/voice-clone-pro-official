@@ -247,6 +247,9 @@ function showAdminSection(name) {
         const el = document.getElementById("adm-screen-" + s);
         if (el) el.classList.toggle("hidden", s !== name);
     });
+    if (typeof _monolithSyncAdminChrome === "function") {
+        _monolithSyncAdminChrome(name);
+    }
     if (typeof updateAdminSettingsSaveBar === "function") {
         updateAdminSettingsSaveBar(name !== "settings");
     }
@@ -669,6 +672,9 @@ function renderAdminOverview(stats) {
     }
     if (typeof window._admpRenderOverviewFromStats === "function") {
         window._admpRenderOverviewFromStats(stats);
+    }
+    if (typeof _monolithPaintAdminOverview === "function") {
+        _monolithPaintAdminOverview(stats);
     }
 }
 window.renderAdminOverview = renderAdminOverview;
@@ -3635,6 +3641,9 @@ function renderAdminPricingList(plans) {
     if (!box) return;
     if (!Array.isArray(plans) || !plans.length) { admStateEmpty(box, "admin_empty"); return; }
     window._lastAdminPricingPlans = plans;
+    if (typeof _monolithRenderPricingSummary === "function") {
+        _monolithRenderPricingSummary(plans);
+    }
     const filtered = _admPricingFilter === "all" ? plans : plans.filter(p => {
         const g = p.is_topup ? "topup" : String(p.category || "voice").toLowerCase();
         return g === _admPricingFilter;
@@ -4862,3 +4871,294 @@ window.loadAdminGpuStatus = loadAdminGpuStatus;
 window.renderAdminGpuStatus = renderAdminGpuStatus;
 window.saveAdminGpuQuickSettings = saveAdminGpuQuickSettings;
 window.loadAdminSettings = loadAdminSettings;
+
+// ── Monolith Admin OS live chrome, telemetry tray, 7-day sparkline & pricing-edit sheet ──
+let _monolithLastOpsSection = "jobs";
+let _monolithSparkDays = [];
+let _monolithSparkSel = -1;
+let _monolithEditingPlan = null;
+
+function _monolithSyncAdminChrome(sectionName) {
+    const dock = document.getElementById("monolith-adm-dock");
+    const opsRail = document.getElementById("monolith-adm-ops-rail");
+    const isOps = sectionName === "jobs" || sectionName === "users" || sectionName === "broadcast";
+    if (isOps) _monolithLastOpsSection = sectionName;
+
+    const dockGroup = sectionName === "overview" ? "today"
+        : sectionName === "payments" ? "slips"
+        : isOps ? "ops"
+        : "system";
+    const dockOrder = ["today", "slips", "ops", "system"];
+    if (dock) {
+        dock.style.setProperty("--adi", String(Math.max(0, dockOrder.indexOf(dockGroup))));
+        dock.querySelectorAll(".monolith-adm-dock-btn").forEach(btn => {
+            btn.classList.toggle("is-active", btn.getAttribute("data-monolith-adm") === dockGroup);
+        });
+    }
+    if (opsRail) {
+        opsRail.classList.toggle("hidden", !isOps);
+        opsRail.querySelectorAll("button[data-mops]").forEach(btn => {
+            btn.classList.toggle("is-active", btn.getAttribute("data-mops") === sectionName);
+        });
+    }
+}
+
+function monolithSwitchAdminDock(group) {
+    if (group === "today") showAdminSection("overview");
+    else if (group === "slips") showAdminSection("payments");
+    else if (group === "ops") showAdminSection(_monolithLastOpsSection || "jobs");
+    else if (group === "system") {
+        showAdminSection("settings");
+        if (!window._adminPricingLoaded && typeof loadAdminPricing === "function") {
+            loadAdminPricing();
+        }
+    }
+}
+window.monolithSwitchAdminDock = monolithSwitchAdminDock;
+
+function toggleMonolithTelemetry(forceState) {
+    if (!(state && state.user && state.user.is_admin)) return;
+    const tray = document.getElementById("monolith-adm-telemetry-tray");
+    const pill = document.getElementById("monolith-adm-pulse-pill");
+    if (!tray) return;
+    const shouldOpen = typeof forceState === "boolean" ? forceState : tray.classList.contains("hidden");
+    tray.classList.toggle("hidden", !shouldOpen);
+    if (pill) pill.setAttribute("aria-expanded", shouldOpen ? "true" : "false");
+    if (shouldOpen && window._lastAdminOverview) {
+        _monolithPaintTelemetry(window._lastAdminOverview);
+    }
+}
+window.toggleMonolithTelemetry = toggleMonolithTelemetry;
+
+function _monolithPaintTelemetry(stats) {
+    if (!stats) return;
+    const pend = Number(stats.pending_slips || 0);
+    const fail24 = Number(stats.failed_jobs_24h || 0);
+    const queued = Number(stats.queued_jobs || 0);
+    const running = Number(stats.running_jobs || 0);
+    const wInfo = stats.worker || {};
+    const wOnline = String(wInfo.status_code || stats.worker_status || "").toUpperCase() !== "OFFLINE";
+    const lba = stats.local_bot_api || {};
+    const disk = stats.disk || {};
+
+    const pulseDot = document.getElementById("monolith-adm-pulse-dot");
+    const pulseLbl = document.getElementById("monolith-adm-pulse-lbl");
+    if (pulseDot) pulseDot.classList.toggle("is-alert", fail24 > 0 || !wOnline || !!disk.low);
+    if (pulseLbl) {
+        pulseLbl.textContent = wOnline
+            ? `${_admL("ပုံမှန်", "Online")} · ${running + queued}`
+            : _admL("စစ်ဆေးရန်", "Check");
+    }
+
+    const wEl = document.getElementById("monolith-tel-worker");
+    if (wEl) wEl.textContent = wOnline ? _admL("အွန်လိုင်း", "Online") : _admL("အော့ဖ်လိုင်း", "Offline");
+
+    const apiEl = document.getElementById("monolith-tel-api");
+    if (apiEl) {
+        apiEl.textContent = lba.active
+            ? `${lba.max_upload_mb || 2000} MB`
+            : (lba.mode ? String(lba.mode) : _admL("ပုံမှန်", "Standard"));
+    }
+
+    const diskEl = document.getElementById("monolith-tel-disk");
+    if (diskEl) {
+        diskEl.textContent = (disk && disk.used_percent != null) ? `${disk.used_percent}%` : "—";
+    }
+
+    const qLine = document.getElementById("monolith-tel-queue-line");
+    if (qLine) {
+        qLine.textContent = _admL(
+            `လုပ်ဆောင်နေ ${running} · တန်းစီ ${queued} · ပြေစာ ${pend} · မအောင်မြင် ${fail24}`,
+            `Running ${running} · Queued ${queued} · Pending ${pend} · Failed 24h ${fail24}`
+        );
+    }
+}
+
+async function monolithRunTelemetryProbe(btnEl) {
+    if (!(state && state.user && state.user.is_admin)) return;
+    if (btnEl) btnEl.disabled = true;
+    try {
+        await Promise.allSettled([
+            typeof loadDiagOpsHealth === "function" ? loadDiagOpsHealth(true) : Promise.resolve(),
+            typeof probeAdminLocalBotApi === "function" ? probeAdminLocalBotApi() : Promise.resolve(),
+        ]);
+        if (window._lastAdminOverview) _monolithPaintTelemetry(window._lastAdminOverview);
+    } finally {
+        if (btnEl) btnEl.disabled = false;
+    }
+}
+window.monolithRunTelemetryProbe = monolithRunTelemetryProbe;
+
+function _monolithRenderSparkline(dailyMap) {
+    const barsEl = document.getElementById("monolith-adm-spark-bars");
+    const capEl = document.getElementById("monolith-adm-spark-caption");
+    if (!barsEl) return;
+    const entries = Object.entries(dailyMap || {}).sort((a, b) => a[0].localeCompare(b[0])).slice(-7);
+    _monolithSparkDays = entries.map(([day, val]) => ({
+        day,
+        mmk: Number((val && val.amount_mmk) || 0),
+        cnt: Number((val && val.count) || 0),
+    }));
+    if (!_monolithSparkDays.length) {
+        barsEl.innerHTML = "";
+        if (capEl) capEl.textContent = _admL("၇ ရက်အတွင်း ဝင်ငွေမှတ်တမ်း မရှိသေးပါ", "No 7-day revenue data yet");
+        return;
+    }
+    if (_monolithSparkSel < 0 || _monolithSparkSel >= _monolithSparkDays.length) {
+        _monolithSparkSel = _monolithSparkDays.length - 1;
+    }
+    const maxMmk = Math.max(..._monolithSparkDays.map(d => d.mmk), 1);
+    barsEl.innerHTML = _monolithSparkDays.map((d, idx) => {
+        const h = Math.max(10, Math.round((d.mmk / maxMmk) * 44));
+        const active = idx === _monolithSparkSel;
+        const shortLbl = d.day.slice(5);
+        return `<button type="button" class="monolith-spark-col${active ? " is-active" : ""}" onclick="_monolithSelectSparkDay(${idx})"><span class="monolith-spark-bar" style="height:${h}px"></span><span class="monolith-spark-lbl tabular">${escapeHtml(shortLbl)}</span></button>`;
+    }).join("");
+    const sel = _monolithSparkDays[_monolithSparkSel];
+    if (capEl && sel) {
+        capEl.textContent = `${sel.day} · ${admFmtMmk(sel.mmk)} · ${sel.cnt} ${_admL("ကြိမ်", "orders")}`;
+    }
+}
+function _monolithSelectSparkDay(idx) {
+    _monolithSparkSel = idx;
+    const map = {};
+    _monolithSparkDays.forEach(d => { map[d.day] = { amount_mmk: d.mmk, count: d.cnt }; });
+    _monolithRenderSparkline(map);
+}
+window._monolithSelectSparkDay = _monolithSelectSparkDay;
+
+async function _monolithFetchHeroSparkline() {
+    if (!(state && state.user && state.user.is_admin)) return;
+    if (window._monolithSparkLoading) return;
+    window._monolithSparkLoading = true;
+    try {
+        const res = await fetchWithTimeout("/api/admin/analytics?days=7", { headers: getAuthHeaders() });
+        if (res.ok) {
+            const data = await res.json();
+            if (data && data.daily_revenue) {
+                _monolithRenderSparkline(data.daily_revenue);
+            }
+        }
+    } catch (e) {} finally {
+        window._monolithSparkLoading = false;
+    }
+}
+
+function _monolithPaintAdminOverview(stats) {
+    if (!stats) return;
+    const inc = stats.income || {};
+    const revEl = document.getElementById("monolith-adm-hero-rev");
+    if (revEl) revEl.textContent = admFmtMmk(inc.today_mmk || 0);
+    const subEl = document.getElementById("monolith-adm-hero-sub");
+    if (subEl) {
+        subEl.textContent = _admL(
+            `ယနေ့ ${Number(inc.today_count || 0)} ကြိမ် · စောင့်ဆိုင်းပြေစာ ${Number(stats.pending_slips || 0)} ခု`,
+            `${Number(inc.today_count || 0)} orders today · ${Number(stats.pending_slips || 0)} pending slips`
+        );
+    }
+    const pend = Number(stats.pending_slips || 0);
+    const dBadge = document.getElementById("monolith-adm-dock-badge");
+    if (dBadge) {
+        dBadge.textContent = String(pend);
+        dBadge.classList.toggle("hidden", pend <= 0);
+    }
+    const hdrDot = document.getElementById("monolith-hdr-adm-dot");
+    if (hdrDot) hdrDot.classList.toggle("hidden", pend <= 0);
+    _monolithPaintTelemetry(stats);
+    _monolithFetchHeroSparkline();
+}
+
+function _monolithRenderPricingSummary(plans) {
+    const box = document.getElementById("monolith-adm-pricing-summary");
+    if (!box) return;
+    const list = Array.isArray(plans) ? plans : [];
+    if (!list.length) {
+        box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+        return;
+    }
+    box.innerHTML = list.map(p => {
+        const code = String(p.code || "");
+        const nKey = `admin_plan_name_${code}`;
+        const title = (t(nKey) !== nKey) ? t(nKey) : (p.name || code);
+        const safeCode = escapeHtml(code);
+        const vdays = p.validity_days ?? 30;
+        const vLabel = vdays === 0 ? _admL("သက်တမ်းမကုန်", "No expiry") : `${vdays} ${_admL("ရက်", "d")}`;
+        return `<button type="button" class="w-full m-well rounded-2xl px-3.5 py-3 flex items-center justify-between gap-2 text-left cursor-pointer" data-monolith-plan="${safeCode}" onclick="openMonolithPricingSheet('${safeCode}')">
+            <div class="min-w-0">
+                <div class="text-xs font-bold truncate">${escapeHtml(title)}</div>
+                <div class="text-xs text-muted tabular mt-0.5">${escapeHtml(code)} · ${escapeHtml(vLabel)}${p.is_active === false ? " · " + escapeHtml(_admL("ပိတ်ထား", "Off")) : ""}</div>
+            </div>
+            <div class="text-xs font-extrabold tabular shrink-0">${escapeHtml(admFmtMmk(p.price_mmk || 0))} ›</div>
+        </button>`;
+    }).join("");
+}
+
+function openMonolithPricingSheet(code) {
+    const list = Array.isArray(window._lastAdminPricingPlans) ? window._lastAdminPricingPlans : [];
+    const plan = list.find(p => String(p.code) === String(code));
+    if (!plan) return;
+    _monolithEditingPlan = plan;
+    const nKey = `admin_plan_name_${plan.code}`;
+    const title = (t(nKey) !== nKey) ? t(nKey) : (plan.name || plan.code);
+    const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = String(val); };
+    const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = String(val); };
+    setTxt("monolith-ps-title", title);
+    setTxt("monolith-ps-code", plan.code);
+    setVal("monolith-ps-price", Number(plan.price_mmk || 0));
+    setVal("monolith-ps-min", Number(plan.minutes || 0));
+    setVal("monolith-ps-cr", Number(plan.recap_credits || 0));
+    setVal("monolith-ps-vdays", plan.validity_days ?? 30);
+    const actEl = document.getElementById("monolith-ps-active");
+    if (actEl) actEl.checked = plan.is_active !== false;
+    const diffBox = document.getElementById("monolith-ps-diff-box");
+    if (diffBox) diffBox.classList.add("hidden");
+    const sheet = document.getElementById("monolith-pricing-sheet");
+    if (sheet) sheet.classList.remove("hidden");
+}
+window.openMonolithPricingSheet = openMonolithPricingSheet;
+
+function closeMonolithPricingSheet() {
+    const sheet = document.getElementById("monolith-pricing-sheet");
+    if (sheet) sheet.classList.add("hidden");
+    _monolithEditingPlan = null;
+}
+window.closeMonolithPricingSheet = closeMonolithPricingSheet;
+
+function updateMonolithPricingDiff() {
+    const p = _monolithEditingPlan;
+    const box = document.getElementById("monolith-ps-diff-box");
+    const txt = document.getElementById("monolith-ps-diff-txt");
+    if (!p || !box || !txt) return;
+    const nextPrice = parseInt(document.getElementById("monolith-ps-price")?.value || "0", 10) || 0;
+    const oldPrice = Number(p.price_mmk || 0);
+    if (nextPrice !== oldPrice) {
+        box.classList.remove("hidden");
+        txt.textContent = `${admFmtMmk(oldPrice)} → ${admFmtMmk(nextPrice)}`;
+    } else {
+        box.classList.add("hidden");
+    }
+}
+window.updateMonolithPricingDiff = updateMonolithPricingDiff;
+
+async function monolithSavePricingSheet(btnEl) {
+    const p = _monolithEditingPlan;
+    if (!p) return;
+    const code = String(p.code);
+    const price = parseInt(document.getElementById("monolith-ps-price")?.value || "0", 10) || 0;
+    const minutes = parseInt(document.getElementById("monolith-ps-min")?.value || "0", 10) || 0;
+    const recap_credits = parseInt(document.getElementById("monolith-ps-cr")?.value || "0", 10) || 0;
+    const rawVdays = String(document.getElementById("monolith-ps-vdays")?.value ?? "").trim();
+    const parsedVdays = rawVdays === "" ? 30 : parseInt(rawVdays, 10);
+    const validity_days = Number.isFinite(parsedVdays) ? parsedVdays : 30;
+    const is_active = !!(document.getElementById("monolith-ps-active")?.checked);
+    const r = await _admMutate(`/api/admin/pricing/${encodeURIComponent(code)}`, {
+        method: "POST",
+        body: { price_mmk: price, minutes, recap_credits, validity_days, is_active },
+    }, btnEl);
+    if (!r.ok) return;
+    showStudioToast((r.data && r.data.message) || _admL("ဈေးနှုန်း သိမ်းဆည်းပြီးပါပြီ", "Price saved"), "success");
+    closeMonolithPricingSheet();
+    await loadAdminPricing();
+    if (typeof refreshPlanPrices === "function") await refreshPlanPrices();
+}
+window.monolithSavePricingSheet = monolithSavePricingSheet;

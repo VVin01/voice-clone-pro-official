@@ -8,27 +8,25 @@
     <script>
         (function () {
             try {
-                var savedTheme = localStorage.getItem("vcp_theme_mode");
-                var theme = savedTheme === "dark" ? "dark" : "light";
+                var theme = "dark";
                 document.documentElement.setAttribute("data-theme", theme);
+                document.documentElement.classList.remove("lite");
                 var savedLang = localStorage.getItem("studio_lang");
                 var lang = savedLang === "en" ? "en" : "my";
                 document.documentElement.lang = lang;
                 document.documentElement.setAttribute("data-lang", lang);
-                var lite = localStorage.getItem("vcp_lite_mode");
-                if (lite === "1") document.documentElement.classList.add("lite");
                 document.addEventListener("DOMContentLoaded", function () {
                     if (document.body) {
-                        document.body.setAttribute("data-theme", document.documentElement.getAttribute("data-theme") || theme);
-                        if (lite === "1") document.body.classList.add("lite");
+                        document.body.setAttribute("data-theme", theme);
+                        document.body.classList.remove("lite");
                     }
                 });
             } catch (e) {}
         })();
     </script>
     <style id="vcp-splash-critical-css">
-        html, body { background: #dcebf7; }
-        html[data-theme="dark"], html[data-theme="dark"] body { background: #070B16; }
+        html, body { background: #050506; }
+        html[data-theme="dark"], html[data-theme="dark"] body { background: #050506; }
         body[data-splash-active="1"] { overflow: hidden !important; }
         body[data-splash-active="1"] #gate-lock,
         body[data-splash-active="1"] #gate-banner,
@@ -304,17 +302,21 @@
 
             <div class="top-actions">
                 <span class="vip-badge free" id="vip-status-badge" data-i18n="vip_free" onclick="closeHeaderPopovers(); openProfileView()" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();closeHeaderPopovers();openProfileView();}" role="button" tabindex="0">FREE</span>
+                <button type="button" class="monolith-hdr-btn hidden" id="btn-monolith-admin-mode" onclick="closeHeaderPopovers(); enterMonolithAdminMode()" title="ထိန်းချုပ်ခန်း" data-i18n-title="monolith_adm_entry_title" aria-label="Admin Console">
+                    <svg class="vcp-ico" width="15" height="15" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 4.5-3 8.4-7 9.5-4-1.1-7-5-7-9.5V6z"/></svg>
+                    <span id="monolith-hdr-adm-dot" class="hidden" aria-hidden="true"></span>
+                </button>
                 <button class="lang-pill-btn" id="btn-lang-toggle" onclick="toggleLanguage()" title="ဘာသာစကား ပြောင်းရန်" data-i18n-title="lang_toggle_title"><span class="lang-flag" aria-hidden="true">🇲🇲</span><span class="lang-btn-text" id="lang-btn-text">မြန်မာ</span></button>
                 <button type="button" class="theme-pill-btn header-more-btn" id="btn-header-more" onclick="toggleHeaderMoreMenu(event)" title="အခြားရွေးချယ်စရာများ" data-i18n-title="header_more_title" aria-label="More options" aria-expanded="false">⋯</button>
                 <div class="header-more-menu hidden" id="header-more-menu" role="menu">
-                    <button type="button" class="header-more-item" id="btn-theme-toggle" role="menuitem" onclick="toggleThemeMode()" title="အလင်း / အမှောင် ပြောင်းရန်" data-i18n-title="theme_toggle_title" data-i18n-aria="btn_theme_aria" aria-label="Toggle Light / Dark theme" aria-pressed="false" data-theme-state="light">
+                    <button type="button" class="header-more-item monolith-demo-only-hidden" id="btn-theme-toggle" role="menuitem" onclick="toggleThemeMode()" title="အလင်း / အမှောင် ပြောင်းရန်" data-i18n-title="theme_toggle_title" data-i18n-aria="btn_theme_aria" aria-label="Toggle Light / Dark theme" aria-pressed="true" data-theme-state="dark">
                         <span class="btn-icon theme-ico-wrap" aria-hidden="true">
                             <svg class="vcp-ico vcp-ico-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
                             <svg class="vcp-ico vcp-ico-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
                         </span>
                         <span class="header-more-label" data-i18n="header_more_theme">အလင်း / အမှောင်</span>
                     </button>
-                    <button type="button" class="header-more-item" id="btn-lite-toggle" role="menuitem" onclick="toggleLiteMode()" title="Lite Mode (ပေါ့ပါးသက်သာစနစ်)" data-i18n-title="lite_toggle_title" data-i18n-aria="btn_lite_aria" aria-label="Toggle Lite Mode" aria-pressed="false">
+                    <button type="button" class="header-more-item monolith-demo-only-hidden" id="btn-lite-toggle" role="menuitem" onclick="toggleLiteMode()" title="Lite Mode (ပေါ့ပါးသက်သာစနစ်)" data-i18n-title="lite_toggle_title" data-i18n-aria="btn_lite_aria" aria-label="Toggle Lite Mode" aria-pressed="false">
                         <span class="btn-icon" aria-hidden="true"><svg class="vcp-ico" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
                         <span class="header-more-label" data-i18n="header_more_lite">Lite Mode</span>
                     </button>
@@ -328,7 +330,39 @@
                     </button>
                 </div>
             </div>
+            <div class="monolith-admin-bar-left" id="monolith-admin-bar-left">
+                <button type="button" class="monolith-hdr-btn" id="btn-monolith-exit-admin" onclick="exitMonolithAdminMode()">← <span data-i18n="monolith_adm_exit_app">App သို့</span></button>
+                <button type="button" class="monolith-hdr-btn" id="monolith-adm-pulse-pill" onclick="toggleMonolithTelemetry()" aria-expanded="false" aria-controls="monolith-adm-telemetry-tray">
+                    <span class="monolith-pulse-dot" id="monolith-adm-pulse-dot" aria-hidden="true"></span>
+                    <span id="monolith-adm-pulse-lbl">—</span>
+                </button>
+            </div>
+            <div class="monolith-admin-bar-right" id="monolith-admin-bar-right">
+                <button type="button" class="monolith-hdr-btn" id="btn-monolith-adm-refresh" onclick="typeof loadAdminData==='function'&&loadAdminData()" aria-label="Refresh">
+                    <svg class="vcp-ico" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+                </button>
+            </div>
         </header>
+
+        <!-- Monolith Admin Telemetry Tray (owner-only, toggled via pulse pill) -->
+        <div id="monolith-adm-telemetry-tray" class="hidden space-y-3" role="region" aria-label="System Telemetry">
+            <div class="grid grid-cols-3 gap-2 text-center text-xs">
+                <div class="m-well rounded-xl py-2 px-1.5">
+                    <div class="text-muted" data-i18n="monolith_tel_worker_lbl">ဆာဗာ</div>
+                    <div id="monolith-tel-worker" class="font-bold tabular mt-0.5">—</div>
+                </div>
+                <div class="m-well rounded-xl py-2 px-1.5">
+                    <div class="text-muted" data-i18n="monolith_tel_api_lbl">Bot API</div>
+                    <div id="monolith-tel-api" class="font-bold tabular mt-0.5">—</div>
+                </div>
+                <div class="m-well rounded-xl py-2 px-1.5">
+                    <div class="text-muted" data-i18n="monolith_tel_disk_lbl">သိုလှောင်မှု</div>
+                    <div id="monolith-tel-disk" class="font-bold tabular mt-0.5">—</div>
+                </div>
+            </div>
+            <div id="monolith-tel-queue-line" class="text-xs text-muted text-center tabular">—</div>
+            <button type="button" id="btn-monolith-tel-probe" onclick="monolithRunTelemetryProbe(this)" class="btn primary-btn w-full h-11 rounded-2xl text-xs" data-i18n="monolith_tel_probe_btn">ဆာဗာ ကျန်းမာရေး စစ်ဆေးမည်</button>
+        </div>
 
         <!-- Gate banner: shown only when the server says the user is not yet verified.
              Uses /api/user/me gate fields + POST /api/user/verify-membership (gate branch). -->
@@ -1918,7 +1952,7 @@
             <section id="tab-downloader" class="tab-pane">
                 <div class="pane-header">
                     <button type="button" class="vcp-subview-back-btn" onclick="switchTab('tab-home')" data-i18n="btn_back_home">← ပင်မသို့</button>
-                    <h2 data-i18n="dl_title">📥 Media Downloader</h2>
+                    <h2 data-i18n="dl_title">ဗီဒီယို ဒေါင်းလုဒ်</h2>
                 </div>
 
                 <div class="card glass vcp-card dl-search-card">
@@ -1995,16 +2029,20 @@
             <!-- ════ TAB 4: BUY / VIP PLANS ════ -->
             <section id="tab-vip" class="tab-pane">
                 <div id="vip-sub-plans">
+                    <div class="monolith-buy-head">
+                        <h2 data-i18n="buy_head_title">အစီအစဉ် ဝယ်ယူရန်</h2>
+                        <span class="monolith-pay-chip" id="monolith-buy-pay-chip">KBZPay · Wave</span>
+                    </div>
                     <!-- 3 Package Categories dynamically populated from /api/vip/plans -->
                     <div class="segmented-control plan-tabs plan-tabs-3" role="tablist">
                         <button type="button" class="seg-btn plan-tab-btn active" data-plan-cat="combo" onclick="switchPlanCategory('combo')">
-                            <span class="seg-title">Package</span>
+                            <span class="seg-title" data-i18n="buy_cat_combo">အစုံလိုက်</span>
                         </button>
                         <button type="button" class="seg-btn plan-tab-btn" data-plan-cat="voice" onclick="switchPlanCategory('voice')">
-                            <span class="seg-title">Voice</span>
+                            <span class="seg-title" data-i18n="buy_cat_voice">အသံတု</span>
                         </button>
                         <button type="button" class="seg-btn plan-tab-btn" data-plan-cat="recap" onclick="switchPlanCategory('recap')">
-                            <span class="seg-title">Recap</span>
+                            <span class="seg-title" data-i18n="buy_cat_recap">ဗီဒီယို</span>
                         </button>
                     </div>
 
@@ -2274,8 +2312,30 @@
                     <button type="button" class="adm-nav-btn" role="tab" aria-selected="false" data-adm-section="settings" onclick="showAdminSection('settings')"><span data-i18n="adm_nav_settings">ဆက်တင်</span></button>
                 </div>
 
+                <!-- Monolith Ops Sub-Rail: Jobs / Users / Broadcast inside Operations dock -->
+                <div id="monolith-adm-ops-rail" class="hidden" role="tablist">
+                    <button type="button" data-mops="jobs" class="is-active" onclick="showAdminSection('jobs')"><span data-i18n="monolith_adm_ops_jobs">အလုပ်များ</span></button>
+                    <button type="button" data-mops="users" onclick="showAdminSection('users')"><span data-i18n="monolith_adm_ops_users">အသုံးပြုသူ</span></button>
+                    <button type="button" data-mops="broadcast" onclick="showAdminSection('broadcast')"><span data-i18n="monolith_adm_ops_broadcast">ထုတ်လွှင့်မှု</span></button>
+                </div>
+
                 <!-- ── SCREEN: Overview ─────────────────────────────── -->
                 <div class="adm-screen" id="adm-screen-overview">
+                    <div class="card glass vcp-card" id="monolith-adm-hero">
+                        <div class="flex items-start justify-between gap-2">
+                            <div>
+                                <div class="text-xs text-muted font-semibold" data-i18n="monolith_hero_today_lbl">ယနေ့ ဝင်ငွေ စုစုပေါင်း</div>
+                                <div class="mt-1">
+                                    <span id="monolith-adm-hero-rev" class="text-2xl font-extrabold tabular">—</span>
+                                </div>
+                                <div id="monolith-adm-hero-sub" class="text-xs text-muted mt-0.5 tabular">—</div>
+                            </div>
+                            <button type="button" class="mini-chip" onclick="openIncomeDetail('today')" data-i18n="monolith_hero_detail_btn">အသေးစိတ်</button>
+                        </div>
+                        <div id="monolith-adm-spark-caption" class="text-xs text-muted mt-3 tabular">—</div>
+                        <div id="monolith-adm-spark-bars" class="monolith-spark-grid mt-1"></div>
+                    </div>
+
                     <div class="adm-triage-banner" id="adm-triage-card">
                         <div class="adm-triage-copy">
                             <div class="adm-triage-title" id="adm-triage-title" data-i18n="adm_triage_checking">ပြေစာနှင့် စနစ် အခြေအနေ စစ်ဆေးနေသည်…</div>
@@ -2836,6 +2896,15 @@
                 <!-- ── SCREEN: Settings ─────────────────────────────── -->
                 <div class="adm-screen hidden" id="adm-screen-settings">
                     <div class="card-label adm-settings-master-title mb-2" data-i18n="admin_settings_header">⚙️ စနစ် ဆက်တင်များ</div>
+                    <div class="card glass vcp-card mb-3" id="monolith-adm-pricing-vault">
+                        <div class="flex items-center justify-between gap-2 mb-2">
+                            <span class="card-label" data-i18n="monolith_pricing_vault_title">ဈေးနှုန်း အမြန်ပြင်ဆင်ရန်</span>
+                            <button type="button" class="mini-chip" onclick="loadAdminPricing()" data-i18n="btn_refresh">ပြန်စစ်မည်</button>
+                        </div>
+                        <div id="monolith-adm-pricing-summary" class="space-y-2">
+                            <p class="text-muted text-xs" data-i18n="admin_loading">ရယူနေသည်…</p>
+                        </div>
+                    </div>
 
                     <!-- 1. Maintenance & Gates -->
                     <details class="card glass vcp-card adm-accordion" id="adm-acc-pay-maint">
@@ -3592,6 +3661,55 @@
             </div>
         </div>
 
+        <!-- Monolith Admin Pricing-Edit Sheet (writes to real POST /api/admin/pricing/{code}) -->
+        <div id="monolith-pricing-sheet" class="hidden" role="dialog" aria-modal="true" aria-labelledby="monolith-ps-title" onclick="if(event.target===this) closeMonolithPricingSheet()">
+            <div class="monolith-sheet-panel space-y-3.5">
+                <div class="w-9 h-1 rounded-full mx-auto opacity-30" style="background:#fafafa"></div>
+                <div class="flex items-center justify-between gap-2">
+                    <div class="min-w-0">
+                        <h3 id="monolith-ps-title" class="text-sm font-bold truncate">—</h3>
+                        <div id="monolith-ps-code" class="text-xs text-muted font-mono">—</div>
+                    </div>
+                    <button type="button" class="k3d-sec w-8 h-8 rounded-full text-xs" onclick="closeMonolithPricingSheet()" aria-label="Close">✕</button>
+                </div>
+
+                <div class="space-y-2.5 text-xs">
+                    <label class="block space-y-1">
+                        <span class="text-muted" data-i18n="adm_price_fld_mmk">ဈေးနှုန်း (ကျပ်)</span>
+                        <input type="number" id="monolith-ps-price" class="studio-input w-full px-3 font-extrabold tabular" min="0" step="100" oninput="updateMonolithPricingDiff()">
+                    </label>
+                    <label class="block space-y-1">
+                        <span class="text-muted" data-i18n="adm_price_fld_min">အသံမိနစ်</span>
+                        <input type="number" id="monolith-ps-min" class="studio-input w-full px-3 tabular" min="0" oninput="updateMonolithPricingDiff()">
+                    </label>
+                    <label class="block space-y-1">
+                        <span class="text-muted" data-i18n="adm_price_fld_cr">Recap Credit</span>
+                        <input type="number" id="monolith-ps-cr" class="studio-input w-full px-3 tabular" min="0" oninput="updateMonolithPricingDiff()">
+                    </label>
+                    <label class="block space-y-1">
+                        <span class="text-muted" data-i18n="adm_price_fld_vdays">သက်တမ်း (ရက်)</span>
+                        <input type="number" id="monolith-ps-vdays" class="studio-input w-full px-3 tabular" min="0" max="3650" oninput="updateMonolithPricingDiff()">
+                    </label>
+                    <div class="m-well rounded-2xl px-3.5 py-2.5 flex items-center justify-between">
+                        <span data-i18n="adm_price_fld_active">ဖွင့်ထားမည်</span>
+                        <label class="switch-luxury">
+                            <input type="checkbox" id="monolith-ps-active" onchange="updateMonolithPricingDiff()">
+                            <span class="slider round"></span>
+                        </label>
+                    </div>
+                    <div id="monolith-ps-diff-box" class="hidden m-well rounded-2xl px-3.5 py-2.5 flex items-center justify-between">
+                        <span class="text-muted" data-i18n="monolith_pricing_diff_lbl">ပြောင်းလဲမှု</span>
+                        <span id="monolith-ps-diff-txt" class="font-bold tabular">—</span>
+                    </div>
+                </div>
+
+                <div class="space-y-2 pt-1">
+                    <button type="button" id="btn-monolith-ps-save" class="btn primary-btn w-full h-12 rounded-2xl text-xs" onclick="monolithSavePricingSheet(this)" data-i18n="monolith_pricing_save_btn">ဈေးနှုန်း သိမ်းဆည်းမည်</button>
+                    <button type="button" class="btn secondary-btn w-full h-11 rounded-2xl text-xs" onclick="closeMonolithPricingSheet()" data-i18n="monolith_pricing_cancel_btn">ပယ်ဖျက်</button>
+                </div>
+            </div>
+        </div>
+
         <!-- ════ BOTTOM LUXURY FLOATING DOCK ════ -->
         <div class="nav-scrim" aria-hidden="true"></div>
         <nav class="bottom-nav">
@@ -3610,19 +3728,41 @@
             </button>
             <button class="nav-item" data-tab="tab-tts">
                 <span class="nav-icon" aria-hidden="true"><svg class="vcp-ico vcp-nav-svg" viewBox="0 0 24 24"><path d="M3 14v-2a9 9 0 0 1 18 0v2"/><path d="M21 15.5a2 2 0 0 1-2 2h-1.5a1.5 1.5 0 0 1-1.5-1.5v-3a1.5 1.5 0 0 1 1.5-1.5H19a2 2 0 0 1 2 2z"/><path d="M3 15.5a2 2 0 0 0 2 2h1.5A1.5 1.5 0 0 0 8 16v-3a1.5 1.5 0 0 0-1.5-1.5H5a2 2 0 0 0-2 2z"/></svg></span>
-                <span class="nav-label" data-i18n="tab_tts">TTS အသံ</span>
+                <span class="nav-label" data-i18n="tab_tts">စာဖတ်</span>
             </button>
             <button class="nav-item" data-tab="tab-recap">
                 <span class="nav-icon" aria-hidden="true"><svg class="vcp-ico vcp-nav-svg" viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="M7 4.5v15"/><path d="M17 4.5v15"/><path d="M2.5 9.5H7"/><path d="M2.5 14.5H7"/><path d="M17 9.5h4.5"/><path d="M17 14.5h4.5"/><path d="m10.5 9.5 4.2 2.5-4.2 2.5z" fill="currentColor" stroke="none"/></svg></span>
-                <span class="nav-label" data-i18n="tab_recap">Recap</span>
+                <span class="nav-label" data-i18n="tab_recap">ဗီဒီယို</span>
             </button>
             <button class="nav-item" data-tab="tab-vip">
                 <span class="nav-icon" aria-hidden="true"><svg class="vcp-ico vcp-nav-svg" viewBox="0 0 24 24"><path d="M6 3.5h12l4 5.5-10 12L2 9z"/><path d="M2 9h20"/><path d="m12 21 3.2-12L12 3.5 8.8 9z"/></svg></span>
-                <span class="nav-label" data-i18n="tab_vip">Buy</span>
+                <span class="nav-label" data-i18n="tab_vip">ဝယ်ရန်</span>
             </button>
             <button class="nav-item hidden" id="nav-btn-admin" data-tab="tab-admin">
                 <span class="nav-icon" aria-hidden="true"><svg class="vcp-ico vcp-nav-svg" viewBox="0 0 24 24"><path d="M12 3l7.5 3.2v5.6c0 4.6-3.2 8.7-7.5 9.7-4.3-1-7.5-5.1-7.5-9.7V6.2z"/><path d="m9.5 12.2 1.8 1.8 3.6-3.8"/></svg></span>
                 <span class="nav-label" data-i18n="tab_admin">Admin</span>
+            </button>
+        </nav>
+
+        <!-- Monolith Admin OS 4-Tab Floating Dock (owner-only, active in monolith-admin-mode) -->
+        <nav id="monolith-adm-dock" style="--adi: 0;" aria-label="Admin Navigation">
+            <span class="monolith-adm-dock-lens" aria-hidden="true"></span>
+            <button type="button" class="monolith-adm-dock-btn is-active" data-monolith-adm="today" onclick="monolithSwitchAdminDock('today')">
+                <svg class="vcp-ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="9" rx="2"/><rect x="14" y="3" width="7" height="5" rx="2"/><rect x="14" y="12" width="7" height="9" rx="2"/><rect x="3" y="16" width="7" height="5" rx="2"/></svg>
+                <span data-i18n="monolith_adm_dock_today">ယနေ့</span>
+            </button>
+            <button type="button" class="monolith-adm-dock-btn" data-monolith-adm="slips" onclick="monolithSwitchAdminDock('slips')">
+                <svg class="vcp-ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3v18l2.5-1.5L10 21l2-1.5L14 21l2.5-1.5L19 21V3l-2.5 1.5L14 3l-2 1.5L10 3 7.5 4.5Z"/><line x1="8.5" y1="9" x2="15.5" y2="9"/></svg>
+                <span data-i18n="monolith_adm_dock_slips">ပြေစာ</span>
+                <span id="monolith-adm-dock-badge" class="monolith-adm-dock-badge hidden">0</span>
+            </button>
+            <button type="button" class="monolith-adm-dock-btn" data-monolith-adm="ops" onclick="monolithSwitchAdminDock('ops')">
+                <svg class="vcp-ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><line x1="12" y1="20" x2="12" y2="10"/><line x1="18" y1="20" x2="18" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+                <span data-i18n="monolith_adm_dock_ops">လုပ်ငန်း</span>
+            </button>
+            <button type="button" class="monolith-adm-dock-btn" data-monolith-adm="system" onclick="monolithSwitchAdminDock('system')">
+                <svg class="vcp-ico" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l-.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1Z"/></svg>
+                <span data-i18n="monolith_adm_dock_system">စနစ်</span>
             </button>
         </nav>
     </div>
