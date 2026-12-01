@@ -12417,7 +12417,16 @@ async function _cgTasteBlocked() {
             const h3 = modal ? modal.querySelector("h3") : null;
             const p = modal ? modal.querySelector("p.modal-desc") : null;
             if (h3) h3.textContent = t(isPaid ? "tts_key_prompt_title_paid" : "tts_key_prompt_title");
-            if (p) p.textContent = t(isPaid ? "tts_key_prompt_body_paid" : "tts_key_prompt_body");
+            if (p) {
+                let body = t(isPaid ? "tts_key_prompt_body_paid" : "tts_key_prompt_body");
+                if (isPaid && Number(q.clone_balance_seconds || 0) > 0) {
+                    const rawMin = Number(q.clone_balance_minutes || (Number(q.clone_balance_seconds) / 60));
+                    const rounded = Math.max(0.1, Math.round(rawMin * 10) / 10);
+                    const minsStr = Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+                    body += "\n" + tf("tts_taste_clone_steer_hint", { minutes: minsStr });
+                }
+                p.textContent = body;
+            }
         }
         return blocked;
     } catch (e) {
