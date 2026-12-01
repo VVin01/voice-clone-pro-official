@@ -453,7 +453,8 @@ def test_buy_tab_v8_and_profile_wallet_move_markup_and_js():
     assert 'data-plan-cat="combo"' in vip_html
     assert 'data-plan-cat="voice"' in vip_html
     assert 'data-plan-cat="recap"' in vip_html
-    assert ">Package<" in vip_html and ">Voice<" in vip_html and ">Recap<" in vip_html
+    # Monolith brief §2.2 / §2.6: Buy category tabs localized to pure Burmese (အစုံလိုက် / အသံတု / ဗီဒီယို)
+    assert ">အစုံလိုက်<" in vip_html and ">အသံတု<" in vip_html and ">ဗီဒီယို<" in vip_html
     assert '<details class="card glass vcp-card buy-terms-card mt-3" id="buy-terms-card">' in vip_html
     assert "buy_terms_1" in vip_html and "buy_terms_7" in vip_html
 
