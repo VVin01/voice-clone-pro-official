@@ -4736,6 +4736,9 @@ function refreshAdminLanguageSurfaces() {
     if (window._lastAdminGpuStatus && typeof renderAdminGpuStatus === "function") {
         renderAdminGpuStatus(window._lastAdminGpuStatus);
     }
+    if (window._lastAdminGpuStatus && typeof renderAdminGpuStatus === "function") {
+        renderAdminGpuStatus(window._lastAdminGpuStatus);
+    }
     _syncBroadcastSubtitle();
     mountSettingsAuxUi();
 }
@@ -4844,6 +4847,210 @@ function renderAdminGpuStatus(d) {
             `).join("");
         }
     }
+
+    if (d.free_overflow) {
+        renderAdminFreeGpuOverflow(d.free_overflow);
+    }
+}
+
+function _admFmtWaitShort(sec) {
+    const s = Math.max(0, Math.round(Number(sec) || 0));
+    if (s <= 0) return "—";
+    if (s < 60) return `${s}s`;
+    const mins = Math.floor(s / 60);
+    if (mins < 60) return `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    const remM = mins % 60;
+    return remM > 0 ? `${hrs}h ${remM}m` : `${hrs}h`;
+}
+
+function renderAdminFreeGpuOverflow(fg) {
+    if (!fg || typeof fg !== "object") return;
+    const td = fg.today || {};
+    const q = fg.queue || {};
+    const bal = fg.balance || {};
+    const cfg = fg.settings || {};
+    const defs = fg.defaults || {};
+
+    const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.innerText = v;
+    };
+    const setVal = (id, v) => {
+        const el = document.getElementById(id);
+        if (el && v !== undefined && v !== null) el.value = String(v);
+    };
+
+    const pillEl = document.getElementById("adm-fg-status-pill");
+    if (pillEl) {
+        pillEl.classList.remove("is-on", "is-paused", "is-off");
+        if (!fg.enabled) {
+            pillEl.classList.add("is-off");
+            pillEl.innerText = _admL("ပိတ်ထား", "OFF");
+        } else if (fg.paused) {
+            pillEl.classList.add("is-paused");
+            pillEl.innerText = _admL("ခေတ္တရပ်", "PAUSED");
+        } else {
+            pillEl.classList.add("is-on");
+            pillEl.innerText = _admL("ဖွင့်ထား", "ACTIVE");
+        }
+    }
+
+    const spendUsd = Number(td.spend_usd || 0);
+    const budgetUsd = Number(td.daily_budget_usd ?? 0.5);
+    const pct = Math.min(100, Math.max(0, Number(td.budget_pct || 0)));
+    setTxt("adm-fg-spend-val", `$${spendUsd.toFixed(4)} / $${budgetUsd.toFixed(2)}`);
+    setTxt(
+        "adm-fg-spend-sub",
+        `${pct.toFixed(1)}% · ${Number(td.gpu_seconds_used || 0).toFixed(1)}s GPU · ${_admL("အစစောင့်", "cold")} ${Number(td.cold_start_s || 0).toFixed(1)}s`
+    );
+    const barEl = document.getElementById("adm-fg-spend-bar");
+    if (barEl) {
+        barEl.style.width = `${pct}%`;
+        barEl.classList.toggle("is-warn", pct >= 80 && pct < 100);
+        barEl.classList.toggle("is-full", pct >= 100);
+    }
+
+    setTxt(
+        "adm-fg-batches-val",
+        `${Number(td.batches_dispatched || 0)} / ${Number(td.max_batches_per_day ?? 6)}`
+    );
+    setTxt(
+        "adm-fg-batches-sub",
+        `${_admL("ကယ်ပြီး", "Rescued")} ${Number(td.jobs_rescued || 0)} · ${_admL("မအောင်မြင်", "Failed")} ${Number(td.jobs_failed || 0)}`
+    );
+
+    const qDepth = Number(q.depth || 0);
+    setTxt("adm-fg-queue-val", `${qDepth} ${_admL("ခု", "jobs")}`);
+    const flushPending = Number(fg.flush_requested_at || 0) > 0;
+    const waitTxt = qDepth > 0
+        ? `${_admL("အကြာဆုံး", "Oldest")} ${_admFmtWaitShort(q.oldest_wait_s)}`
+        : _admL("တန်းစီ လွတ်နေ", "Queue empty");
+    setTxt("adm-fg-queue-sub", flushPending ? `${waitTxt} · ⚡ ${_admL("လွှတ်ရန်တင်ထား", "Flush pending")}` : waitTxt);
+
+    const floorUsd = Number(bal.min_balance_usd ?? 3.0);
+    const balTxt = bal.balance_est_usd != null ? `$${Number(bal.balance_est_usd).toFixed(2)}` : "—";
+    setTxt("adm-fg-floor-val", `${balTxt} / $${floorUsd.toFixed(2)}`);
+    setTxt(
+        "adm-fg-floor-sub",
+        bal.balance_est_usd == null
+            ? _admL("လက်ကျန် မသိရသေး", "Balance unknown")
+            : (bal.above_floor ? _admL("✓ ကြမ်းခင်းအထက်", "✓ Above floor") : _admL("⚠ ကြမ်းခင်းအောက်", "⚠ Below floor"))
+    );
+
+    const reasonKey = String(fg.last_block_reason || "").trim();
+    const reasonLabels = {
+        disabled: _admL("ပိတ်ထား · disabled", "disabled"),
+        paused: _admL("ခေတ္တရပ် · paused", "paused"),
+        floor: _admL("ကြမ်းခင်းအောက် · floor", "floor"),
+        budget: _admL("ဘတ်ဂျက်ပြည့် · budget", "budget"),
+        batch_cap: _admL("အသုတ်ပြည့် · batch_cap", "batch_cap"),
+        per_user: _admL("တစ်ဦးကန့်သတ် · per_user", "per_user"),
+        paid_quiet_window: _admL("အခပေးစောင့်ချိန် · quiet", "paid_quiet_window"),
+        paid_priority: _admL("အခပေးဦးစားပေး · paid", "paid_priority"),
+        breaker: _admL("Breaker ပိတ်", "breaker"),
+        not_configured: _admL("မချိတ်ရသေး", "not_configured"),
+    };
+    setTxt("adm-fg-block-val", reasonKey ? (reasonLabels[reasonKey] || reasonKey) : _admL("မရှိ · OK", "None · OK"));
+    const blkTs = Number(fg.last_block_ts || 0);
+    setTxt(
+        "adm-fg-block-sub",
+        blkTs > 0
+            ? admFmtDate(new Date(blkTs * 1000).toISOString())
+            : (reasonKey ? _admL("လက်ရှိ အခြေအနေ", "Current state") : _admL("အဆင်သင့်", "Ready"))
+    );
+
+    const masterEl = document.getElementById("adm-fg-enabled-toggle");
+    if (masterEl) masterEl.checked = !!fg.enabled;
+
+    const pauseBtn = document.getElementById("btn-adm-fg-pause");
+    if (pauseBtn) {
+        pauseBtn.dataset.paused = fg.paused ? "1" : "0";
+        const key = fg.paused ? "adm_fg_resume_btn" : "adm_fg_pause_btn";
+        pauseBtn.setAttribute("data-i18n", key);
+        pauseBtn.innerText = t(key);
+    }
+
+    setVal("adm-fg-budget", cfg.free_gpu_daily_budget_usd);
+    setVal("adm-fg-max-batches", cfg.free_gpu_max_batches_per_day);
+    setVal("adm-fg-batch-size", cfg.free_gpu_batch_size);
+    setVal("adm-fg-backstop-wait", cfg.free_gpu_backstop_wait_s);
+    setVal("adm-fg-backstop-min", cfg.free_gpu_backstop_min_jobs);
+    setVal("adm-fg-min-balance", cfg.free_gpu_min_balance_usd);
+    setVal("adm-fg-per-user", cfg.free_gpu_max_jobs_per_user_per_day);
+    setVal("adm-fg-promote-resumes", cfg.free_gpu_promote_after_resumes);
+
+    const defPrefix = _admL("မူလ", "Default");
+    if (defs.free_gpu_daily_budget_usd != null) setTxt("adm-fg-budget-def", `${defPrefix} $${Number(defs.free_gpu_daily_budget_usd).toFixed(2)}`);
+    if (defs.free_gpu_max_batches_per_day != null) setTxt("adm-fg-max-batches-def", `${defPrefix} ${defs.free_gpu_max_batches_per_day}`);
+    if (defs.free_gpu_batch_size != null) setTxt("adm-fg-batch-size-def", `${defPrefix} ${defs.free_gpu_batch_size}`);
+    if (defs.free_gpu_backstop_wait_s != null) setTxt("adm-fg-backstop-wait-def", `${defPrefix} ${defs.free_gpu_backstop_wait_s}`);
+    if (defs.free_gpu_backstop_min_jobs != null) setTxt("adm-fg-backstop-min-def", `${defPrefix} ${defs.free_gpu_backstop_min_jobs}`);
+    if (defs.free_gpu_min_balance_usd != null) setTxt("adm-fg-min-balance-def", `${defPrefix} $${Number(defs.free_gpu_min_balance_usd).toFixed(2)}`);
+    if (defs.free_gpu_max_jobs_per_user_per_day != null) setTxt("adm-fg-per-user-def", `${defPrefix} ${defs.free_gpu_max_jobs_per_user_per_day}`);
+    if (defs.free_gpu_promote_after_resumes != null) setTxt("adm-fg-promote-resumes-def", `${defPrefix} ${defs.free_gpu_promote_after_resumes}`);
+}
+
+async function saveAdminFreeGpuSettings(btnEl) {
+    const readNum = (id, isInt) => {
+        const el = document.getElementById(id);
+        if (!el || el.value === "" || el.value == null) return undefined;
+        const n = isInt ? parseInt(el.value, 10) : parseFloat(el.value);
+        return Number.isFinite(n) ? n : undefined;
+    };
+    const masterEl = document.getElementById("adm-fg-enabled-toggle");
+    const payload = {};
+    if (masterEl) payload.free_gpu_overflow_enabled = !!masterEl.checked;
+    const numMap = [
+        ["adm-fg-budget", "free_gpu_daily_budget_usd", false],
+        ["adm-fg-max-batches", "free_gpu_max_batches_per_day", true],
+        ["adm-fg-batch-size", "free_gpu_batch_size", true],
+        ["adm-fg-backstop-wait", "free_gpu_backstop_wait_s", true],
+        ["adm-fg-backstop-min", "free_gpu_backstop_min_jobs", true],
+        ["adm-fg-min-balance", "free_gpu_min_balance_usd", false],
+        ["adm-fg-per-user", "free_gpu_max_jobs_per_user_per_day", true],
+        ["adm-fg-promote-resumes", "free_gpu_promote_after_resumes", true],
+    ];
+    for (const [id, key, isInt] of numMap) {
+        const v = readNum(id, isInt);
+        if (v !== undefined) payload[key] = v;
+    }
+    const r = await _admMutate("/api/admin/settings", { method: "POST", body: payload }, btnEl);
+    if (!r.ok) return;
+    showStudioToast(r.data?.message || _admL("သိမ်းပြီးပါပြီ", "Saved"), "success");
+    await loadAdminGpuStatus(false);
+}
+
+async function toggleAdminFreeGpuPause(btnEl) {
+    const curPaused = btnEl && btnEl.dataset && btnEl.dataset.paused != null
+        ? btnEl.dataset.paused === "1"
+        : !!window._lastAdminGpuStatus?.free_overflow?.paused;
+    const nextPaused = !curPaused;
+    const r = await _admMutate(
+        "/api/admin/settings",
+        { method: "POST", body: { free_gpu_queue_paused: nextPaused } },
+        btnEl
+    );
+    if (!r.ok) return;
+    showStudioToast(
+        nextPaused ? _admL("⏸️ အရန်တန်းစီ ခေတ္တရပ်ထားပါပြီ", "Queue paused") : _admL("▶️ အရန်တန်းစီ ပြန်စတင်ပါပြီ", "Queue resumed"),
+        "success"
+    );
+    await loadAdminGpuStatus(false);
+}
+
+function flushAdminFreeGpuQueue(btnEl) {
+    showStudioConfirm(t("adm_fg_flush_confirm"), async () => {
+        const ts = Math.floor(Date.now() / 1000);
+        const r = await _admMutate(
+            "/api/admin/settings",
+            { method: "POST", body: { free_gpu_flush_requested_at: ts } },
+            btnEl
+        );
+        if (!r.ok) return;
+        showStudioToast(t("adm_fg_flush_queued"), "success", 5000);
+        await loadAdminGpuStatus(false);
+    });
 }
 
 async function saveAdminGpuQuickSettings(btnEl) {
@@ -4860,5 +5067,9 @@ async function saveAdminGpuQuickSettings(btnEl) {
 
 window.loadAdminGpuStatus = loadAdminGpuStatus;
 window.renderAdminGpuStatus = renderAdminGpuStatus;
+window.renderAdminFreeGpuOverflow = renderAdminFreeGpuOverflow;
+window.saveAdminFreeGpuSettings = saveAdminFreeGpuSettings;
+window.toggleAdminFreeGpuPause = toggleAdminFreeGpuPause;
+window.flushAdminFreeGpuQueue = flushAdminFreeGpuQueue;
 window.saveAdminGpuQuickSettings = saveAdminGpuQuickSettings;
 window.loadAdminSettings = loadAdminSettings;
