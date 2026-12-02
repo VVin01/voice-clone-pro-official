@@ -205,7 +205,7 @@ async def test_overview_real_users_headline_and_split(db_session):
     job_user = _user(772002)                                  # FAILED job → real
     buyer = _user(772003)                                     # APPROVED slip → real
     pending_buyer = _user(772004)                             # PENDING slip only → never used
-    granted = _user(772005)                                   # ADJUST credit → real
+    granted = _user(772005)                                   # CONSUME debit → real
     passive = _user(772006)                                   # WELCOME credit only → never used
     overlap = _user(772007)                                   # job + purchase → real, once
     await _seed(db_session, admin, idle, job_user, buyer, pending_buyer,
@@ -217,7 +217,7 @@ async def test_overview_real_users_headline_and_split(db_session):
         _pay("pay_ok", buyer.id, PaymentStatus.APPROVED.value),
         _pay("pay_pending", pending_buyer.id, PaymentStatus.PENDING.value),
         _pay("pay_overlap", overlap.id, PaymentStatus.APPROVED.value),
-        _ledger(granted.id, LedgerSource.ADJUST.value, LedgerDirection.CREDIT.value),
+        _ledger(granted.id, LedgerSource.CONSUME.value, LedgerDirection.DEBIT.value),
         _ledger(passive.id, LedgerSource.WELCOME.value, LedgerDirection.CREDIT.value),
     )
 

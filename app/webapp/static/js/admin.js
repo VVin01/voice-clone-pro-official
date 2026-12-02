@@ -585,12 +585,47 @@ function renderAdminOverview(stats) {
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
     const inc = stats.income || {};
 
-    // 6 display-only Overview stat tiles
-    set("adm-total-users", stats.real_users ?? 0);
+    // 6 display-only Overview stat tiles (Tile 1 = full-width Users card)
+    const totalUsers = Number(stats.total_users ?? 0);
+    const realUsers = Number(stats.real_users ?? 0);
+    const vipUsers = Number(stats.vip_users ?? 0);
+    const gateComplete = Number(stats.gate_completed_users ?? 0);
+    const gateChannelOnly = Number(stats.gate_channel_only_users ?? 0);
+    const gateGroupOnly = Number(stats.gate_group_only_users ?? 0);
+    const gateNone = Number(stats.gate_none_users ?? Math.max(0, totalUsers - gateComplete - gateChannelOnly - gateGroupOnly));
+    const gatePartial = gateChannelOnly + gateGroupOnly;
+    const gateDenom = totalUsers > 0 ? totalUsers : (gateComplete + gatePartial + gateNone);
+    const fmtPct = (num, den) => (den > 0 ? ((num / den) * 100).toFixed(1) : "0.0");
+    const completePct = fmtPct(gateComplete, gateDenom);
+    const pendingPct = fmtPct(gatePartial + gateNone, gateDenom);
+    const partialPct = fmtPct(gatePartial, gateDenom);
+    const nonePct = gateDenom > 0
+        ? Math.max(0, 100 - parseFloat(completePct) - parseFloat(partialPct)).toFixed(1)
+        : "100.0";
+    const everPct = fmtPct(realUsers, totalUsers);
+
+    set("adm-total-users", totalUsers);
     set("adm-tile-users-sub", tf("adm_tile_users_sub", { count: stats.new_users_today ?? 0 }));
+    const setSegWidth = (id, pct) => {
+        const seg = document.getElementById(id);
+        if (seg && seg.style) seg.style.width = `${pct}%`;
+    };
+    setSegWidth("adm-users-seg-complete", completePct);
+    setSegWidth("adm-users-seg-partial", partialPct);
+    setSegWidth("adm-users-seg-none", nonePct);
+    set("adm-users-funnel-legend", tf("adm_users_funnel_legend", { complete: completePct, pending: pendingPct }));
+    set("adm-users-gate-complete", gateComplete.toLocaleString());
+    set("adm-users-gate-complete-pct", `${completePct}%`);
+    set("adm-users-gate-channel", gateChannelOnly.toLocaleString());
+    set("adm-users-gate-group", gateGroupOnly.toLocaleString());
+    set("adm-users-gate-none", gateNone.toLocaleString());
+    set("adm-users-eng-ever", realUsers.toLocaleString());
+    set("adm-users-eng-ever-pct", `${everPct}%`);
+    set("adm-users-eng-paying", vipUsers.toLocaleString());
+
     set("adm-income-all", admFmtMmk(inc.all_time_mmk || 0));
     set("adm-income-all-count", tf("adm_tile_income_all_sub", { count: inc.all_time_count || 0 }));
-    set("adm-free-users", stats.free_users ?? Math.max(0, Number(stats.total_users || 0) - Number(stats.vip_users || 0)));
+    set("adm-free-users", stats.free_users ?? Math.max(0, totalUsers - vipUsers));
     set("adm-vip-users", stats.vip_users ?? 0);
     set("adm-tile-vip-sub", tf("adm_tile_vip_sub", { count: stats.active_grants_count ?? 0 }));
 

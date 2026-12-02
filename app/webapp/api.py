@@ -15392,8 +15392,8 @@ async def get_admin_overview(
 ):
     """Return high-level operations statistics for Admin Console."""
     import calendar as _calendar
-    from sqlalchemy import case, union
-    from app.models.enums import LedgerDirection, LedgerSource
+    from sqlalchemy import and_, case, union
+    from app.models.enums import LedgerDirection
     from app.models.schema import PricingPlan, WalletGrant
     from app.services.payments import get_plan_by_code
 
@@ -15410,6 +15410,10 @@ async def get_admin_overview(
     _month_name_en = _calendar.month_name[_month_num]
 
     # Single-pass User aggregate (collapses separate COUNT queries into 1 scan; no SQL SUM)
+    _ch_ok = User.channel_verified.is_(True)
+    _ch_no = User.channel_verified.is_not(True)
+    _gr_ok = User.group_verified.is_(True)
+    _gr_no = User.group_verified.is_not(True)
     u_agg = (
         await db.execute(
             select(
@@ -15431,6 +15435,10 @@ async def get_admin_overview(
                 ),
                 func.count(case((User.created_at >= cutoff_24h, 1))),
                 func.count(case((User.created_at >= _today_start_utc, 1))),
+                func.count(case((and_(_ch_ok, _gr_ok), 1))),
+                func.count(case((and_(_ch_ok, _gr_no), 1))),
+                func.count(case((and_(_ch_no, _gr_ok), 1))),
+                func.count(case((and_(_ch_no, _gr_no), 1))),
             )
         )
     ).one()
@@ -15443,6 +15451,10 @@ async def get_admin_overview(
         banned_users,
         new_users_24h,
         new_users_today,
+        gate_completed_users,
+        gate_channel_only_users,
+        gate_group_only_users,
+        gate_none_users,
     ) = (int(v or 0) for v in u_agg)
 
     active_grants_count = int(
@@ -15454,7 +15466,9 @@ async def get_admin_overview(
         or 0
     )
 
-    # Batch X REAL users via single SQL UNION deduplication (returns 1 scalar instead of 3 ID sets)
+    # Ever-used users via single SQL UNION deduplication:
+    # (a) Job rows still within retention, (b) APPROVED payment requests,
+    # (c) any MinuteLedgerEvent DEBIT (never purged), (d) any RecapCreditLedgerEvent DEBIT (never purged).
     real_users_subq = union(
         select(Job.user_id).where(Job.user_id.is_not(None)),
         select(PaymentRequest.user_id).where(
@@ -15462,11 +15476,12 @@ async def get_admin_overview(
             PaymentRequest.user_id.is_not(None),
         ),
         select(MinuteLedgerEvent.user_id).where(
-            MinuteLedgerEvent.direction == LedgerDirection.CREDIT.value,
-            MinuteLedgerEvent.source.in_(
-                [LedgerSource.PURCHASE.value, LedgerSource.ADJUST.value]
-            ),
+            MinuteLedgerEvent.direction == LedgerDirection.DEBIT.value,
             MinuteLedgerEvent.user_id.is_not(None),
+        ),
+        select(RecapCreditLedgerEvent.user_id).where(
+            RecapCreditLedgerEvent.direction == LedgerDirection.DEBIT.value,
+            RecapCreditLedgerEvent.user_id.is_not(None),
         ),
     ).subquery()
     real_users = int(
@@ -15684,6 +15699,10 @@ async def get_admin_overview(
         "real_users": real_users,
         "registered_users": total_users,
         "never_used_users": never_used_users,
+        "gate_completed_users": gate_completed_users,
+        "gate_channel_only_users": gate_channel_only_users,
+        "gate_group_only_users": gate_group_only_users,
+        "gate_none_users": gate_none_users,
         "free_users": free_users,
         "vip_users": vip_users,
         "active_grants_count": active_grants_count,

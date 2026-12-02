@@ -344,6 +344,10 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(STATIC / "js" / "admin.js"))}
     ctx.renderAdminOverview({{
         total_users: 500,
         real_users: 210,
+        gate_completed_users: 350,
+        gate_channel_only_users: 15,
+        gate_group_only_users: 10,
+        gate_none_users: 125,
         free_users: 460,
         vip_users: 40,
         active_grants_count: 44,
@@ -374,7 +378,9 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(STATIC / "js" / "admin.js"))}
 
     // Clear state hides CTA
     ctx.renderAdminOverview({{
-        real_users: 210, free_users: 460, vip_users: 40, active_grants_count: 44,
+        total_users: 500, real_users: 210,
+        gate_completed_users: 350, gate_channel_only_users: 15, gate_group_only_users: 10, gate_none_users: 125,
+        free_users: 460, vip_users: 40, active_grants_count: 44,
         new_users_today: 0, pending_slips: 0, failed_jobs_24h: 0,
         month_income_mmk: 0, month_income_count: 0, month_name_my: "နိုဝင်ဘာ", month_name_en: "November",
         income: {{ today_mmk: 0, today_count: 0, all_time_mmk: 950000, all_time_count: 42 }},
@@ -478,7 +484,7 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(STATIC / "js" / "admin.js"))}
 
     # Part 4 assertions (F-11)
     tiles = out["tiles"]
-    assert str(tiles["users"]) == "210"
+    assert str(tiles["users"]) == "500"
     assert str(tiles["free"]) == "460"
     assert str(tiles["vip"]) == "40"
     assert tiles["vipSub"] == "သက်တမ်းရှိ Plan 44 ခု"

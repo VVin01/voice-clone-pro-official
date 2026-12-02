@@ -3670,6 +3670,8 @@ html[data-theme] body #tab-admin .adm-key-row {
 #adm-screen-overview[data-adm-loading="1"] #monolith-adm-hero-rev,
 #adm-screen-overview[data-adm-loading="1"] .adm-ov-tile-num,
 #adm-screen-overview[data-adm-loading="1"] .adm-ov-tile-sub,
+#adm-screen-overview[data-adm-loading="1"] #adm-users-funnel-legend,
+#adm-screen-overview[data-adm-loading="1"] #adm-ov-users-card .adm-users-row-cnt,
 #adm-screen-overview[data-adm-loading="1"] #adm-triage-sub,
 #adm-screen-overview[data-adm-loading="1"] #adm-failed-24h,
 #adm-screen-overview[data-adm-loading="1"] #adm-banned-users {
@@ -3830,4 +3832,231 @@ html[data-theme] body #tab-profile .user-avatar {
   background-image: var(--k-pri-bg) !important;
   color: var(--k-pri-text) !important;
   border: 1px solid var(--k-pri-bd) !important;
+}
+
+/* ── V14b: FULL-WIDTH USERS CARD (JOIN GATE FUNNEL & ENGAGEMENT TELEMETRY) ── */
+html[data-theme] body #tab-admin #adm-ov-users-card.adm-ov-tile {
+  grid-column: 1 / -1 !important;
+  display: flex !important;
+  flex-direction: column !important;
+  justify-content: flex-start !important;
+  gap: 0 !important;
+  padding: 18px 18px 14px !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-head {
+  display: flex !important;
+  align-items: flex-start !important;
+  justify-content: space-between !important;
+  gap: 10px 12px !important;
+  flex-wrap: wrap !important;
+  width: 100% !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-head-main {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 4px !important;
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card #adm-total-users {
+  font-size: 30px !important;
+  font-weight: 800 !important;
+  line-height: 1.12 !important;
+  letter-spacing: -0.03em !important;
+  font-variant-numeric: tabular-nums !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card #adm-tile-users-sub {
+  display: inline-flex !important;
+  align-items: center !important;
+  align-self: center !important;
+  padding: 5px 11px !important;
+  border-radius: 999px !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.45 !important;
+  background: var(--m-well) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  color: var(--m-text) !important;
+  -webkit-text-fill-color: var(--m-text) !important;
+  white-space: nowrap !important;
+  font-variant-numeric: tabular-nums !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card #adm-tile-users-sub {
+  background: rgba(9, 9, 11, 0.045) !important;
+  border-color: rgba(9, 9, 11, 0.14) !important;
+  color: #09090b !important;
+  -webkit-text-fill-color: #09090b !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-funnel {
+  margin-top: 14px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 7px !important;
+  width: 100% !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-funnel-bar {
+  display: flex !important;
+  width: 100% !important;
+  height: 8px !important;
+  border-radius: 999px !important;
+  overflow: hidden !important;
+  background: rgba(255, 255, 255, 0.09) !important;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06) !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card .adm-users-funnel-bar {
+  background: rgba(9, 9, 11, 0.08) !important;
+  box-shadow: inset 0 0 0 1px rgba(9, 9, 11, 0.06) !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-seg {
+  display: block !important;
+  height: 100% !important;
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-seg.is-complete {
+  background: #f4f4f5 !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card .adm-users-seg.is-complete {
+  background: #09090b !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-seg.is-partial {
+  background: #71717a !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-seg.is-none {
+  background: transparent !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-funnel-legend {
+  font-size: 11.5px !important;
+  font-weight: 600 !important;
+  line-height: 1.5 !important;
+  color: var(--m-text-2) !important;
+  font-variant-numeric: tabular-nums !important;
+  white-space: normal !important;
+  overflow: visible !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card .adm-users-funnel-legend {
+  color: #52525b !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-sec-hd {
+  margin-top: 15px !important;
+  margin-bottom: 5px !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.06em !important;
+  text-transform: uppercase !important;
+  line-height: 1.5 !important;
+  color: var(--m-text-2) !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card .adm-users-sec-hd {
+  color: #52525b !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-rows {
+  display: flex !important;
+  flex-direction: column !important;
+  width: 100% !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-row {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 12px !important;
+  width: 100% !important;
+  padding: 8px 0 !important;
+  border-top: 1px solid rgba(255, 255, 255, 0.08) !important;
+  box-sizing: border-box !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card .adm-users-row {
+  border-top-color: rgba(9, 9, 11, 0.085) !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-row-lbl {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  font-size: 13px !important;
+  font-weight: 500 !important;
+  line-height: 1.5 !important;
+  color: var(--m-text) !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  overflow-wrap: break-word !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card .adm-users-row-lbl {
+  color: #09090b !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-row[data-gate-tier] .adm-users-row-lbl::before {
+  content: "" !important;
+  width: 6px !important;
+  height: 6px !important;
+  border-radius: 999px !important;
+  flex: 0 0 6px !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-row[data-gate-tier="complete"] .adm-users-row-lbl::before {
+  background: #f4f4f5 !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card .adm-users-row[data-gate-tier="complete"] .adm-users-row-lbl::before {
+  background: #09090b !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-row[data-gate-tier="partial"] .adm-users-row-lbl::before {
+  background: #71717a !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-row[data-gate-tier="none"] .adm-users-row-lbl::before {
+  background: transparent !important;
+  box-shadow: inset 0 0 0 1.5px rgba(255, 255, 255, 0.36) !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card .adm-users-row[data-gate-tier="none"] .adm-users-row-lbl::before {
+  background: transparent !important;
+  box-shadow: inset 0 0 0 1.5px rgba(9, 9, 11, 0.34) !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-row-right {
+  display: inline-flex !important;
+  align-items: baseline !important;
+  justify-content: flex-end !important;
+  gap: 6px !important;
+  flex: 0 0 auto !important;
+  white-space: nowrap !important;
+  font-variant-numeric: tabular-nums !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-row-cnt {
+  font-size: 13.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.4 !important;
+  color: var(--m-text) !important;
+  -webkit-text-fill-color: var(--m-text) !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card .adm-users-row-cnt {
+  color: #09090b !important;
+  -webkit-text-fill-color: #09090b !important;
+}
+html[data-theme] body #tab-admin #adm-ov-users-card .adm-users-row-pct {
+  font-size: 11.5px !important;
+  font-weight: 600 !important;
+  line-height: 1.4 !important;
+  color: var(--m-text-2) !important;
+}
+html[data-theme="light"] body #tab-admin #adm-ov-users-card .adm-users-row-pct {
+  color: #52525b !important;
+}
+#adm-ov-users-card .adm-users-row-pct:empty {
+  display: none !important;
+}
+html[lang="my"] body #tab-admin #adm-ov-users-card #adm-tile-users-sub,
+html[lang="my"] body #tab-admin #adm-ov-users-card .adm-users-funnel-legend,
+html[lang="my"] body #tab-admin #adm-ov-users-card .adm-users-row-lbl {
+  line-height: 1.72 !important;
+  padding-block: 1px !important;
+}
+html[lang="my"] body #tab-admin #adm-ov-users-card #adm-tile-users-sub {
+  padding-block: 5px !important;
+}
+html[lang="my"] body #tab-admin #adm-ov-users-card .adm-users-sec-hd {
+  text-transform: none !important;
+  letter-spacing: 0 !important;
+  font-size: 12px !important;
+  line-height: 1.72 !important;
 }

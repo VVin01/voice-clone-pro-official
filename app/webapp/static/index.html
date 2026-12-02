@@ -2460,10 +2460,66 @@
                     </div>
 
                     <div class="adm-ov-tiles-grid mt-2" id="adm-ov-tiles-grid">
-                        <div class="adm-ov-tile">
-                            <span class="adm-ov-tile-lbl" data-i18n="adm_tile_users_lbl">စုစုပေါင်း အသုံးပြုသူ</span>
-                            <span class="adm-ov-tile-num" id="adm-total-users">—</span>
-                            <span class="adm-ov-tile-sub" id="adm-tile-users-sub">—</span>
+                        <div class="adm-ov-tile" id="adm-ov-users-card">
+                            <div class="adm-users-head">
+                                <div class="adm-users-head-main">
+                                    <span class="adm-ov-tile-lbl" data-i18n="adm_tile_users_lbl">စုစုပေါင်း အသုံးပြုသူ</span>
+                                    <span class="adm-ov-tile-num" id="adm-total-users">—</span>
+                                </div>
+                                <span class="adm-ov-tile-sub" id="adm-tile-users-sub">—</span>
+                            </div>
+                            <div class="adm-users-funnel">
+                                <div class="adm-users-funnel-bar" id="adm-users-funnel-bar" role="img" aria-label="Join Gate funnel">
+                                    <span class="adm-users-seg is-complete" id="adm-users-seg-complete" style="width:0%"></span>
+                                    <span class="adm-users-seg is-partial" id="adm-users-seg-partial" style="width:0%"></span>
+                                    <span class="adm-users-seg is-none" id="adm-users-seg-none" style="width:100%"></span>
+                                </div>
+                                <div class="adm-users-funnel-legend" id="adm-users-funnel-legend">—</div>
+                            </div>
+                            <div class="adm-users-sec-hd" data-i18n="adm_users_sec_gate">Join Gate အခြေအနေ</div>
+                            <div class="adm-users-rows">
+                                <div class="adm-users-row" data-gate-tier="complete">
+                                    <span class="adm-users-row-lbl" data-i18n="adm_users_gate_complete">Join Gate ပြီးသူ</span>
+                                    <span class="adm-users-row-right">
+                                        <strong class="adm-users-row-cnt" id="adm-users-gate-complete">—</strong>
+                                        <span class="adm-users-row-pct" id="adm-users-gate-complete-pct"></span>
+                                    </span>
+                                </div>
+                                <div class="adm-users-row" data-gate-tier="partial">
+                                    <span class="adm-users-row-lbl" data-i18n="adm_users_gate_channel">Channel ပဲ Join ထားသူ</span>
+                                    <span class="adm-users-row-right">
+                                        <strong class="adm-users-row-cnt" id="adm-users-gate-channel">—</strong>
+                                    </span>
+                                </div>
+                                <div class="adm-users-row" data-gate-tier="partial">
+                                    <span class="adm-users-row-lbl" data-i18n="adm_users_gate_group">Group ပဲ Join ထားသူ</span>
+                                    <span class="adm-users-row-right">
+                                        <strong class="adm-users-row-cnt" id="adm-users-gate-group">—</strong>
+                                    </span>
+                                </div>
+                                <div class="adm-users-row" data-gate-tier="none">
+                                    <span class="adm-users-row-lbl" data-i18n="adm_users_gate_none">ဘာမှ မ Join ရသေးသူ</span>
+                                    <span class="adm-users-row-right">
+                                        <strong class="adm-users-row-cnt" id="adm-users-gate-none">—</strong>
+                                    </span>
+                                </div>
+                            </div>
+                            <div class="adm-users-sec-hd" data-i18n="adm_users_sec_engagement">သုံးစွဲမှု</div>
+                            <div class="adm-users-rows">
+                                <div class="adm-users-row">
+                                    <span class="adm-users-row-lbl" data-i18n="adm_users_eng_ever">တကယ် သုံးစွဲဖူးသူ</span>
+                                    <span class="adm-users-row-right">
+                                        <strong class="adm-users-row-cnt" id="adm-users-eng-ever">—</strong>
+                                        <span class="adm-users-row-pct" id="adm-users-eng-ever-pct"></span>
+                                    </span>
+                                </div>
+                                <div class="adm-users-row">
+                                    <span class="adm-users-row-lbl" data-i18n="adm_users_eng_paying">ဝယ်ယူထားသူ · လက်ရှိ</span>
+                                    <span class="adm-users-row-right">
+                                        <strong class="adm-users-row-cnt" id="adm-users-eng-paying">—</strong>
+                                    </span>
+                                </div>
+                            </div>
                         </div>
                         <div class="adm-ov-tile">
                             <span class="adm-ov-tile-lbl" data-i18n="adm_tile_income_all_lbl">စုစုပေါင်း ဝင်ငွေ</span>

@@ -151,6 +151,10 @@ def _mock_payloads() -> dict:
             "real_users": 185,
             "registered_users": 420,
             "never_used_users": 235,
+            "gate_completed_users": 300,
+            "gate_channel_only_users": 10,
+            "gate_group_only_users": 5,
+            "gate_none_users": 105,
             "free_users": 396,
             "vip_users": 24,
             "active_grants_count": 28,
@@ -553,10 +557,10 @@ def test_playwright_admin_polish_overview_and_i18n_sweep():
 
             # Open Admin tab & load overview + key health while in 'my' first
             page.evaluate("document.querySelector('[data-tab=\"tab-admin\"]').click()")
-            page.wait_for_function("document.getElementById('adm-total-users').innerText.trim() === '185'")
+            page.wait_for_function("document.getElementById('adm-total-users').innerText.trim() === '420'")
 
-            # Item 3 in MY (Round 4A: 6-tile Overview with real_users headline & Yangon today/month sub-lines)
-            assert page.locator("#adm-total-users").inner_text().strip() == "185"
+            # Item 3 in MY (V14b: 6-tile Overview with full-width Users card & Yangon today/month sub-lines)
+            assert page.locator("#adm-total-users").inner_text().strip() == "420"
             assert page.locator("#adm-tile-users-sub").inner_text().strip() == "ဒီနေ့ အသစ် +5"
             assert page.locator("#adm-tile-month-lbl").inner_text().strip() == "ဒီလ ဝင်ငွေ · နိုဝင်ဘာ"
 
@@ -569,11 +573,11 @@ def test_playwright_admin_polish_overview_and_i18n_sweep():
             assert "3" in triage_title and "slip" in triage_title.lower()
 
             # Item 3 in EN
-            assert page.locator("#adm-total-users").inner_text().strip() == "185"
+            assert page.locator("#adm-total-users").inner_text().strip() == "420"
             assert page.locator("#adm-tile-users-sub").inner_text().strip() == "New today +5"
             assert page.locator("#adm-tile-month-lbl").inner_text().strip() == "Monthly Revenue · November"
             users_lbl = page.locator('[data-i18n="adm_tile_users_lbl"]').inner_text().strip()
-            assert users_lbl == "Active Users", f"Unexpected EN headline label: {users_lbl!r}"
+            assert users_lbl == "Total Users", f"Unexpected EN headline label: {users_lbl!r}"
 
             # Item 1: open Key Health & inspect fixed-rhythm rows + 20+ char ellipsis at 360px
             page.evaluate("showAdminSection('keys')")
