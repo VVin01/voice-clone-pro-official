@@ -763,10 +763,15 @@ window.toggleLiteMode = toggleLiteMode;
 
 function syncThemeUiState(mode) {
     const resolved = mode === "dark" ? "dark" : "light";
-    document.documentElement.setAttribute("data-theme", resolved);
-    if (document.body) {
-        document.body.setAttribute("data-theme", resolved);
-        document.body.classList.toggle("dark-theme", resolved === "dark");
+    if (typeof window !== "undefined" && typeof window.__vcpApplyThemeDom === "function") {
+        window.__vcpApplyThemeDom(resolved);
+    } else {
+        document.documentElement.setAttribute("data-theme", resolved);
+        if (document.body) {
+            document.body.setAttribute("data-theme", resolved);
+            document.body.classList.toggle("dark-theme", resolved === "dark");
+            document.body.classList.toggle("light-theme", resolved === "light");
+        }
     }
     const btn = document.getElementById("btn-theme-toggle");
     if (btn) {
@@ -780,13 +785,14 @@ function syncThemeUiState(mode) {
     }
     try {
         if (state.tg) {
-            const chromeColor = resolved === "dark" ? "#050506" : "#f4f4f6";
+            const chromeColor = resolved === "dark" ? "#050506" : "#f3f3f5";
             state.tg.setHeaderColor(chromeColor);
             state.tg.setBackgroundColor(chromeColor);
         }
     } catch (e) {}
     return resolved;
 }
+window.syncThemeUiState = syncThemeUiState;
 
 function setThemeMode(mode) {
     const next = mode === "dark" ? "dark" : "light";
@@ -802,8 +808,19 @@ function initThemeMode() {
     try {
         document.documentElement.classList.remove("lite");
         if (document.body) document.body.classList.remove("lite");
-        const stored = localStorage.getItem("vcp_theme_mode");
-        if (stored === "light" || stored === "dark") saved = stored;
+        if (typeof window !== "undefined" && typeof window.__vcpResolveInitialTheme === "function") {
+            saved = window.__vcpResolveInitialTheme();
+        } else {
+            const manual = localStorage.getItem("vcp_theme_manual") === "1";
+            const stored = localStorage.getItem("vcp_theme_mode");
+            if (manual && (stored === "light" || stored === "dark")) {
+                saved = stored;
+            } else if (state.tg && (state.tg.colorScheme === "light" || state.tg.colorScheme === "dark") && (state.tg.initData || (state.tg.themeParams && Object.keys(state.tg.themeParams).length > 0))) {
+                saved = state.tg.colorScheme;
+            } else if (stored === "light" || stored === "dark") {
+                saved = stored;
+            }
+        }
     } catch (e) {}
     return syncThemeUiState(saved);
 }
@@ -813,6 +830,9 @@ function toggleThemeMode() {
     haptic("light");
     const current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
     const next = current === "dark" ? "light" : "dark";
+    try {
+        localStorage.setItem("vcp_theme_manual", "1");
+    } catch (e) {}
     const resolved = setThemeMode(next);
     try {
         showStudioToast(t(resolved === "dark" ? "theme_dark" : "theme_light"), "info");
@@ -1123,15 +1143,26 @@ window.addEventListener("beforeunload", (e) => {
 });
 
 function initTelegram() {
-    initLitePerformanceMode();
     initThemeMode();
     if (state.tg) {
         state.tg.ready();
         state.tg.expand();
         try {
-            const chromeColor = document.documentElement.getAttribute("data-theme") === "dark" ? "#070b16" : "#dcebf7";
+            const chromeColor = document.documentElement.getAttribute("data-theme") === "dark" ? "#050506" : "#f3f3f5";
             state.tg.setHeaderColor(chromeColor);
             state.tg.setBackgroundColor(chromeColor);
+        } catch (e) {}
+        try {
+            if (typeof state.tg.onEvent === "function" && !window.__vcpTgThemeEventWired) {
+                window.__vcpTgThemeEventWired = true;
+                state.tg.onEvent("themeChanged", () => {
+                    try {
+                        if (localStorage.getItem("vcp_theme_manual") !== "1") {
+                            initThemeMode();
+                        }
+                    } catch (e) {}
+                });
+            }
         } catch (e) {}
         try {
             if (state.tg.BackButton && typeof state.tg.BackButton.onClick === "function") {
@@ -2272,6 +2303,7 @@ function renderVoiceJobResultCard(jobId, resData, opts) {
     const btnTg = document.getElementById("btn-voice-send-telegram");
     state.activeJobId = jobId;
     state._voiceResultRenderedJobId = jobId;
+    state._lastVoiceResultData = resData || null;
     if (typeof renderVoiceFallbackNote === "function") renderVoiceFallbackNote(resData);
     if (resultBox) {
         resultBox.classList.remove("hidden");
@@ -2285,7 +2317,7 @@ function renderVoiceJobResultCard(jobId, resData, opts) {
     if (btnTg) {
         btnTg.disabled = false;
         btnTg.classList.remove("sent");
-        btnTg.innerHTML = `<span class="btn-icon">📱</span> <span>${t("btn_send_voice_telegram")}</span>`;
+        btnTg.innerHTML = `<span class="btn-icon">📱</span> <span data-i18n="btn_send_voice_telegram">${t("btn_send_voice_telegram")}</span>`;
     }
     if (typeof applyTelegramSendable === "function") applyTelegramSendable("voice", resData && resData.telegram_sendable);
     if (audioPlayer && resData && resData.output_audio_url && typeof setAuthMediaSource === "function") {
@@ -3827,10 +3859,30 @@ function paintProfileView(data) {
 window.paintProfileView = paintProfileView;
 
 // ── Language Toggle (i18n) ─────────────────────────────────────────────────
+function refreshActiveResultBoxesLanguage() {
+    try {
+        const vBox = document.getElementById("voice-result-box");
+        if (vBox && !vBox.classList.contains("hidden") && state._lastVoiceResultData && typeof renderVoiceFallbackNote === "function") {
+            renderVoiceFallbackNote(state._lastVoiceResultData);
+        }
+        ["voice-oversize-note", "tts-oversize-note", "recap-oversize-note"].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el && !el.classList.contains("hidden")) el.innerText = t("note_over_50mb_download");
+        });
+        const sc = document.getElementById("submit-confirm");
+        if (sc && !sc.classList.contains("hidden") && state.submitConfirmJob) {
+            const tracked = (typeof LiveJobs !== "undefined" && LiveJobs.jobs) ? LiveJobs.jobs.get(state.submitConfirmJob.id) : null;
+            renderSubmitConfirmSnippet(tracked || { status: "QUEUED", kind: state.submitConfirmJob.kind, progress_percent: 0 });
+        }
+    } catch (e) {}
+}
+window.refreshActiveResultBoxesLanguage = refreshActiveResultBoxesLanguage;
+
 async function toggleLanguage() {
     if (typeof closeHeaderPopovers === "function") closeHeaderPopovers();
     haptic("medium");
     const nextLang = currentLang === "my" ? "en" : "my";
+    try { localStorage.setItem("vcp_lang_manual", "1"); } catch (e) {}
     setLanguage(nextLang);
     try { await window.__langPersistPromise; } catch (e) {}
     const avTxt = document.getElementById("all-voices-toggle-text");
@@ -3920,9 +3972,15 @@ async function loadUserProfile() {
             updateReferUI(data);
         }
 
-        // Sync language with user profile if saved
-        if (data.language_code && data.language_code !== currentLang) {
-            setLanguage(data.language_code);
+        // Sync language with user profile ONLY if the user has never manually toggled in-app
+        // and Telegram did not provide an explicit session language_code (V19 precedence).
+        const hasManualLang = (() => { try { return localStorage.getItem("vcp_lang_manual") === "1"; } catch (e) { return false; } })();
+        const tgLang = (typeof window !== "undefined" && typeof window.__vcpDetectTelegramLang === "function") ? window.__vcpDetectTelegramLang() : null;
+        if (!hasManualLang) {
+            const preferred = tgLang || data.language_code;
+            if ((preferred === "my" || preferred === "en") && preferred !== currentLang) {
+                setLanguage(preferred, { skipPersist: true });
+            }
         }
 
         const vipBadge = document.getElementById("vip-status-badge");
@@ -4881,6 +4939,16 @@ function setEntryGateMode(mode, data) {
     const verifyBtn = document.getElementById("gate-lock-btn-verify");
     const checking = document.getElementById("gate-lock-checking");
     const actions = document.querySelector(".gate-lock-actions");
+    const statusEl = document.getElementById("gate-lock-status");
+    if (statusEl && !statusEl.__vcpRecheckWired) {
+        statusEl.__vcpRecheckWired = true;
+        statusEl.setAttribute("role", "button");
+        statusEl.setAttribute("tabindex", "0");
+        statusEl.addEventListener("click", () => verifyEntryGate());
+        statusEl.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); verifyEntryGate(); }
+        });
+    }
     if (mode === "checking") {
         // Batch BX: the boot state BEFORE any membership answer —
         // title/desc/chips/links/verify all hidden, only the checking
@@ -4900,6 +4968,20 @@ function setEntryGateMode(mode, data) {
     }
     if (checking) checking.classList.add("hidden");
     if (actions) actions.classList.remove("hidden");
+    if (mode === "error") {
+        if (emoji) emoji.innerText = "🔐";
+        if (title) { title.setAttribute("data-i18n", "gate_lock_title"); title.innerText = t("gate_lock_title"); }
+        if (desc) { desc.setAttribute("data-i18n", "gate_lock_desc"); desc.innerText = t("gate_lock_desc"); }
+        if (chips) chips.classList.add("hidden");
+        if (chLink) chLink.classList.add("hidden");
+        if (grLink) grLink.classList.add("hidden");
+        if (verifyBtn) {
+            verifyBtn.setAttribute("data-i18n", "gate_recheck_btn");
+            verifyBtn.innerText = t("gate_recheck_btn");
+            verifyBtn.classList.remove("hidden");
+        }
+        return;
+    }
     if (mode === "maintenance") {
         // Batch AR (2026-11-05): the maintenance screen. Title + the
         // admin's maintenance_note verbatim (or the default text when
@@ -4919,6 +5001,7 @@ function setEntryGateMode(mode, data) {
         if (chLink) chLink.classList.add("hidden");
         if (grLink) grLink.classList.add("hidden");
         if (verifyBtn) verifyBtn.classList.add("hidden");
+        if (actions) actions.classList.add("hidden");
         return;
     }
     if (emoji) emoji.innerText = "🔐";
@@ -4928,7 +5011,11 @@ function setEntryGateMode(mode, data) {
         if (chips) chips.classList.add("hidden");
         if (chLink) chLink.classList.add("hidden");
         if (grLink) grLink.classList.add("hidden");
-        if (verifyBtn) verifyBtn.classList.remove("hidden");
+        if (verifyBtn) {
+            verifyBtn.setAttribute("data-i18n", "gate_recheck_btn");
+            verifyBtn.innerText = t("gate_recheck_btn");
+            verifyBtn.classList.remove("hidden");
+        }
         return;
     }
     if (mode === "banned") {
@@ -4940,9 +5027,14 @@ function setEntryGateMode(mode, data) {
         if (chLink) chLink.classList.add("hidden");
         if (grLink) grLink.classList.add("hidden");
         if (verifyBtn) verifyBtn.classList.add("hidden");
+        if (actions) actions.classList.add("hidden");
         return;
     }
-    if (verifyBtn) verifyBtn.classList.remove("hidden");
+    if (verifyBtn) {
+        verifyBtn.setAttribute("data-i18n", "gate_verify_btn");
+        verifyBtn.innerText = t("gate_verify_btn");
+        verifyBtn.classList.remove("hidden");
+    }
     if (title) { title.setAttribute("data-i18n", "gate_lock_title"); title.innerText = t("gate_lock_title"); }
     if (desc) { desc.setAttribute("data-i18n", "gate_lock_desc"); desc.innerText = t("gate_lock_desc"); }
     if (chips) chips.classList.remove("hidden");
@@ -5022,11 +5114,34 @@ async function runEntryGateCheck(reason) {
         // and entryGate.checking stays true forever — every later
         // check, including the user's own Verify tap, early-returns
         // and the gate can never recover for the whole session.
-        const res = await fetchWithTimeout("/api/user/verify-membership", { method: "POST", headers: getAuthHeaders() });
+        let res = null;
+        let lastErr = null;
+        const retryDelays = reason === "manual" ? [0, 350] : [0, 400, 900];
+        for (let attempt = 0; attempt < retryDelays.length; attempt++) {
+            if (retryDelays[attempt] > 0) {
+                await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+            }
+            try {
+                res = await fetchWithTimeout("/api/user/verify-membership", { method: "POST", headers: getAuthHeaders() });
+                if (res && res.status >= 500 && attempt + 1 < retryDelays.length) {
+                    res = null;
+                    continue;
+                }
+                break;
+            } catch (err) {
+                lastErr = err;
+                if (attempt + 1 >= retryDelays.length) throw err;
+            }
+        }
+        if (!res) throw lastErr || new Error("verify_membership_failed");
         if (isAuthFailure(res)) {
             // 401: the "open via Telegram" modal explains; stay locked.
+            if (entryGate.locked && entryGate.mode === "checking") setEntryGateMode("error");
             const status = document.getElementById("gate-lock-status");
-            if (status) status.innerText = t("gate_check_failed");
+            if (status) {
+                status.innerText = t("gate_check_failed");
+                status.classList.add("is-tappable");
+            }
             return;
         }
         if (res.status === 403) {
@@ -5043,12 +5158,27 @@ async function runEntryGateCheck(reason) {
                 return;
             }
         }
+        if (!res.ok && res.status >= 500) {
+            throw new Error(`HTTP ${res.status}`);
+        }
         const data = await res.json();
+        const status = document.getElementById("gate-lock-status");
+        if (status) status.classList.remove("is-tappable");
         applyEntryGateVerdict(data, reason);
     } catch (e) {
         // No live verdict -> no unlock (fail-closed).
+        if (entryGate.locked && (entryGate.mode === "checking" || !entryGate.mode)) {
+            setEntryGateMode("error");
+        } else if (entryGate.locked && entryGate.mode !== "banned" && entryGate.mode !== "maintenance") {
+            const actions = document.querySelector(".gate-lock-actions");
+            if (actions) actions.classList.remove("hidden");
+            if (btn) btn.classList.remove("hidden");
+        }
         const status = document.getElementById("gate-lock-status");
-        if (entryGate.locked && status) status.innerText = t("gate_check_failed");
+        if (entryGate.locked && status) {
+            status.innerText = t("gate_check_failed");
+            status.classList.add("is-tappable");
+        }
     } finally {
         entryGate.checking = false;
         entryGate.lastCheckAt = Date.now();
@@ -12141,7 +12271,7 @@ async function sendVoiceToTelegram(targetJobId) {
         haptic("success");
         if (btn && !targetJobId) {
             btn.classList.add("sent");
-            btn.innerHTML = `<span>${t("btn_telegram_sent")}</span>`;
+            btn.innerHTML = `<span data-i18n="btn_telegram_sent">${t("btn_telegram_sent")}</span>`;
         }
         showStudioToast(t("toast_telegram_sent"), 'success');
     } catch (err) {
@@ -12700,8 +12830,16 @@ function pollTtsJob(jobId) {
                 const oversize = data.telegram_sendable === false;
                 const btnTg = document.getElementById("btn-tts-send-telegram");
                 const note = document.getElementById("tts-oversize-note");
-                if (btnTg) btnTg.classList.toggle("hidden", oversize);
-                if (note) note.classList.toggle("hidden", !oversize);
+                if (btnTg) {
+                    btnTg.disabled = false;
+                    btnTg.classList.remove("sent");
+                    btnTg.innerHTML = `<span class="btn-icon">📱</span> <span data-i18n="btn_send_voice_telegram">${t("btn_send_voice_telegram")}</span>`;
+                    btnTg.classList.toggle("hidden", oversize);
+                }
+                if (note) {
+                    note.classList.toggle("hidden", !oversize);
+                    if (oversize) note.innerText = t("note_over_50mb_download");
+                }
                 refreshTtsQuota();
                 loadUserProfile();
                 loadUserHistory();
@@ -12779,7 +12917,7 @@ async function sendTtsToTelegram() {
         haptic("success");
         if (btn) {
             btn.classList.add("sent");
-            btn.innerHTML = `<span>${t("btn_telegram_sent")}</span>`;
+            btn.innerHTML = `<span data-i18n="btn_telegram_sent">${t("btn_telegram_sent")}</span>`;
         }
         showStudioToast(t("toast_telegram_sent"), 'success');
     } catch (err) {
@@ -12830,7 +12968,7 @@ async function sendRecapToTelegram(targetJobId) {
         haptic("success");
         if (btn && !targetJobId) {
             btn.classList.add("sent");
-            btn.innerHTML = `<span>${t("btn_telegram_sent")}</span>`;
+            btn.innerHTML = `<span data-i18n="btn_telegram_sent">${t("btn_telegram_sent")}</span>`;
         }
         showStudioToast(t("toast_telegram_sent"), 'success');
     } catch (err) {
@@ -13584,7 +13722,7 @@ async function checkStartupDeepLinks() {
                     if (btnTg) {
                         btnTg.disabled = false;
                         btnTg.classList.remove("sent");
-                        btnTg.innerHTML = `<span class="btn-icon">📱</span> <span>${t("btn_send_voice_telegram")}</span>`;
+                        btnTg.innerHTML = `<span class="btn-icon">📱</span> <span data-i18n="btn_send_voice_telegram">${t("btn_send_voice_telegram")}</span>`;
                     }
                     applyTelegramSendable("voice", data.telegram_sendable);
                     showFloatingAlert(
@@ -14140,7 +14278,7 @@ document.addEventListener("DOMContentLoaded", () => {
     setupViewportAndKeyboardSync();
     applyDesktopDropHint();
     initEntryGate();
-    setLanguage(currentLang);
+    setLanguage(currentLang, { skipPersist: true });
     setupTabs();
     // AZ-4: park the sliding nav pill under the initially-active
     requestAnimationFrame(() => { try { moveNavPill(); } catch (e) {} try { moveSpeedPills(); } catch (e) {} try { moveSegPills(); } catch (e) {} });

@@ -23,10 +23,9 @@
    ═══════════════════════════════════════════════════════════════════════════ */
 
 :root,
-html,
+html:not([data-theme="light"]),
 html[data-theme="dark"],
-body,
-body.dark-theme {
+html[data-theme="dark"] body {
   /* Demo design system tokens (Noir) */
   --st-bg: #050506;
   --st-surface: #0c0c0e;
@@ -73,20 +72,21 @@ body.dark-theme {
   --m-code: #e4e4e7;
 
   /* Inverted Machined 3D Primary Keycap (Pure Ceramic White on Obsidian) */
-  --k-pri-bg: linear-gradient(180deg, #ffffff 0%, #f1f1f4 58%, #e2e2e7 100%);
+  --k-pri-bg: linear-gradient(180deg, #ffffff 0%, #f1f1f5 55%, #e1e1e8 100%);
   --k-pri-text: #09090b;
-  --k-pri-bd: rgba(255, 255, 255, 0.55);
-  --k-pri-lip: #8a8a95;
-  --k-pri-rim: inset 0 1px 0 #ffffff, inset 0 -1px 0 rgba(0, 0, 0, 0.10);
-  --k-pri-shadow: 0 3.5px 0 var(--k-pri-lip), 0 12px 26px -8px rgba(0, 0, 0, 0.88);
-  --k-pri-shadow-press: 0 1px 0 var(--k-pri-lip), 0 4px 10px -4px rgba(0, 0, 0, 0.85);
+  --k-pri-bd: rgba(255, 255, 255, 0.65);
+  --k-pri-lip: #7c7c88;
+  --k-pri-rim: inset 0 1.5px 0 #ffffff, inset 0 -1px 0 rgba(0, 0, 0, 0.14);
+  --k-pri-shadow: 0 4px 0 var(--k-pri-lip), 0 12px 26px -6px rgba(0, 0, 0, 0.90);
+  --k-pri-shadow-press: 0 1px 0 var(--k-pri-lip), 0 4px 10px -4px rgba(0, 0, 0, 0.86);
 
   /* Machined 3D Secondary Keycap (Smoked Obsidian Glass) */
-  --k-sec-bg: linear-gradient(180deg, rgba(44, 44, 51, 0.90) 0%, rgba(22, 22, 26, 0.96) 100%);
+  --k-sec-bg: linear-gradient(180deg, rgba(52, 52, 60, 0.94) 0%, rgba(24, 24, 29, 0.98) 100%);
   --k-sec-text: #f4f4f5;
-  --k-sec-lip: #040405;
-  --k-sec-rim: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 -1px 0 rgba(0, 0, 0, 0.55);
-  --k-sec-shadow: 0 2.5px 0 var(--k-sec-lip), 0 8px 18px -10px rgba(0, 0, 0, 0.85);
+  --k-sec-lip: #030304;
+  --k-sec-rim: inset 0 1px 0 rgba(255, 255, 255, 0.22), inset 0 -1px 0 rgba(0, 0, 0, 0.62);
+  --k-sec-shadow: 0 3px 0 var(--k-sec-lip), 0 9px 18px -6px rgba(0, 0, 0, 0.88);
+  --k-sec-shadow-press: 0 1px 0 var(--k-sec-lip), 0 3px 8px -4px rgba(0, 0, 0, 0.82);
 
   /* Restrained semantic signals */
   --m-dot-ok: #34d399;
@@ -137,7 +137,8 @@ body.dark-theme {
 
 /* ── ALABASTER FLAGSHIP MONOCHROME PALETTE (html[data-theme="light"]) ── */
 html[data-theme="light"],
-html[data-theme="light"] body {
+html[data-theme="light"] body,
+html[data-theme="light"] body.dark-theme {
   --st-bg: #f3f3f5;
   --st-surface: #ffffff;
   --st-surface-2: #f8f8fa;
@@ -180,20 +181,21 @@ html[data-theme="light"] body {
   --m-code: #27272a;
 
   /* Inverted Machined 3D Primary Keycap (Deep Obsidian on Alabaster) */
-  --k-pri-bg: linear-gradient(180deg, #27272a 0%, #16161a 56%, #09090b 100%);
+  --k-pri-bg: linear-gradient(180deg, #2e2e34 0%, #16161a 55%, #09090b 100%);
   --k-pri-text: #fafafa;
-  --k-pri-bd: rgba(9, 9, 11, 0.85);
+  --k-pri-bd: rgba(9, 9, 11, 0.90);
   --k-pri-lip: #000000;
-  --k-pri-rim: inset 0 1px 0 rgba(255, 255, 255, 0.24), inset 0 -1px 0 rgba(0, 0, 0, 0.65);
-  --k-pri-shadow: 0 3.5px 0 var(--k-pri-lip), 0 12px 24px -10px rgba(9, 9, 11, 0.34);
-  --k-pri-shadow-press: 0 1px 0 var(--k-pri-lip), 0 4px 10px -4px rgba(9, 9, 11, 0.28);
+  --k-pri-rim: inset 0 1.5px 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 rgba(0, 0, 0, 0.72);
+  --k-pri-shadow: 0 4px 0 var(--k-pri-lip), 0 12px 24px -8px rgba(9, 9, 11, 0.38);
+  --k-pri-shadow-press: 0 1px 0 var(--k-pri-lip), 0 4px 10px -4px rgba(9, 9, 11, 0.30);
 
-  /* Machined 3D Secondary Keycap (Porcelain Ceramic) */
-  --k-sec-bg: linear-gradient(180deg, #ffffff 0%, #f1f1f4 100%);
+  /* Machined 3D Secondary Keycap (Porcelain Ceramic — crisp physical lip & shadow in light mode) */
+  --k-sec-bg: linear-gradient(180deg, #ffffff 0%, #f1f1f6 100%);
   --k-sec-text: #09090b;
-  --k-sec-lip: #d4d4d8;
-  --k-sec-rim: inset 0 1px 0 #ffffff, inset 0 -1px 0 rgba(9, 9, 11, 0.05);
-  --k-sec-shadow: 0 2px 0 var(--k-sec-lip), 0 6px 14px -8px rgba(9, 9, 11, 0.14);
+  --k-sec-lip: #b8b8c4;
+  --k-sec-rim: inset 0 1.5px 0 #ffffff, inset 0 -1px 0 rgba(9, 9, 11, 0.08);
+  --k-sec-shadow: 0 3px 0 var(--k-sec-lip), 0 8px 16px -6px rgba(9, 9, 11, 0.18);
+  --k-sec-shadow-press: 0 1px 0 var(--k-sec-lip), 0 3px 8px -4px rgba(9, 9, 11, 0.14);
 
   --m-dot-ok: #059669;
   --m-dot-err: #dc2626;
@@ -2709,4 +2711,1123 @@ html[data-theme] body #tab-admin #admin-queue-card .job-row-card {
   background: var(--m-well) !important;
   background-image: none !important;
   border: 1px solid var(--m-well-bd) !important;
+}
+
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   MONOLITH VISUAL FIX ROUND (2026-12-02) — V1 THROUGH V20
+   Single-source Noir/Alabaster theme fidelity, systemic Myanmar glyph
+   breathing room (lang="my" only), machined 3D button depth, zero clipping.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── V1: SPLASH SCREEN — CRISP CONTRAST IN BOTH THEMES, ZERO STRAY BOX BEHIND PRO ── */
+#vcp-splash.vcp-splash,
+html:not([data-theme="light"]) #vcp-splash.vcp-splash,
+html[data-theme="dark"] #vcp-splash.vcp-splash {
+  background: #050506 !important;
+  background-image: radial-gradient(400px 300px at 50% 38%, rgba(255, 255, 255, 0.085), transparent 72%) !important;
+  color: #fafafa !important;
+}
+#vcp-splash .vcp-splash-wordmark,
+html[data-theme="dark"] #vcp-splash .vcp-splash-wordmark {
+  color: #fafafa !important;
+  -webkit-text-fill-color: #fafafa !important;
+}
+#vcp-splash .vcp-splash-pro,
+html[data-theme="dark"] #vcp-splash .vcp-splash-pro,
+html[data-theme="light"] #vcp-splash .vcp-splash-pro {
+  background: transparent !important;
+  background-color: transparent !important;
+  background-image: none !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
+  margin-left: 3px !important;
+  border-radius: 0 !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.06em !important;
+}
+html:not([data-theme="light"]) #vcp-splash .vcp-splash-pro,
+html[data-theme="dark"] #vcp-splash .vcp-splash-pro {
+  color: #fafafa !important;
+  -webkit-text-fill-color: #fafafa !important;
+}
+html:not([data-theme="light"]) #vcp-splash .vcp-splash-tagline,
+html[data-theme="dark"] #vcp-splash .vcp-splash-tagline {
+  color: #b8b8c2 !important;
+  opacity: 1 !important;
+}
+html:not([data-theme="light"]) #vcp-splash .vcp-splash-hint,
+html:not([data-theme="light"]) #vcp-splash .vcp-splash-hint-my,
+html:not([data-theme="light"]) #vcp-splash .vcp-splash-hint-en,
+html[data-theme="dark"] #vcp-splash .vcp-splash-hint,
+html[data-theme="dark"] #vcp-splash .vcp-splash-hint-my,
+html[data-theme="dark"] #vcp-splash .vcp-splash-hint-en {
+  color: #f4f4f5 !important;
+  opacity: 0.94 !important;
+  font-weight: 700 !important;
+  line-height: 1.75 !important;
+}
+
+html[data-theme="light"] #vcp-splash.vcp-splash {
+  background: #f3f3f5 !important;
+  background-image: radial-gradient(420px 320px at 50% 38%, #ffffff 0%, rgba(243, 243, 245, 0) 72%) !important;
+  color: #09090b !important;
+}
+html[data-theme="light"] #vcp-splash .vcp-splash-glow {
+  background: radial-gradient(circle, rgba(9, 9, 11, 0.07), transparent 70%) !important;
+}
+html[data-theme="light"] #vcp-splash .vcp-splash-ring {
+  border-color: rgba(9, 9, 11, 0.16) !important;
+}
+html[data-theme="light"] #vcp-splash .vcp-splash-wordmark,
+html[data-theme="light"] #vcp-splash .vcp-splash-pro {
+  color: #09090b !important;
+  -webkit-text-fill-color: #09090b !important;
+}
+html[data-theme="light"] #vcp-splash .vcp-splash-tagline {
+  color: #3f3f46 !important;
+  opacity: 1 !important;
+}
+html[data-theme="light"] #vcp-splash .vcp-splash-progress {
+  background: rgba(9, 9, 11, 0.12) !important;
+}
+html[data-theme="light"] #vcp-splash .vcp-splash-eq-bar,
+html[data-theme="light"] #vcp-splash .vcp-splash-progress-bar {
+  background: #09090b !important;
+}
+html[data-theme="light"] #vcp-splash .vcp-splash-hint,
+html[data-theme="light"] #vcp-splash .vcp-splash-hint-my,
+html[data-theme="light"] #vcp-splash .vcp-splash-hint-en {
+  color: #18181b !important;
+  opacity: 0.95 !important;
+  font-weight: 700 !important;
+  line-height: 1.75 !important;
+}
+
+/* ── V2 & V3: HEADER BRAND ENLARGEMENT, BALANCED RIGHT ACTIONS & WORKING ⋯ POPOVER ── */
+html[data-theme] body header.top-nav {
+  width: min(calc(100% - 16px), 460px) !important;
+  height: 54px !important;
+  min-height: 54px !important;
+  padding: 0 10px !important;
+  gap: 6px !important;
+  overflow: visible !important;
+}
+html[data-theme] body header.top-nav .brand {
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  overflow: visible !important;
+}
+html[data-theme] body header.top-nav .brand-crest,
+html[data-theme] body header.top-nav .brand-crest .brand-logo-img {
+  width: 25px !important;
+  height: 25px !important;
+  min-width: 25px !important;
+  flex-shrink: 0 !important;
+}
+html[data-theme] body header.top-nav .brand-title-wrap {
+  gap: 4.5px !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+}
+html[data-theme] body header.top-nav .brand-title-wrap h1 {
+  font-size: 13.5px !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.008em !important;
+  line-height: 1.2 !important;
+  white-space: nowrap !important;
+}
+html[data-theme] body header.top-nav .pro-tag {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  font-size: 9px !important;
+  font-weight: 800 !important;
+  padding: 2px 5px !important;
+  line-height: 1.2 !important;
+  border-radius: 6px !important;
+  flex-shrink: 0 !important;
+}
+html[data-theme] body header.top-nav .top-actions {
+  position: relative !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  flex: 0 0 auto !important;
+  margin-left: auto !important;
+  overflow: visible !important;
+}
+/* Preserve Admin OS top-bar swap over higher-specificity V2/V3 rules */
+html[data-theme] body.monolith-admin-mode header.top-nav .brand,
+html[data-theme] body.monolith-admin-mode header.top-nav .top-actions {
+  display: none !important;
+}
+html[data-theme] body.monolith-admin-mode header.top-nav .monolith-admin-bar-left,
+html[data-theme] body.monolith-admin-mode header.top-nav .monolith-admin-bar-right {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+}
+html[data-theme] body header.top-nav .monolith-hdr-btn {
+  white-space: nowrap !important;
+  flex-shrink: 0 !important;
+}
+html[data-theme] body header.top-nav .vip-badge,
+html[data-theme] body header.top-nav #vip-status-badge {
+  height: 29px !important;
+  min-height: 29px !important;
+  padding: 0 7.5px !important;
+  font-size: 10px !important;
+  line-height: 1.2 !important;
+}
+html[data-theme] body header.top-nav #btn-monolith-admin-mode,
+html[data-theme] body header.top-nav .header-more-btn {
+  width: 29px !important;
+  min-width: 29px !important;
+  height: 29px !important;
+  min-height: 29px !important;
+  padding: 0 !important;
+}
+html[data-theme] body header.top-nav .lang-pill-btn {
+  width: auto !important;
+  min-width: 29px !important;
+  height: 29px !important;
+  min-height: 29px !important;
+  padding: 0 6.5px !important;
+  font-size: 10.5px !important;
+}
+@media (max-width: 374px) {
+  html[data-theme] body header.top-nav {
+    padding: 0 8px !important;
+    gap: 5px !important;
+  }
+  html[data-theme] body header.top-nav .brand {
+    gap: 5px !important;
+  }
+  html[data-theme] body header.top-nav .brand-title-wrap h1 {
+    font-size: 12.5px !important;
+    letter-spacing: 0.005em !important;
+  }
+  html[data-theme] body header.top-nav .pro-tag {
+    font-size: 9px !important;
+    padding: 1.5px 4.5px !important;
+  }
+  html[data-theme] body header.top-nav .top-actions {
+    gap: 4.5px !important;
+  }
+  html[data-theme] body header.top-nav #btn-monolith-admin-mode,
+  html[data-theme] body header.top-nav .header-more-btn {
+    width: 28px !important;
+    min-width: 28px !important;
+    height: 28px !important;
+    min-height: 28px !important;
+  }
+  html[data-theme] body header.top-nav .lang-pill-btn {
+    min-width: 28px !important;
+    height: 28px !important;
+    min-height: 28px !important;
+    padding: 0 6px !important;
+  }
+  html[data-theme] body header.top-nav .vip-badge,
+  html[data-theme] body header.top-nav #vip-status-badge {
+    height: 28px !important;
+    min-height: 28px !important;
+    padding: 0 7px !important;
+  }
+}
+
+/* V2: ⋯ More dropdown opens cleanly downward below header in both themes */
+html[data-theme] body header.top-nav #header-more-menu.header-more-menu {
+  position: absolute !important;
+  top: calc(100% + 18px) !important;
+  bottom: auto !important;
+  right: 0 !important;
+  left: auto !important;
+  transform: none !important;
+  min-width: 216px !important;
+  max-width: min(268px, calc(100vw - 24px)) !important;
+  max-height: none !important;
+  height: auto !important;
+  overflow: visible !important;
+  padding: 6px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 2px !important;
+  border-radius: 18px !important;
+  background: #16161a !important;
+  background-image: var(--m-glass-elevated) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  box-shadow: var(--m-rim), 0 22px 48px -10px rgba(0, 0, 0, 0.90) !important;
+  z-index: 460 !important;
+}
+html[data-theme="light"] body header.top-nav #header-more-menu.header-more-menu {
+  background: #ffffff !important;
+  background-image: linear-gradient(180deg, #ffffff 0%, #f7f7fa 100%) !important;
+  border: 1px solid rgba(9, 9, 11, 0.15) !important;
+  box-shadow: inset 0 1px 0 #ffffff, 0 20px 44px -12px rgba(9, 9, 11, 0.24) !important;
+}
+html[data-theme] body header.top-nav #header-more-menu.header-more-menu.hidden {
+  display: none !important;
+}
+html[data-theme] body header.top-nav #header-more-menu .header-more-item.monolith-demo-only-hidden,
+html[data-theme] body header.top-nav #header-more-menu .header-more-item.hidden {
+  display: none !important;
+}
+html[data-theme] body header.top-nav #header-more-menu .header-more-item:not(.monolith-demo-only-hidden):not(.hidden) {
+  width: 100% !important;
+  min-height: 44px !important;
+  height: auto !important;
+  padding: 9px 12px !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 10px !important;
+  border-radius: 12px !important;
+  color: var(--m-text) !important;
+  font-size: 13px !important;
+  font-weight: 700 !important;
+  line-height: 1.5 !important;
+  overflow: visible !important;
+}
+html[data-theme] body header.top-nav #header-more-menu .header-more-item .btn-icon {
+  color: var(--m-text-2) !important;
+}
+html[data-theme] body header.top-nav #header-more-menu .header-more-label {
+  overflow: visible !important;
+  white-space: normal !important;
+  color: var(--m-text) !important;
+}
+#btn-theme-toggle .vcp-ico-sun { display: none !important; }
+#btn-theme-toggle .vcp-ico-moon { display: block !important; }
+html[data-theme="light"] #btn-theme-toggle .vcp-ico-sun { display: block !important; }
+html[data-theme="light"] #btn-theme-toggle .vcp-ico-moon { display: none !important; }
+
+/* ── V4: TUTORIAL GUIDE BAR — PROPER PADDING & UNCLIPPED RIGHT BUTTON ── */
+html[data-theme] body #tab-voice .tutorial-banner-card,
+html[data-theme] body #tab-recap .tutorial-banner-card,
+html[data-theme] body .tutorial-banner-card {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  padding: 12px 14px !important;
+  box-sizing: border-box !important;
+  overflow: visible !important;
+}
+html[data-theme] body .tutorial-banner-card > div:first-child,
+html[data-theme] body .tutorial-banner-left,
+html[data-theme] body .tutorial-banner-text {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+}
+html[data-theme] body #tab-voice .tutorial-banner-btn,
+html[data-theme] body #tab-recap .tutorial-banner-btn,
+html[data-theme] body .tutorial-banner-btn {
+  flex: 0 0 auto !important;
+  white-space: nowrap !important;
+  min-height: 36px !important;
+  height: auto !important;
+  padding: 6px 12px !important;
+  margin: 0 !important;
+  border-radius: 999px !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 4px !important;
+  overflow: visible !important;
+  box-shadow: var(--k-sec-rim), var(--k-sec-shadow) !important;
+}
+
+/* ── V5 & V6: HOME BALANCE CHIPS + STUDIO CARDS IN ALABASTER & NOIR (390px SAFE) ── */
+html[data-theme="light"] body #tab-home .vcp-badge,
+html[data-theme="light"] body .badge-studio,
+html[data-theme="light"] body .adm-price-cat-badge {
+  background: rgba(9, 9, 11, 0.075) !important;
+  color: #18181b !important;
+  -webkit-text-fill-color: #18181b !important;
+  border: 1px solid rgba(9, 9, 11, 0.16) !important;
+}
+html[data-theme="light"] body #tab-home #home-free-card .vcp-bal-tile,
+html.lite[data-theme="light"] body #tab-home #home-free-card .vcp-bal-tile {
+  background: #f2f2f6 !important;
+  border: 1px solid rgba(9, 9, 11, 0.12) !important;
+  box-shadow: inset 0 1px 2px rgba(9, 9, 11, 0.04), 0 1px 0 #ffffff !important;
+}
+html[data-theme="light"] body #tab-home #home-free-card .vcp-bal-head,
+html[data-theme="light"] body #tab-home #home-free-card .vcp-bal-head span,
+html[data-theme="light"] body #tab-home #home-free-card .vcp-bal-head svg {
+  color: #3f3f46 !important;
+  stroke: #3f3f46 !important;
+}
+html[data-theme="light"] body #tab-home #home-free-card .vcp-bal-val {
+  color: #09090b !important;
+  -webkit-text-fill-color: #09090b !important;
+  font-weight: 800 !important;
+  opacity: 1 !important;
+}
+html[data-theme="light"] body #tab-home #home-free-card .vcp-bal-period,
+html[data-theme="light"] body #tab-home #home-free-card .home-free-period-badge {
+  background: rgba(9, 9, 11, 0.085) !important;
+  border: 1px solid rgba(9, 9, 11, 0.18) !important;
+  color: #18181b !important;
+  -webkit-text-fill-color: #18181b !important;
+  font-weight: 700 !important;
+  opacity: 1 !important;
+}
+
+/* V6: Explicit light & dark surface/ink contracts on all 3 Home studio cards (including #home-start-tts-tile & html.lite) */
+html[data-theme="light"] body #tab-home #home-start-card #home-start-recap-tile,
+html.lite[data-theme="light"] body #tab-home #home-start-card #home-start-recap-tile {
+  background: var(--k-pri-bg) !important;
+  background-color: #16161a !important;
+  border: 1px solid #09090b !important;
+  box-shadow: var(--k-pri-rim), var(--k-pri-shadow) !important;
+  color: #fafafa !important;
+}
+html[data-theme="light"] body #tab-home #home-start-card #home-start-recap-tile .home-tile-name,
+html[data-theme="light"] body #tab-home #home-start-card #home-start-recap-tile .home-tile-chevron svg {
+  color: #fafafa !important;
+  -webkit-text-fill-color: #fafafa !important;
+  stroke: #fafafa !important;
+}
+html[data-theme="light"] body #tab-home #home-start-card #home-start-recap-tile .home-tile-hint {
+  color: #e4e4e7 !important;
+  -webkit-text-fill-color: #e4e4e7 !important;
+}
+html[data-theme="light"] body #tab-home #home-start-card .home-tile-grid .home-tile,
+html[data-theme="light"] body #tab-home #home-start-card #home-start-tts-tile,
+html.lite[data-theme="light"] body #tab-home #home-start-card .home-tile-grid .home-tile,
+html.lite[data-theme="light"] body #tab-home #home-start-card #home-start-tts-tile {
+  background: var(--k-sec-bg) !important;
+  background-color: #ffffff !important;
+  border: 1px solid rgba(9, 9, 11, 0.14) !important;
+  box-shadow: var(--k-sec-rim), var(--k-sec-shadow) !important;
+  color: #09090b !important;
+}
+html[data-theme="light"] body #tab-home #home-start-card .home-tile .home-tile-name,
+html[data-theme="light"] body #tab-home #home-start-card #home-start-tts-tile .home-tile-name,
+html[data-theme="light"] body #tab-home #home-tools-card .home-tile .home-tile-name {
+  color: #09090b !important;
+  -webkit-text-fill-color: #09090b !important;
+}
+html[data-theme="light"] body #tab-home #home-start-card .home-tile .home-tile-hint,
+html[data-theme="light"] body #tab-home #home-start-card #home-start-tts-tile .home-tile-hint,
+html[data-theme="light"] body #tab-home #home-tools-card .home-tile .home-tile-hint {
+  color: #3f3f46 !important;
+  -webkit-text-fill-color: #3f3f46 !important;
+}
+html[data-theme="light"] body #tab-home #home-start-card .home-tile .home-tile-chevron svg,
+html[data-theme="light"] body #tab-home #home-start-card #home-start-tts-tile .home-tile-chevron svg,
+html[data-theme="light"] body #tab-home #home-start-card .home-tile .home-tile-icon svg,
+html[data-theme="light"] body #tab-home #home-start-card #home-start-tts-tile .home-tile-icon svg {
+  color: #09090b !important;
+  stroke: #09090b !important;
+}
+html[data-theme="dark"] body #tab-home #home-start-card .home-tile-grid .home-tile,
+html[data-theme="dark"] body #tab-home #home-start-card #home-start-tts-tile,
+html.lite[data-theme="dark"] body #tab-home #home-start-card .home-tile-grid .home-tile,
+html.lite[data-theme="dark"] body #tab-home #home-start-card #home-start-tts-tile {
+  background: var(--k-sec-bg) !important;
+  background-color: #1a1a1f !important;
+  border: 1px solid rgba(255, 255, 255, 0.13) !important;
+  box-shadow: var(--k-sec-rim), var(--k-sec-shadow) !important;
+  color: #fafafa !important;
+}
+html[data-theme="dark"] body #tab-home #home-start-card .home-tile .home-tile-name,
+html[data-theme="dark"] body #tab-home #home-start-card #home-start-tts-tile .home-tile-name {
+  color: #fafafa !important;
+  -webkit-text-fill-color: #fafafa !important;
+}
+html[data-theme="dark"] body #tab-home #home-start-card .home-tile .home-tile-hint,
+html[data-theme="dark"] body #tab-home #home-start-card #home-start-tts-tile .home-tile-hint {
+  color: #b8b8c2 !important;
+  -webkit-text-fill-color: #b8b8c2 !important;
+}
+
+/* ── V7: SUCCESS BOX ACTION ROW — EQUAL HEIGHT & VERTICAL ALIGNMENT ── */
+html[data-theme] body #tab-voice .result-actions,
+html[data-theme] body #tab-tts .result-actions {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  align-items: stretch !important;
+  gap: 10px !important;
+  margin-top: 12px !important;
+}
+html[data-theme] body #tab-voice .result-actions > .btn,
+html[data-theme] body #tab-tts .result-actions > .btn,
+html[data-theme] body #btn-download-audio,
+html[data-theme] body #btn-voice-send-telegram,
+html[data-theme] body #btn-download-tts,
+html[data-theme] body #btn-tts-send-telegram {
+  width: 100% !important;
+  min-height: 46px !important;
+  height: auto !important;
+  margin: 0 !important;
+  padding: 8px 10px !important;
+  box-sizing: border-box !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 6px !important;
+  font-size: 12.5px !important;
+  font-weight: 800 !important;
+  line-height: 1.35 !important;
+  text-align: center !important;
+  text-decoration: none !important;
+  vertical-align: middle !important;
+  border-radius: 15px !important;
+}
+
+/* ── V8: STRENGTHENED MACHINED 3D DEPTH ON PRIMARY & SECONDARY CONTROLS (BOTH THEMES) ── */
+html[data-theme] body .btn.secondary-btn,
+html[data-theme] body .btn.mini-btn,
+html[data-theme] body .vcp-btn--glass,
+html[data-theme] body .vcp-subview-back-btn,
+html[data-theme] body .mini-chip,
+html[data-theme] body .filter-chip,
+html[data-theme] body .vcp-chip,
+html[data-theme] body .mini-copy-btn,
+html[data-theme] body .preview-recap-voice-btn,
+html[data-theme] body .btn-file-upload,
+html[data-theme] body .vcp-dl-format-card,
+html[data-theme] body .home-tut-row,
+html[data-theme] body .home-help-entry-btn,
+html[data-theme] body .ratio-btn,
+html[data-theme] body .style-select-pill,
+html[data-theme] body .pill-btn,
+html[data-theme] body .mini-toggle,
+html[data-theme] body .seek-pill-btn,
+html[data-theme] body .voice-card,
+html[data-theme] body .hub-link,
+html[data-theme] body header.top-nav .vip-badge:not(.vip):not(.admin),
+html[data-theme] body header.top-nav .lang-pill-btn,
+html[data-theme] body header.top-nav .header-more-btn,
+html[data-theme] body header.top-nav .monolith-hdr-btn,
+html[data-theme] body .k3d-sec {
+  background: var(--k-sec-bg) !important;
+  color: var(--k-sec-text) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  box-shadow: var(--k-sec-rim), var(--k-sec-shadow) !important;
+  transition: transform 95ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 95ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms ease !important;
+}
+html[data-theme="light"] body .btn.secondary-btn,
+html[data-theme="light"] body .btn.mini-btn,
+html[data-theme="light"] body .vcp-btn--glass,
+html[data-theme="light"] body .vcp-subview-back-btn,
+html[data-theme="light"] body .mini-chip,
+html[data-theme="light"] body .filter-chip,
+html[data-theme="light"] body .vcp-chip,
+html[data-theme="light"] body .mini-copy-btn,
+html[data-theme="light"] body .preview-recap-voice-btn,
+html[data-theme="light"] body .btn-file-upload,
+html[data-theme="light"] body .hub-link,
+html[data-theme="light"] body header.top-nav .vip-badge:not(.vip):not(.admin),
+html[data-theme="light"] body header.top-nav .lang-pill-btn,
+html[data-theme="light"] body header.top-nav .header-more-btn,
+html[data-theme="light"] body header.top-nav .monolith-hdr-btn {
+  border-color: rgba(9, 9, 11, 0.16) !important;
+}
+html[data-theme] body .btn.secondary-btn:active,
+html[data-theme] body .btn.mini-btn:active,
+html[data-theme] body .vcp-btn--glass:active,
+html[data-theme] body .vcp-subview-back-btn:active,
+html[data-theme] body .mini-chip:active,
+html[data-theme] body .filter-chip:active,
+html[data-theme] body .vcp-chip:active,
+html[data-theme] body .mini-copy-btn:active,
+html[data-theme] body .preview-recap-voice-btn:active,
+html[data-theme] body .btn-file-upload:active,
+html[data-theme] body .hub-link:active,
+html[data-theme] body #tab-home .home-tile:active,
+html[data-theme] body header.top-nav .lang-pill-btn:active,
+html[data-theme] body header.top-nav .header-more-btn:active,
+html[data-theme] body header.top-nav .monolith-hdr-btn:active {
+  transform: translateY(2px) !important;
+  box-shadow: var(--k-sec-rim), var(--k-sec-shadow-press) !important;
+}
+html[data-theme] body .btn.gold-gradient-btn,
+html[data-theme] body .btn.primary-btn,
+html[data-theme] body .btn.send-telegram-gold-btn,
+html[data-theme] body .vcp-btn--primary,
+html[data-theme] body .vcp-btn--gold,
+html[data-theme] body #btn-save-admin-settings,
+html[data-theme] body .k3d-pri {
+  border: 1px solid var(--k-pri-bd) !important;
+  box-shadow: var(--k-pri-rim), var(--k-pri-shadow) !important;
+}
+html[data-theme] body .btn.gold-gradient-btn:active,
+html[data-theme] body .btn.primary-btn:active,
+html[data-theme] body .btn.send-telegram-gold-btn:active,
+html[data-theme] body .vcp-btn--primary:active,
+html[data-theme] body .vcp-btn--gold:active,
+html[data-theme] body #btn-save-admin-settings:active,
+html[data-theme] body .k3d-pri:active {
+  transform: translateY(2.5px) scale(0.994) !important;
+  box-shadow: var(--k-pri-rim), var(--k-pri-shadow-press) !important;
+}
+
+/* ── V9: SYSTEMIC BURMESE DESCENDER ALLOWANCE (SCOPED STRICTLY TO lang="my"; ENGLISH UNTOUCHED) ── */
+html[lang="my"] body .vcp-hero-ready-chip,
+html[lang="my"] body .vcp-badge,
+html[lang="my"] body .vcp-bal-period,
+html[lang="my"] body .home-free-period-badge,
+html[lang="my"] body header.top-nav .vip-badge,
+html[lang="my"] body header.top-nav .lang-pill-btn,
+html[lang="my"] body header.top-nav .monolith-hdr-btn,
+html[lang="my"] body .mini-chip,
+html[lang="my"] body .vcp-chip,
+html[lang="my"] body .filter-chip,
+html[lang="my"] body .filter-pill,
+html[lang="my"] body .pill-btn,
+html[lang="my"] body .seg-btn,
+html[lang="my"] body .vcp-seg-btn,
+html[lang="my"] body .source-tab-btn,
+html[lang="my"] body .style-select-pill,
+html[lang="my"] body .mini-toggle,
+html[lang="my"] body .btn-file-upload,
+html[lang="my"] body .preview-recap-voice-btn,
+html[lang="my"] body .tutorial-banner-btn,
+html[lang="my"] body .hub-link,
+html[lang="my"] body .btn,
+html[lang="my"] body .vcp-btn,
+html[lang="my"] body #tab-vip .plan-tab-btn,
+html[lang="my"] body #tab-vip .pricing-card .plan-validity,
+html[lang="my"] body #tab-vip .pricing-card .vcp-plan-validity,
+html[lang="my"] body #tab-vip .pricing-card .plan-validity-pill,
+html[lang="my"] body #tab-admin .adm-triage-cta,
+html[lang="my"] body #tab-admin .adm-acc-pill,
+html[lang="my"] body #tab-admin .adm-fg-pill,
+html[lang="my"] body #tab-admin #monolith-adm-ops-rail button,
+html[lang="my"] body #tab-admin #monolith-pricing-cat-btns .mini-chip,
+html[lang="my"] body #tab-admin #monolith-adm-pricing-vault .monolith-vault-toolbar .mini-chip {
+  line-height: 1.68 !important;
+  height: auto !important;
+  padding-top: max(4px, 0.24em) !important;
+  padding-bottom: max(4px, 0.26em) !important;
+  overflow: visible !important;
+}
+html[lang="my"] body header.top-nav .vip-badge,
+html[lang="my"] body header.top-nav .lang-pill-btn {
+  padding-top: 2px !important;
+  padding-bottom: 2px !important;
+  line-height: 1.55 !important;
+}
+html[lang="my"] body #tab-voice #speed-selector .speed-seg,
+html[lang="my"] body #tab-tts #tts-speed-picker .speed-seg,
+html[lang="my"] body #tab-recap #recap-speed-picker .speed-seg {
+  line-height: 1.68 !important;
+  height: auto !important;
+  min-height: 40px !important;
+  padding-top: 6px !important;
+  padding-bottom: 7px !important;
+  overflow: visible !important;
+}
+html[lang="my"] body #tab-voice #speed-selector .speed-seg .seg-full,
+html[lang="my"] body #tab-tts #tts-speed-picker .speed-seg .seg-full,
+html[lang="my"] body .speed-row .ctrl-title,
+html[lang="my"] body .ctrl-title,
+html[lang="my"] body .step-title,
+html[lang="my"] body .card-label,
+html[lang="my"] body .tutorial-banner-card p,
+html[lang="my"] body #voice-tut-desc,
+html[lang="my"] body #voice-tut-title,
+html[lang="my"] body #tab-vip .pricing-card li,
+html[lang="my"] body #tab-vip .pricing-card .plan-desc,
+html[lang="my"] body #tab-vip .pricing-card .plan-sub,
+html[lang="my"] body #tab-admin .adm-ov-tile-lbl,
+html[lang="my"] body #tab-admin .adm-ov-tile-sub,
+html[lang="my"] body #tab-admin .stat-lbl,
+html[lang="my"] body #tab-admin .adm-stat-cue,
+html[lang="my"] body #tab-admin .adm-triage-title,
+html[lang="my"] body #tab-admin .adm-triage-sub,
+html[lang="my"] body #tab-admin details.adm-accordion > summary,
+html[lang="my"] body input[type="text"],
+html[lang="my"] body input[type="url"],
+html[lang="my"] body select.studio-select,
+html[lang="my"] body textarea {
+  line-height: 1.72 !important;
+  overflow: visible !important;
+}
+html[lang="my"] body select.studio-select,
+html[lang="my"] body input[type="text"],
+html[lang="my"] body input[type="url"] {
+  padding-top: 9px !important;
+  padding-bottom: 9px !important;
+  height: auto !important;
+}
+html[lang="my"] body nav.bottom-nav .nav-item .nav-label,
+html[lang="my"] body #monolith-adm-dock .monolith-adm-dock-btn span:last-child {
+  line-height: 1.82 !important;
+  padding-top: 1px !important;
+  padding-bottom: 4px !important;
+  overflow: visible !important;
+}
+html[lang="my"] body #tab-admin #adm-screen-jobs #adm-jobs-status-filters .filter-pill {
+  height: auto !important;
+  min-height: 32px !important;
+  padding-top: 4px !important;
+  padding-bottom: 4px !important;
+  line-height: 1.55 !important;
+}
+
+/* ── V10: JOB-STARTED MODAL (#submit-confirm) — ZERO OVERLAP, ZERO HORIZONTAL CUT ── */
+html[data-theme] body #submit-confirm.submit-confirm {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 1300 !important;
+  background: var(--m-scrim) !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  padding: 16px 14px calc(20px + env(safe-area-inset-bottom, 0px)) !important;
+  box-sizing: border-box !important;
+}
+html[data-theme] body #submit-confirm.submit-confirm.hidden {
+  display: none !important;
+}
+html[data-theme] body #submit-confirm .submit-confirm-card,
+html.lite[data-theme] body #submit-confirm .submit-confirm-card {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 10px !important;
+  width: min(calc(100vw - 28px), 440px) !important;
+  max-width: 100% !important;
+  padding: 20px 18px !important;
+  border-radius: 24px !important;
+  background: #16161a !important;
+  background-image: var(--m-glass-elevated) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  box-shadow: var(--m-rim), 0 24px 56px -12px rgba(0, 0, 0, 0.85) !important;
+  color: var(--m-text) !important;
+  box-sizing: border-box !important;
+  overflow: hidden !important;
+  text-align: center !important;
+}
+html[data-theme="light"] body #submit-confirm .submit-confirm-card,
+html.lite[data-theme="light"] body #submit-confirm .submit-confirm-card {
+  background: #ffffff !important;
+  background-image: linear-gradient(180deg, #ffffff 0%, #f7f7fa 100%) !important;
+  border: 1px solid rgba(9, 9, 11, 0.14) !important;
+  box-shadow: inset 0 1px 0 #ffffff, 0 24px 52px -14px rgba(9, 9, 11, 0.24) !important;
+}
+html[data-theme] body #submit-confirm .submit-confirm-card h3 {
+  margin: 0 !important;
+  font-size: 16.5px !important;
+  font-weight: 800 !important;
+  line-height: 1.5 !important;
+  color: var(--m-text) !important;
+}
+html[data-theme] body #submit-confirm #submit-confirm-cost {
+  position: static !important;
+  display: block !important;
+  flex: 0 0 auto !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  height: auto !important;
+  margin: 0 !important;
+  padding: 0 2px !important;
+  box-sizing: border-box !important;
+  font-size: 13px !important;
+  line-height: 1.65 !important;
+  color: var(--m-text-2) !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  overflow-wrap: break-word !important;
+  word-break: break-word !important;
+  text-indent: 0 !important;
+  transform: none !important;
+  text-align: center !important;
+}
+html[data-theme] body #submit-confirm .live-job-row-main {
+  position: static !important;
+  flex: 0 0 auto !important;
+  width: 100% !important;
+  min-width: 0 !important;
+  margin: 2px 0 !important;
+  padding: 10px 12px !important;
+  box-sizing: border-box !important;
+  border-radius: 14px !important;
+  background: var(--m-well) !important;
+  border: 1px solid var(--m-well-bd) !important;
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 6px !important;
+}
+html[data-theme] body #submit-confirm #submit-confirm-stage {
+  position: static !important;
+  display: block !important;
+  width: 100% !important;
+  margin: 0 !important;
+  font-size: 12.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.6 !important;
+  color: var(--m-text) !important;
+  opacity: 1 !important;
+  white-space: normal !important;
+  overflow-wrap: break-word !important;
+  text-align: center !important;
+}
+html[data-theme] body #submit-confirm .live-job-row-bar {
+  width: 100% !important;
+  height: 6px !important;
+  margin: 0 !important;
+  border-radius: 999px !important;
+  background: var(--m-bar-idle) !important;
+  overflow: hidden !important;
+}
+html[data-theme] body #submit-confirm #submit-confirm-fill {
+  background: var(--m-bar-active) !important;
+  box-shadow: none !important;
+}
+html[data-theme] body #submit-confirm .submit-confirm-hint {
+  margin: 0 !important;
+  font-size: 12px !important;
+  line-height: 1.6 !important;
+  color: var(--m-text-3) !important;
+  white-space: normal !important;
+  overflow-wrap: break-word !important;
+}
+html[data-theme] body #submit-confirm .submit-confirm-actions {
+  margin-top: 4px !important;
+  gap: 8px !important;
+}
+
+/* ── V11: SECTION-HEADER HINT UNCLIPPED FIT/WRAP ── */
+html[data-theme] body #tab-home .vcp-section-head {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: baseline !important;
+  justify-content: space-between !important;
+  gap: 4px 10px !important;
+  width: 100% !important;
+  min-width: 0 !important;
+}
+html[data-theme] body #tab-home .vcp-section-head .card-label {
+  flex: 0 1 auto !important;
+  min-width: 0 !important;
+}
+html[data-theme] body #tab-home .vcp-section-head .vcp-section-hint {
+  flex: 0 1 auto !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+  font-size: 11.5px !important;
+  line-height: 1.55 !important;
+}
+
+/* ── V12 & V20b: STICKY HEADER CLEARANCE, SCROLL MARGIN & HOME BOTTOM PADDING ── */
+html[data-theme] body .content-viewport {
+  padding-top: calc(max(8px, env(safe-area-inset-top, 8px)) + 68px) !important;
+  padding-bottom: calc(126px + env(safe-area-inset-bottom, 0px)) !important;
+}
+html[data-theme] body #tab-home.tab-pane {
+  padding-bottom: 32px !important;
+}
+html[data-theme] body .pane-header,
+html[data-theme] body .pane-header h2,
+html[data-theme] body .tab-pane h2,
+html[data-theme] body .tab-pane h3,
+html[data-theme] body .card-header-row,
+html[data-theme] body .step-badge-title,
+html[data-theme] body .speed-row,
+html[data-theme] body .ctrl-title,
+html[data-theme] body #tab-voice #speed-selector,
+html[data-theme] body #tab-tts #tts-speed-picker,
+html[data-theme] body #tab-vip .plan-tabs {
+  scroll-margin-top: 82px !important;
+}
+
+/* ── V13 & V14a: ADMIN CONSOLE RIGHT-EDGE PADDING/WRAP & CLEAN LOADING STATE ── */
+html[data-theme] body #tab-admin #adm-triage-card.adm-triage-banner {
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  min-height: 0 !important;
+  height: auto !important;
+  gap: 8px 10px !important;
+  padding: 12px 14px !important;
+  box-sizing: border-box !important;
+}
+html[data-theme] body #tab-admin #adm-triage-card .adm-triage-copy {
+  flex: 1 1 170px !important;
+  min-width: 0 !important;
+  height: auto !important;
+}
+html[data-theme] body #tab-admin #adm-triage-card .adm-triage-title,
+html[data-theme] body #tab-admin #adm-triage-card .adm-triage-sub {
+  white-space: normal !important;
+  overflow-wrap: break-word !important;
+}
+html[data-theme] body #tab-admin #adm-triage-card #btn-adm-triage-review {
+  flex: 0 0 auto !important;
+  max-width: 100% !important;
+  min-height: 34px !important;
+  height: auto !important;
+  padding: 6px 12px !important;
+  margin-left: auto !important;
+  box-sizing: border-box !important;
+}
+html[data-theme] body #tab-admin .adm-ov-head-row,
+html[data-theme] body #tab-admin #adm-top-plans-card .card-header-row,
+html[data-theme] body #tab-admin #adm-screen-jobs .card-header-row,
+html[data-theme] body #tab-admin #adm-screen-users .card-header-row {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px 10px !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+}
+html[data-theme] body #tab-admin .adm-ov-head-row .card-label,
+html[data-theme] body #tab-admin #adm-top-plans-card .card-header-row .card-label {
+  flex: 1 1 160px !important;
+  min-width: 0 !important;
+  white-space: normal !important;
+}
+html[data-theme] body #tab-admin .adm-ov-head-row .mini-chip,
+html[data-theme] body #tab-admin #adm-top-plans-card .card-header-row .mini-chip,
+html[data-theme] body #tab-admin #monolith-adm-hero .mini-chip,
+html[data-theme] body #tab-admin #adm-screen-payments .vcp-tx-filters .mini-chip {
+  flex: 0 0 auto !important;
+  max-width: 100% !important;
+  padding: 5px 11px !important;
+  min-height: 32px !important;
+  height: auto !important;
+  box-sizing: border-box !important;
+}
+html[data-theme] body #tab-admin #monolith-adm-hero > div:first-child {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: flex-start !important;
+  justify-content: space-between !important;
+  gap: 8px 10px !important;
+}
+html[data-theme] body #tab-admin #monolith-adm-hero > div:first-child > div:first-child {
+  flex: 1 1 180px !important;
+  min-width: 0 !important;
+}
+html[data-theme] body #tab-admin #monolith-adm-hero-sub {
+  white-space: normal !important;
+  overflow-wrap: break-word !important;
+}
+html[data-theme] body #tab-admin #adm-ov-ops-strip .adm-kv-row {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 6px 10px !important;
+  padding: 12px 14px !important;
+  box-sizing: border-box !important;
+  background: var(--m-glass) !important;
+  border: 1px solid var(--m-bd) !important;
+}
+html[data-theme] body #tab-admin #adm-ov-ops-strip .adm-kv-main {
+  flex: 1 1 150px !important;
+  min-width: 0 !important;
+}
+html[data-theme] body #tab-admin #adm-ov-ops-strip .adm-kv-main .stat-lbl {
+  white-space: normal !important;
+  overflow-wrap: break-word !important;
+  color: var(--m-text) !important;
+}
+html[data-theme] body #tab-admin #adm-ov-ops-strip .adm-kv-right {
+  flex: 0 0 auto !important;
+  max-width: 100% !important;
+  margin-left: auto !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+}
+html[data-theme] body #tab-admin #adm-ov-ops-strip .adm-stat-cue {
+  font-size: 12px !important;
+  font-weight: 700 !important;
+  color: var(--m-text-2) !important;
+  white-space: nowrap !important;
+}
+html[data-theme] body #tab-admin .adm-worker-bar,
+html[data-theme] body #tab-admin .adm-key-row {
+  box-sizing: border-box !important;
+  max-width: 100% !important;
+}
+html[data-theme] body #tab-admin .adm-key-row {
+  flex-wrap: wrap !important;
+  gap: 6px 10px !important;
+}
+
+/* V14a: Suppress raw "—" flash during initial overview fetch via calm monochrome skeleton */
+#adm-screen-overview[data-adm-loading="1"] #monolith-adm-hero-rev,
+#adm-screen-overview[data-adm-loading="1"] .adm-ov-tile-num,
+#adm-screen-overview[data-adm-loading="1"] .adm-ov-tile-sub,
+#adm-screen-overview[data-adm-loading="1"] #adm-triage-sub,
+#adm-screen-overview[data-adm-loading="1"] #adm-failed-24h,
+#adm-screen-overview[data-adm-loading="1"] #adm-banned-users {
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+  background: var(--m-bar-idle) !important;
+  border-radius: 6px !important;
+  display: inline-block !important;
+  min-width: 44px !important;
+  user-select: none !important;
+}
+#monolith-adm-hero-sub:empty,
+#monolith-adm-spark-caption:empty {
+  display: none !important;
+}
+
+/* ── V16: VIDEO / RECAP STEPPER — READABLE DISABLED STEP NUMBERS 2/3/4 IN BOTH THEMES ── */
+html[data-theme] body #tab-recap .recap-steps-nav-item:not(.is-active):not(.is-done),
+html[data-theme] body #tab-recap .recap-steps-nav-item[aria-disabled="true"]:not(.is-active):not(.is-done) {
+  opacity: 1 !important;
+  background: rgba(255, 255, 255, 0.055) !important;
+  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  color: #c4c4ce !important;
+  -webkit-text-fill-color: #c4c4ce !important;
+}
+html[data-theme] body #tab-recap .recap-steps-nav-item:not(.is-active):not(.is-done) .recap-steps-nav-num {
+  color: #d4d4dc !important;
+  -webkit-text-fill-color: #d4d4dc !important;
+  font-weight: 700 !important;
+  opacity: 1 !important;
+}
+html[data-theme="light"] body #tab-recap .recap-steps-nav-item:not(.is-active):not(.is-done),
+html[data-theme="light"] body #tab-recap .recap-steps-nav-item[aria-disabled="true"]:not(.is-active):not(.is-done) {
+  opacity: 1 !important;
+  background: rgba(9, 9, 11, 0.055) !important;
+  border: 1px solid rgba(9, 9, 11, 0.15) !important;
+  color: #3f3f46 !important;
+  -webkit-text-fill-color: #3f3f46 !important;
+}
+html[data-theme="light"] body #tab-recap .recap-steps-nav-item:not(.is-active):not(.is-done) .recap-steps-nav-num {
+  color: #27272a !important;
+  -webkit-text-fill-color: #27272a !important;
+  font-weight: 700 !important;
+  opacity: 1 !important;
+}
+
+/* ── V17: STUDIO TOAST — CONSTRAINED TO COLUMN WIDTH & BELOW FLOATING HEADER ── */
+html[data-theme] body #studio-toast-el.studio-toast,
+html[data-theme] body .studio-toast {
+  position: fixed !important;
+  top: calc(max(8px, env(safe-area-inset-top, 8px)) + 62px) !important;
+  left: 50% !important;
+  right: auto !important;
+  transform: translateX(-50%) !important;
+  width: max-content !important;
+  min-width: 180px !important;
+  max-width: min(calc(100vw - 28px), 440px) !important;
+  padding: 9px 14px !important;
+  box-sizing: border-box !important;
+  align-items: center !important;
+  gap: 8px !important;
+  border-radius: 16px !important;
+  background: #16161a !important;
+  background-image: var(--m-glass-elevated) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  color: var(--m-text) !important;
+  box-shadow: var(--m-rim), 0 16px 36px -10px rgba(0, 0, 0, 0.85) !important;
+  z-index: 1350 !important;
+}
+html[data-theme="light"] body #studio-toast-el.studio-toast,
+html[data-theme="light"] body .studio-toast {
+  background: #ffffff !important;
+  background-image: linear-gradient(180deg, #ffffff 0%, #f6f6f9 100%) !important;
+  border: 1px solid rgba(9, 9, 11, 0.16) !important;
+  color: #09090b !important;
+  box-shadow: inset 0 1px 0 #ffffff, 0 16px 36px -10px rgba(9, 9, 11, 0.22) !important;
+}
+html[data-theme] body .studio-toast .toast-msg {
+  font-size: 13px !important;
+  font-weight: 700 !important;
+  color: var(--m-text) !important;
+}
+html[data-theme] body .studio-toast .toast-progress {
+  background: var(--m-bar-active) !important;
+}
+
+/* ── V18: JOIN GATE RECHECK BUTTON & TAPPABLE STATUS LINE ── */
+html[data-theme="dark"] body #gate-lock.gate-lock {
+  background: rgba(5, 5, 6, 0.88) !important;
+  backdrop-filter: blur(18px) !important;
+  -webkit-backdrop-filter: blur(18px) !important;
+}
+html[data-theme="light"] body #gate-lock.gate-lock {
+  background: rgba(243, 243, 245, 0.90) !important;
+  backdrop-filter: blur(18px) !important;
+  -webkit-backdrop-filter: blur(18px) !important;
+}
+html[data-theme] body #gate-lock .gate-lock-card {
+  background: #16161a !important;
+  background-image: var(--m-glass-elevated) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  color: var(--m-text) !important;
+}
+html[data-theme="light"] body #gate-lock .gate-lock-card {
+  background: #ffffff !important;
+  background-image: linear-gradient(180deg, #ffffff 0%, #f7f7fa 100%) !important;
+  border: 1px solid rgba(9, 9, 11, 0.14) !important;
+  color: #09090b !important;
+  box-shadow: inset 0 1px 0 #ffffff, 0 24px 52px -14px rgba(9, 9, 11, 0.22) !important;
+}
+html[data-theme] body #gate-lock #gate-lock-title {
+  color: var(--m-text) !important;
+}
+html[data-theme] body #gate-lock #gate-lock-desc {
+  color: var(--m-text-2) !important;
+}
+html[data-theme] body #gate-lock #gate-lock-status.is-tappable {
+  cursor: pointer !important;
+  text-decoration: underline !important;
+  text-underline-offset: 3px !important;
+  color: var(--m-text) !important;
+  font-weight: 700 !important;
+  padding: 6px 10px !important;
+  border-radius: 10px !important;
+}
+html[data-theme] body #gate-lock #gate-lock-btn-verify {
+  width: 100% !important;
+  min-height: 46px !important;
+}
+
+/* ── V20a & RESIDUAL MONOCHROME SURFACE SWEEP ── */
+html[data-theme] body .sample-chips .mini-chip,
+html[data-theme] body .sample-chips .mini-chip.text-danger {
+  color: var(--k-sec-text) !important;
+  -webkit-text-fill-color: var(--k-sec-text) !important;
+  border-color: var(--m-bd-hi) !important;
+}
+html[data-theme] body #tab-home #home-tools-card .home-tile-grid {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+html[data-theme] body #tab-voice #btn-voice-play-toggle {
+  background: var(--k-sec-bg) !important;
+  background-image: var(--k-sec-bg) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  color: var(--k-sec-text) !important;
+  -webkit-text-fill-color: var(--k-sec-text) !important;
+  box-shadow: var(--k-sec-rim), var(--k-sec-shadow) !important;
+}
+html[data-theme] body #tab-voice #btn-voice-play-toggle * {
+  color: var(--k-sec-text) !important;
+  -webkit-text-fill-color: var(--k-sec-text) !important;
+}
+html[data-theme] body #tab-profile .avatar-circle,
+html[data-theme] body #tab-profile .user-avatar {
+  background: var(--k-pri-bg) !important;
+  background-image: var(--k-pri-bg) !important;
+  color: var(--k-pri-text) !important;
+  border: 1px solid var(--k-pri-bd) !important;
 }

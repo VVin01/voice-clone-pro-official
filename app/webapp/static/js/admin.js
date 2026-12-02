@@ -580,6 +580,8 @@ window.openAdminUsersBanned = openAdminUsersBanned;
 function renderAdminOverview(stats) {
     if (!stats) return;
     window._lastAdminOverview = stats;
+    const ovScr = document.getElementById("adm-screen-overview");
+    if (ovScr && ovScr.removeAttribute) ovScr.removeAttribute("data-adm-loading");
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
     const inc = stats.income || {};
 
@@ -784,6 +786,8 @@ async function loadAdminData() {
     // empty product (0 users / 0 VIP / 0 queue) while the bot-chat
     // dashboard showed 199 users / 146 jobs.
     const admOverviewError = () => {
+        const ovScr = document.getElementById("adm-screen-overview");
+        if (ovScr && ovScr.removeAttribute) ovScr.removeAttribute("data-adm-loading");
         const host = document.getElementById("adm-overview-error");
         if (host) admStateError(host, "loadAdminData()");
     };
@@ -5240,6 +5244,47 @@ async function monolithRunTelemetryProbe(btnEl) {
 }
 window.monolithRunTelemetryProbe = monolithRunTelemetryProbe;
 
+function _monolithBuildTrailing7DayMap(rawSource, todayMmk, todayCount) {
+    const map = {};
+    // Compute trailing 7 calendar dates in Asia/Yangon (UTC+6:30)
+    const nowUtcMs = Date.now();
+    const mmOffsetMs = 6.5 * 3600 * 1000;
+    for (let i = 6; i >= 0; i--) {
+        const d = new Date(nowUtcMs + mmOffsetMs - i * 86400 * 1000);
+        const yyyy = d.getUTCFullYear();
+        const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+        const dd = String(d.getUTCDate()).padStart(2, "0");
+        map[`${yyyy}-${mm}-${dd}`] = { amount_mmk: 0, count: 0 };
+    }
+    const keys = Object.keys(map).sort();
+    const todayKey = keys[keys.length - 1];
+    if (todayKey && (Number(todayMmk) > 0 || Number(todayCount) > 0)) {
+        map[todayKey] = {
+            amount_mmk: Number(todayMmk || 0),
+            count: Number(todayCount || 0),
+        };
+    }
+    if (Array.isArray(rawSource)) {
+        rawSource.forEach((row) => {
+            if (!row || !row.date) return;
+            const day = String(row.date).slice(0, 10);
+            map[day] = {
+                amount_mmk: Number(row.revenue_mmk ?? row.amount_mmk ?? 0),
+                count: Number(row.orders ?? row.count ?? 0),
+            };
+        });
+    } else if (rawSource && typeof rawSource === "object") {
+        Object.entries(rawSource).forEach(([day, val]) => {
+            if (!day) return;
+            map[String(day).slice(0, 10)] = {
+                amount_mmk: Number((val && (val.amount_mmk ?? val.revenue_mmk)) || 0),
+                count: Number((val && (val.count ?? val.orders)) || 0),
+            };
+        });
+    }
+    return map;
+}
+
 function _monolithRenderSparkline(dailyMap) {
     const barsEl = document.getElementById("monolith-adm-spark-bars");
     const capEl = document.getElementById("monolith-adm-spark-caption");
@@ -5260,7 +5305,7 @@ function _monolithRenderSparkline(dailyMap) {
     }
     const maxMmk = Math.max(..._monolithSparkDays.map(d => d.mmk), 1);
     barsEl.innerHTML = _monolithSparkDays.map((d, idx) => {
-        const h = Math.max(10, Math.round((d.mmk / maxMmk) * 44));
+        const h = d.mmk > 0 ? Math.max(12, Math.round((d.mmk / maxMmk) * 44)) : 8;
         const active = idx === _monolithSparkSel;
         const shortLbl = d.day.slice(5);
         return `<button type="button" class="monolith-spark-col${active ? " is-active" : ""}" onclick="_monolithSelectSparkDay(${idx})"><span class="monolith-spark-bar" style="height:${h}px"></span><span class="monolith-spark-lbl tabular">${escapeHtml(shortLbl)}</span></button>`;
@@ -5279,16 +5324,20 @@ function _monolithSelectSparkDay(idx) {
 window._monolithSelectSparkDay = _monolithSelectSparkDay;
 
 async function _monolithFetchHeroSparkline() {
-    if (!(state && state.user && state.user.is_admin)) return;
+    if (!(typeof state !== "undefined" && state && state.user && state.user.is_admin)) return;
+    if (typeof fetchWithTimeout !== "function") return;
     if (window._monolithSparkLoading) return;
     window._monolithSparkLoading = true;
     try {
         const res = await fetchWithTimeout("/api/admin/analytics?days=7", { headers: getAuthHeaders() });
-        if (res.ok) {
+        if (res && res.ok) {
             const data = await res.json();
-            if (data && data.daily_revenue) {
-                _monolithRenderSparkline(data.daily_revenue);
-            }
+            const raw = (data && data.revenue && Array.isArray(data.revenue.daily))
+                ? data.revenue.daily
+                : (data && data.daily_revenue ? data.daily_revenue : []);
+            window._lastMonolithSparkRaw = raw;
+            const inc = (window._lastAdminOverview && window._lastAdminOverview.income) || {};
+            _monolithRenderSparkline(_monolithBuildTrailing7DayMap(raw, inc.today_mmk, inc.today_count));
         }
     } catch (e) {} finally {
         window._monolithSparkLoading = false;
@@ -5316,6 +5365,7 @@ function _monolithPaintAdminOverview(stats) {
     const hdrDot = document.getElementById("monolith-hdr-adm-dot");
     if (hdrDot) hdrDot.classList.toggle("hidden", pend <= 0);
     _monolithPaintTelemetry(stats);
+    _monolithRenderSparkline(_monolithBuildTrailing7DayMap(window._lastMonolithSparkRaw || null, inc.today_mmk, inc.today_count));
     _monolithFetchHeroSparkline();
 }
 

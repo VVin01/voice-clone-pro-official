@@ -788,7 +788,7 @@ const translations = {
         gate_not_member: "မတွေ့သေးပါ — အခြေအနေမှာ လိုနေတဲ့ဟာကို Join ပြီးမှ ပြန်စစ်ပေးပါ။",
         gate_verified_toast: "အတည်ပြုပြီးပါပြီ — အခု ထုတ်နိုင်ပါပြီ",
         gate_not_found_toast: "Channel / Group အဖွဲ့ဝင်အဖြစ် မတွေ့ပါ",
-        gate_check_failed: "စစ်ဆေးမှု မအောင်မြင်ပါ — ပြန်ကြိုးစားပါ။",
+        gate_check_failed: "စစ်ဆေးမှု မအောင်မြင်ပါ — «ပြန်စစ်မည်» ကို နှိပ်ပါ",
         char_counter_unit: "လုံး",
         poll_reconnecting: "ချိတ်ဆက်မှု ပြတ်တောက်သွားလို့ ပြန် ချိတ်ဆက်နေပါတယ်…",
         poll_background_notice: "အချိန် အရမ်း ကြာနေလို့ ဒီ အလုပ်ကို နောက်ကွယ်မှာ ဆက် လုပ်နေပါတယ် — ပြီးသွားရင် Bot က အသိပေးပါမယ်။ ဒီ စာမျက်နှာကို ပြန်ဖွင့်ရင်လည်း တိုးတက်မှုကို ပြန် မြင်ရပါမယ်။",
@@ -833,6 +833,7 @@ const translations = {
         gate_join_channel: "📢 Channel ကို Join မည်",
         gate_join_group: "👥 Group ကို Join မည်",
         gate_verify_btn: "✅ Join ပြီးပြီ — ပြန်စစ်မည်",
+        gate_recheck_btn: "🔄 ပြန်စစ်မည်",
         gate_chip_channel: "📢 ချန်နယ်",
         gate_chip_group: "👥 အုပ်စု",
         gate_chip_joined: "✓ Join ပြီး",
@@ -2637,7 +2638,7 @@ const translations = {
         gate_not_member: "Not yet — join whichever one is still missing above, then check again.",
         gate_verified_toast: "Verified — you can create now",
         gate_not_found_toast: "Membership not found in the Channel / Group",
-        gate_check_failed: "Verification failed — please try again.",
+        gate_check_failed: "Verification failed — tap Recheck",
         char_counter_unit: "chars",
         poll_reconnecting: "Connection lost — reconnecting…",
         poll_background_notice: "This is taking a long time, so the job will keep running in the background — the bot will notify you when it is done. Reopening this page resumes the progress view.",
@@ -2682,6 +2683,7 @@ const translations = {
         gate_join_channel: "📢 Join the Channel",
         gate_join_group: "👥 Join the Group",
         gate_verify_btn: "✅ Joined — check again",
+        gate_recheck_btn: "🔄 Recheck",
         gate_chip_channel: "📢 Channel",
         gate_chip_group: "👥 Group",
         gate_chip_joined: "✓ Joined",
@@ -3706,7 +3708,9 @@ const translations = {
     }
 };
 
-let currentLang = localStorage.getItem("studio_lang") || "my";
+let currentLang = (typeof window !== "undefined" && typeof window.__vcpResolveInitialLang === "function")
+    ? window.__vcpResolveInitialLang()
+    : (localStorage.getItem("studio_lang") || "my");
 
 function t(key) {
     const dict = translations[currentLang] || translations.my;
@@ -3733,10 +3737,13 @@ function stripPanelEmoji(str) {
 }
 if (typeof window !== "undefined") window.stripPanelEmoji = stripPanelEmoji;
 
-function setLanguage(lang) {
+function setLanguage(lang, opts) {
     if (lang !== "my" && lang !== "en") lang = "my";
     currentLang = lang;
     localStorage.setItem("studio_lang", lang);
+    if (opts && opts.manual === true) {
+        try { localStorage.setItem("vcp_lang_manual", "1"); } catch (e) {}
+    }
     // Language class drives Myanmar-safe typography (tall glyph stacks
     // need ~1.9 line-height in toasts/alerts; Latin stays compact).
     document.documentElement.lang = lang === "my" ? "my" : "en";
@@ -3828,13 +3835,16 @@ function setLanguage(lang) {
     if (typeof window.rerenderAdminLocaleSurfaces === "function") {
         window.rerenderAdminLocaleSurfaces();
     }
+    if (typeof window.refreshActiveResultBoxesLanguage === "function") {
+        window.refreshActiveResultBoxesLanguage();
+    }
 
     // Notify backend if user is authenticated. The promise is kept
     // on window so an explicit language toggle can await persistence
     // before re-reading the profile (see toggleLanguage in app.js):
     // without that ordering the profile's stale language_code races
     // back and silently reverts the user's choice.
-    if (window.getAuthHeaders) {
+    if (window.getAuthHeaders && !(opts && opts.skipPersist)) {
         window.__langPersistPromise = fetch("/api/user/language", {
             method: "POST",
             headers: window.getAuthHeaders(),

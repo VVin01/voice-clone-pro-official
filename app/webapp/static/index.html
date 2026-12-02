@@ -5,23 +5,127 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <meta name="color-scheme" content="dark light">
     <title>Voice Clone Pro</title>
+    <!-- Telegram WebApp SDK (loaded before theme/locale boot script so V19 sees Telegram themeParams & language_code at frame 0) -->
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <script>
         (function () {
-            try {
-                var savedTheme = localStorage.getItem("vcp_theme_mode");
-                var theme = savedTheme === "light" ? "light" : "dark";
-                document.documentElement.setAttribute("data-theme", theme);
+            function hexLuminance(hex) {
+                if (!hex || typeof hex !== "string") return null;
+                var m = hex.trim().replace(/^#/, "");
+                if (m.length === 3) m = m[0] + m[0] + m[1] + m[1] + m[2] + m[2];
+                if (!/^[0-9a-fA-F]{6}$/.test(m)) return null;
+                var r = parseInt(m.slice(0, 2), 16) / 255;
+                var g = parseInt(m.slice(2, 4), 16) / 255;
+                var b = parseInt(m.slice(4, 6), 16) / 255;
+                return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            }
+            function readUrlParam(name) {
+                try {
+                    var rawHash = (location.hash || "").replace(/^#/, "");
+                    if (rawHash) {
+                        var hp = new URLSearchParams(rawHash);
+                        if (hp.has(name)) return hp.get(name);
+                    }
+                    var rawSearch = (location.search || "").replace(/^\?/, "");
+                    if (rawSearch) {
+                        var sp = new URLSearchParams(rawSearch);
+                        if (sp.has(name)) return sp.get(name);
+                    }
+                } catch (e) {}
+                return null;
+            }
+            function detectTelegramTheme() {
+                try {
+                    var qTheme = readUrlParam("theme");
+                    if (qTheme === "light" || qTheme === "dark") return qTheme;
+                    var rawTp = readUrlParam("tgWebAppThemeParams");
+                    if (rawTp) {
+                        var parsedTp = JSON.parse(rawTp);
+                        var lumHash = hexLuminance(parsedTp && (parsedTp.bg_color || parsedTp.secondary_bg_color));
+                        if (lumHash !== null) return lumHash > 0.5 ? "light" : "dark";
+                    }
+                    var tg = window.Telegram && window.Telegram.WebApp;
+                    if (tg) {
+                        var tp = tg.themeParams || {};
+                        var lum = hexLuminance(tp.bg_color || tp.secondary_bg_color);
+                        if (lum !== null) return lum > 0.5 ? "light" : "dark";
+                        var hasTgContext = Boolean(tg.initData) || Boolean(readUrlParam("tgWebAppData")) || Object.keys(tp).length > 0;
+                        if (hasTgContext && (tg.colorScheme === "light" || tg.colorScheme === "dark")) {
+                            return tg.colorScheme;
+                        }
+                    }
+                } catch (e) {}
+                return null;
+            }
+            function detectTelegramLang() {
+                try {
+                    var qLang = readUrlParam("lang");
+                    if (qLang === "en" || qLang === "my") return qLang;
+                    var tg = window.Telegram && window.Telegram.WebApp;
+                    var code = tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.language_code;
+                    if (!code) {
+                        var rawInit = (tg && tg.initData) || readUrlParam("tgWebAppData");
+                        if (rawInit) {
+                            var ip = new URLSearchParams(rawInit);
+                            var uStr = ip.get("user");
+                            if (uStr) {
+                                var uObj = JSON.parse(uStr);
+                                code = uObj && uObj.language_code;
+                            }
+                        }
+                    }
+                    if (code && typeof code === "string") {
+                        return code.toLowerCase().indexOf("en") === 0 ? "en" : "my";
+                    }
+                } catch (e) {}
+                return null;
+            }
+            function resolveInitialTheme() {
+                try {
+                    var manual = localStorage.getItem("vcp_theme_manual") === "1";
+                    var stored = localStorage.getItem("vcp_theme_mode");
+                    if (manual && (stored === "light" || stored === "dark")) return stored;
+                    var tgTheme = detectTelegramTheme();
+                    if (tgTheme === "light" || tgTheme === "dark") return tgTheme;
+                    if (stored === "light" || stored === "dark") return stored;
+                } catch (e) {}
+                return "dark";
+            }
+            function resolveInitialLang() {
+                try {
+                    var manual = localStorage.getItem("vcp_lang_manual") === "1";
+                    var stored = localStorage.getItem("studio_lang");
+                    if (manual && (stored === "en" || stored === "my")) return stored;
+                    var tgLang = detectTelegramLang();
+                    if (tgLang === "en" || tgLang === "my") return tgLang;
+                    if (stored === "en" || stored === "my") return stored;
+                } catch (e) {}
+                return "my";
+            }
+            function applyThemeDom(mode) {
+                var resolved = mode === "light" ? "light" : "dark";
+                document.documentElement.setAttribute("data-theme", resolved);
                 document.documentElement.classList.remove("lite");
-                var savedLang = localStorage.getItem("studio_lang");
-                var lang = savedLang === "en" ? "en" : "my";
+                if (document.body) {
+                    document.body.setAttribute("data-theme", resolved);
+                    document.body.classList.toggle("dark-theme", resolved === "dark");
+                    document.body.classList.toggle("light-theme", resolved === "light");
+                    document.body.classList.remove("lite");
+                }
+                return resolved;
+            }
+            window.__vcpDetectTelegramTheme = detectTelegramTheme;
+            window.__vcpDetectTelegramLang = detectTelegramLang;
+            window.__vcpResolveInitialTheme = resolveInitialTheme;
+            window.__vcpResolveInitialLang = resolveInitialLang;
+            window.__vcpApplyThemeDom = applyThemeDom;
+            try {
+                var theme = applyThemeDom(resolveInitialTheme());
+                var lang = resolveInitialLang();
                 document.documentElement.lang = lang;
                 document.documentElement.setAttribute("data-lang", lang);
                 document.addEventListener("DOMContentLoaded", function () {
-                    if (document.body) {
-                        document.body.setAttribute("data-theme", theme);
-                        document.body.classList.toggle("dark-theme", theme === "dark");
-                        document.body.classList.remove("lite");
-                    }
+                    applyThemeDom(window.__vcpResolveInitialTheme ? window.__vcpResolveInitialTheme() : theme);
                 });
             } catch (e) {}
         })();
@@ -254,8 +358,6 @@
             }
         }
     </style>
-    <!-- Telegram WebApp SDK -->
-    <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <link rel="stylesheet" href="/static/css/style.css?v=20261129_admin_r4b">
 </head>
 <body class="dark-theme gate-locked" data-profile-loading="1" data-splash-active="1">
@@ -287,6 +389,7 @@
             </div>
         </div>
     </div>
+    <script>if(window.__vcpApplyThemeDom){window.__vcpApplyThemeDom(document.documentElement.getAttribute("data-theme")||"dark");}if(document.body){var _l=document.documentElement.getAttribute("data-lang")||"my";document.body.classList.toggle("lang-my",_l==="my");document.body.classList.toggle("lang-en",_l==="en");}</script>
     <div id="app" class="app-container">
         
         <!-- ════ TOP LUXURY STUDIO APP BAR ════ -->
@@ -421,7 +524,6 @@
 
                     <!-- Unified Balance Trio (#home-free-card, IDs & period badges preserved 100%) -->
                     <div class="vcp-balance-trio" id="home-free-card">
-                        <span class="card-label vcp-sr-only" data-i18n="home_free_title">🎁 ဒီနေ့ အခမဲ့</span>
                         <button type="button" class="vcp-bal-tile" onclick="switchTab('tab-tts')">
                             <span class="vcp-bal-head">
                                 <svg width="13" height="13" viewBox="0 0 24 24" class="vcp-ico" aria-hidden="true"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"/><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
@@ -745,7 +847,7 @@
                     <div class="sample-chips">
                         <button class="mini-chip" onclick="insertSampleText('မင်္ဂလာပါခင်ဗျာ၊ Voice Clone Pro Studio မှ နွေးထွေးစွာ ကြိုဆိုပါတယ်။')" data-i18n="sample_greeting">💡 မင်္ဂလာပါ</button>
                         <button class="mini-chip" onclick="insertSampleText('ယနေ့ခေတ် AI နည်းပညာတွေဟာ အံ့ဩလောက်အောင် လျင်မြန်စွာ တိုးတက်လာနေပါပြီခင်ဗျာ။')" data-i18n="sample_tech">💡 AI နည်းပညာ</button>
-                        <button class="mini-chip text-danger" onclick="clearVoiceText()" data-i18n="btn_clear_text">🗑️ ရှင်းမည်</button>
+                        <button class="mini-chip" onclick="clearVoiceText()" data-i18n="btn_clear_text">🗑️ ရှင်းမည်</button>
                     </div>
                     <div class="control-row divided mt-2 speed-row">
                         <span class="ctrl-title" data-i18n="speed_label">အမြန်နှုန်း:</span>
@@ -913,7 +1015,7 @@
                     <div class="sample-chips">
                         <button type="button" class="mini-chip" onclick="insertTtsSampleText('မင်္ဂလာပါခင်ဗျာ၊ Voice Clone Pro Studio မှ နွေးထွေးစွာ ကြိုဆိုပါတယ်။')" data-i18n="sample_greeting">💡 မင်္ဂလာပါ</button>
                         <button type="button" class="mini-chip" onclick="insertTtsSampleText('ယနေ့ခေတ် AI နည်းပညာတွေဟာ အံ့ဩလောက်အောင် လျင်မြန်စွာ တိုးတက်လာနေပါပြီခင်ဗျာ။')" data-i18n="sample_tech">💡 AI နည်းပညာ</button>
-                        <button type="button" class="mini-chip text-danger" onclick="clearTtsText()" data-i18n="btn_clear_text">🗑️ ရှင်းမည်</button>
+                        <button type="button" class="mini-chip" onclick="clearTtsText()" data-i18n="btn_clear_text">🗑️ ရှင်းမည်</button>
                     </div>
                     <div class="control-row divided mt-2 speed-row">
                         <span class="ctrl-title" data-i18n="speed_label">အမြန်နှုန်း:</span>
@@ -2328,19 +2430,19 @@
                 </div>
 
                 <!-- ── SCREEN: Overview ─────────────────────────────── -->
-                <div class="adm-screen" id="adm-screen-overview">
+                <div class="adm-screen" id="adm-screen-overview" data-adm-loading="1">
                     <div class="card glass vcp-card" id="monolith-adm-hero">
                         <div class="flex items-start justify-between gap-2">
                             <div>
                                 <div class="text-xs text-muted font-semibold" data-i18n="monolith_hero_today_lbl">ယနေ့ ဝင်ငွေ စုစုပေါင်း</div>
                                 <div class="mt-1">
-                                    <span id="monolith-adm-hero-rev" class="text-2xl font-extrabold tabular">—</span>
+                                    <span id="monolith-adm-hero-rev" class="text-2xl font-extrabold tabular">0 MMK</span>
                                 </div>
-                                <div id="monolith-adm-hero-sub" class="text-xs text-muted mt-0.5 tabular">—</div>
+                                <div id="monolith-adm-hero-sub" class="text-xs text-muted mt-0.5 tabular"></div>
                             </div>
                             <button type="button" class="mini-chip" onclick="openIncomeDetail('today')" data-i18n="monolith_hero_detail_btn">အသေးစိတ်</button>
                         </div>
-                        <div id="monolith-adm-spark-caption" class="text-xs text-muted mt-3 tabular">—</div>
+                        <div id="monolith-adm-spark-caption" class="text-xs text-muted mt-3 tabular"></div>
                         <div id="monolith-adm-spark-bars" class="monolith-spark-grid mt-1"></div>
                     </div>
 

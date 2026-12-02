@@ -153,9 +153,24 @@ async def check_telegram_membership(bot: Bot | None, chat_id: str | int, user_id
 
     Fail closed: if bot is None or chat_id is empty, returns False.
     A missing gate configuration must never silently pass a user.
-    Unknown results (API / network errors) are also False.
+    Unknown results (API / network errors) retry briefly with backoff so
+    transient Bot API hiccups do not lock out real members, then fail closed.
     """
-    return (await probe_telegram_membership(bot, chat_id, user_id)) is True
+    if bot is None or not chat_id:
+        return (await probe_telegram_membership(bot, chat_id, user_id)) is True
+
+    verdict = await probe_telegram_membership(bot, chat_id, user_id)
+    if verdict is not None:
+        return verdict is True
+
+    import asyncio
+
+    for delay in (0.15, 0.35):
+        await asyncio.sleep(delay)
+        verdict = await probe_telegram_membership(bot, chat_id, user_id)
+        if verdict is not None:
+            return verdict is True
+    return False
 
 
 # ── Bot-side periodic membership re-check (join-then-leave hole) ─────────
