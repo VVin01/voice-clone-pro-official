@@ -5082,13 +5082,14 @@ function _monolithRenderPricingSummary(plans) {
         const title = (t(nKey) !== nKey) ? t(nKey) : (p.name || code);
         const safeCode = escapeHtml(code);
         const vdays = p.validity_days ?? 30;
-        const vLabel = vdays === 0 ? _admL("သက်တမ်းမကုန်", "No expiry") : `${vdays} ${_admL("ရက်", "d")}`;
-        return `<button type="button" class="w-full m-well rounded-2xl px-3.5 py-3 flex items-center justify-between gap-2 text-left cursor-pointer" data-monolith-plan="${safeCode}" onclick="openMonolithPricingSheet('${safeCode}')">
-            <div class="min-w-0">
-                <div class="text-xs font-bold truncate">${escapeHtml(title)}</div>
-                <div class="text-xs text-muted tabular mt-0.5">${escapeHtml(code)} · ${escapeHtml(vLabel)}${p.is_active === false ? " · " + escapeHtml(_admL("ပိတ်ထား", "Off")) : ""}</div>
-            </div>
-            <div class="text-xs font-extrabold tabular shrink-0">${escapeHtml(admFmtMmk(p.price_mmk || 0))} ›</div>
+        const vLabel = vdays === 0 ? _admL("သက်တမ်းမကုန်", "∞") : `${vdays}${_admL("ရက်", "d")}`;
+        const offTag = p.is_active === false ? ` · ${_admL("ပိတ်", "Off")}` : "";
+        return `<button type="button" class="monolith-price-row m-well" data-monolith-plan="${safeCode}" onclick="openMonolithPricingSheet('${safeCode}')">
+            <span class="monolith-price-left">
+                <span class="monolith-price-name">${escapeHtml(title)}</span>
+                <span class="monolith-price-meta tabular">${escapeHtml(code)} · ${escapeHtml(vLabel)}${escapeHtml(offTag)}</span>
+            </span>
+            <span class="monolith-price-right tabular">${escapeHtml(admFmtMmk(p.price_mmk || 0))} <span class="monolith-price-chev" aria-hidden="true">›</span></span>
         </button>`;
     }).join("");
 }

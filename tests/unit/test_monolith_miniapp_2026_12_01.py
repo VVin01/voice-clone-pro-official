@@ -114,11 +114,11 @@ async def test_monolith_nine_user_views_and_served_css_link():
         assert label in nav_html, f"Missing bottom nav label: {label}"
 
     vip_html = html.split('<section id="tab-vip"', 1)[1].split("</section>", 1)[0]
-    assert "KBZPay · Wave" in vip_html
+    assert "KBZPay · Wave" not in vip_html
     for label in ("အစုံလိုက်", "အသံတု", "ဗီဒီယို"):
         assert label in vip_html, f"Missing Buy category label: {label}"
 
-    assert 'class="header-more-item monolith-demo-only-hidden" id="btn-theme-toggle"' in html
+    assert 'class="header-more-item" id="btn-theme-toggle"' in html
     assert 'class="header-more-item monolith-demo-only-hidden" id="btn-lite-toggle"' in html
 
     for asset in (INDEX_HTML, APP_JS, ADMIN_JS, I18N_JS):
