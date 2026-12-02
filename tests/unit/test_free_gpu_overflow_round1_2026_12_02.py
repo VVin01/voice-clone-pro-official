@@ -538,7 +538,10 @@ async def test_trigger_b_does_not_promote_when_solvent_token_exists(r1_db, monke
 
         await worker_mod.process_single_job(session, j, bot=None)
         refreshed = await session.get(Job, "job_trig_b_solv")
-        assert refreshed.status == JobStatus.FAILED.value
+        assert refreshed.status == JobStatus.WAITING_CHOICE.value
+        parsed = vc_mod.parse_choice_state(refreshed.voice_choice_state)
+        assert free_gpu_mod.is_free_gpu_queued(parsed) is False
+        assert parsed["park_reason"] == vc_mod.PARK_REASON_CONGESTION
 
 
 @pytest.mark.asyncio

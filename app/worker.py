@@ -2211,6 +2211,7 @@ async def process_single_job(
                         reference_seconds = 0.0
 
                 from app.services.voxcpm_engine import (
+                    _quota_failure_kind as _vx_quota_failure_kind,
                     is_voxcpm_capacity_or_congestion_error,
                     is_voxcpm_free_congestion_error,
                 )
@@ -2760,9 +2761,17 @@ async def process_single_job(
                                         await session.commit()
                             _free_q_refs = int(getattr(engine_inst, "quota_refusals", 0) or 0)
                             _free_sp_tos = dict(getattr(engine_inst, "space_timeouts", None) or {})
-                            _free_reason_tag = (
-                                "mixed_congestion" if _free_q_refs > 0 else "space_timeout"
+                            _free_saw_quota = (
+                                _free_q_refs > 0
+                                or isinstance(e_vox, VoxCPMQuotaExhaustedError)
+                                or (_vx_quota_failure_kind(str(e_vox).lower()) is not None)
                             )
+                            if _free_saw_quota and _free_sp_tos:
+                                _free_reason_tag = "mixed_congestion"
+                            elif _free_saw_quota:
+                                _free_reason_tag = "space_quota_congestion"
+                            else:
+                                _free_reason_tag = "space_timeout"
                             logger.info(
                                 "dp_park_event action=parked tier=free kind=clone job=%s user=%s reason=%s done_units=%d total_units=%d needed_gpu_s=%.1f space_timeouts=%s quota_refusals=%d repark=%s",
                                 job.id,
@@ -2929,23 +2938,30 @@ async def process_single_job(
                                 await refund_job_seconds(session, job.user_id, str(job.id))
                         mb = await get_minute_balance(session, job.user_id)
                         bal_label = _format_free_balance_label(mb.clone_spendable_seconds)
-                        eta_label = _vc.quota_reset_estimate_label(needed_gpu_s=_rem_needed_gpu_s)
-                        quota_msg = t(
-                            "worker_error_quota_exhausted",
-                            lang,
-                            eta=eta_label,
-                            bal=bal_label,
-                        )
-                        job.status = JobStatus.FAILED.value
-                        job.error_message = quota_msg
-                        job.finished_at = utc_now()
-                        await session.commit()
-                        await safe_edit_status(bot, target_chat_id, target_msg_id, quota_msg)
                         _ff_reason = (
                             "free_park_cap"
                             if _is_free_cong
                             else "quota_exhausted"
                         )
+                        if _is_free_cong:
+                            quota_msg = t(
+                                "worker_error_free_park_cap",
+                                lang,
+                                bal=bal_label,
+                            )
+                        else:
+                            eta_label = _vc.quota_reset_estimate_label(needed_gpu_s=_rem_needed_gpu_s)
+                            quota_msg = t(
+                                "worker_error_quota_exhausted",
+                                lang,
+                                eta=eta_label,
+                                bal=bal_label,
+                            )
+                        job.status = JobStatus.FAILED.value
+                        job.error_message = quota_msg
+                        job.finished_at = utc_now()
+                        await session.commit()
+                        await safe_edit_status(bot, target_chat_id, target_msg_id, quota_msg)
                         logger.info(
                             "Free voice job %s failed-fast on quota/congestion (reason=%s, 0s deducted): %s",
                             job.id,

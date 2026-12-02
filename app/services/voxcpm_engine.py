@@ -124,6 +124,7 @@ MAX_ATTEMPTS_PER_SPACE = 4
 # HF Pool Phase 1 (Part 2 #3): bounded retry ladder for pinned VoxCPM2 spaces.
 MAX_PINNED_SPACE_TOKENS = 6
 MAX_REPIN_SPACE_TOKENS = 3
+MAX_PINNED_QUOTA_REFUSALS = 3
 # Part C2 & C3 (2026-11-26): per-attempt wall-clock cap (~45 s) and tier failover budgets
 # (Paid raised to 240 s; Free stays at 120 s).
 PAIR_ATTEMPT_TIMEOUT_CAP_SECONDS = 45.0
@@ -442,20 +443,54 @@ def is_voxcpm_capacity_or_congestion_error(exc: BaseException | None) -> bool:
     return False
 
 
+def _ledger_proves_solvent_capacity(
+    engine: Any = None,
+    *,
+    gate_s: Optional[float] = None,
+) -> bool:
+    """True iff the shared pool ledger is seeded (`metrics.seeded == True`) AND proves
+    at least one solvent, non-cooling, uncapped token at `max(45.0, gate_s)` (and within
+    `engine.hf_tokens` when those tokens are tracked in the seeded ledger).
+
+    Unseeded ledgers (`tokens` empty) count as "no solvent proof" (`False`) so quota-only
+    refusals fail fast unless the ledger positively demonstrates healthy pool capacity.
+    """
+    try:
+        from app.services import hf_pool_ledger as _hf_ledger
+
+        now = time.time()
+        st = _hf_ledger.load_pool_state(now_ts=now)
+        tokens_map = st.get("tokens") if isinstance(st, Mapping) else None
+        if not tokens_map:
+            return False
+        eff_gate = max(45.0, float(gate_s or 45.0))
+        if not _hf_ledger.has_solvent_token_at_gate(eff_gate, state=st, now_ts=now):
+            return False
+        if engine is not None:
+            eng_tokens = [t for t in (getattr(engine, "hf_tokens", None) or []) if t]
+            if eng_tokens and any(
+                _hf_ledger.lookup_token_entry(st, tok)[1] is not None for tok in eng_tokens
+            ):
+                return bool(has_solvent_voxcpm_tokens(engine, gate_s=eff_gate))
+        return True
+    except Exception:
+        return False
+
+
 def is_voxcpm_free_congestion_error(
     exc: BaseException | None,
     engine: Any = None,
     *,
     req_gate_s: Optional[float] = None,
 ) -> bool:
-    """True when a Free-tier synthesis failure is transient Space/queue congestion
-    eligible for `WAITING_CHOICE` parking (3-part rule):
-    1. Not `VoxCPMQuotaExhaustedError` anywhere in the exception chain.
-    2. Timeout / queue-full / failover-budget marker present in the chain or `engine.space_timeouts`.
-    3. If `quota_refusals > 0` (or mixed quota+timeout error), at least one solvent uncapped
-       token at the next unit's door (`max(45.0, req_gate_s)`) must still exist.
+    """True when a Free-tier synthesis failure is transient Space/queue/account-quota
+    congestion eligible for `WAITING_CHOICE` parking:
+    1. Pure timeout / queue-full / failover-budget cut (no quota markers): True.
+    2. Space/account ZeroGPU quota refusal (`VoxCPMQuotaExhaustedError`, 402,
+       `exceeded your free ZeroGPU quota`, `ZeroGPU runs limit`, or mixed quota+timeout):
+       True iff the seeded pool ledger proves solvent capacity at `max(45.0, req_gate_s)`.
     """
-    if exc is None or isinstance(exc, VoxCPMQuotaExhaustedError):
+    if exc is None:
         return False
 
     has_timeout_marker = bool(getattr(engine, "space_timeouts", None))
@@ -465,11 +500,11 @@ def is_voxcpm_free_congestion_error(
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
         if isinstance(cur, VoxCPMQuotaExhaustedError):
-            return False
-        if isinstance(cur, TimeoutError):
+            saw_quota_marker = True
+        elif isinstance(cur, TimeoutError):
             has_timeout_marker = True
         low = str(cur).lower()
-        if _quota_failure_kind(low) is not None:
+        if _quota_failure_kind(low) is not None or "quota exhausted" in low:
             saw_quota_marker = True
         if (
             "timed out" in low
@@ -481,19 +516,12 @@ def is_voxcpm_free_congestion_error(
             has_timeout_marker = True
         cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
 
-    if not has_timeout_marker:
+    if not has_timeout_marker and not saw_quota_marker:
         return False
 
     if saw_quota_marker:
         eff_gate = max(45.0, float(req_gate_s or 45.0))
-        if engine is not None and (getattr(engine, "hf_tokens", None) or get_available_hf_tokens()):
-            return bool(has_solvent_voxcpm_tokens(engine, gate_s=eff_gate))
-        try:
-            from app.services import hf_pool_ledger as _hf_ledger
-
-            return bool(_hf_ledger.has_solvent_token_at_gate(eff_gate))
-        except Exception:
-            return False
+        return _ledger_proves_solvent_capacity(engine, gate_s=eff_gate)
 
     return True
 
@@ -605,6 +633,7 @@ class JobQuotaMemory:
         self._lock = threading.Lock()
         self._gate_pairs: set[tuple[str, str]] = set()
         self._dead_tokens: set[str] = set()
+        self._quota_dead_spaces: set[str] = set()
         self._refused_gates: dict[str, float] = {}
         self._space_timeouts: dict[str, int] = {}
         self._quota_refusals: int = 0
@@ -641,6 +670,18 @@ class JobQuotaMemory:
     def record_dead_token(self, token: Optional[str]) -> None:
         with self._lock:
             self._dead_tokens.add(_job_token_key(token))
+
+    def space_quota_dead(self, space_name: Optional[str]) -> bool:
+        if not space_name:
+            return False
+        with self._lock:
+            return str(space_name).strip() in self._quota_dead_spaces
+
+    def record_quota_dead_space(self, space_name: Optional[str]) -> None:
+        sp = str(space_name or "").strip()
+        if sp:
+            with self._lock:
+                self._quota_dead_spaces.add(sp)
 
     def record_refused_gate(
         self, token: Optional[str], gate_s: float, *, left_s: Optional[float] = None
@@ -2102,7 +2143,7 @@ class VoxCPMEngine:
                 walk_adm_gate = float(_hf_ledger.DEFAULT_SPACE_GATE_S)
             self.job_memory.record_adm_gate(walk_adm_gate)
 
-        def _solvent_tokens_for_space(sp: str) -> tuple[List[Optional[str]], int]:
+        def _solvent_tokens_for_space(sp: str, *, record_telemetry: bool = True) -> tuple[List[Optional[str]], int]:
             """Return Best-Fit ordered solvent tokens for `sp` plus count of sub-gate/ceiling tokens skipped."""
             known_door_s = _known_door_for_space(sp)
             ceil_door_s = (
@@ -2120,7 +2161,7 @@ class VoxCPMEngine:
                         self.job_memory is not None
                         and self.job_memory.token_refusal_capped(tok, ceil_door_s)
                     ):
-                        if tok not in walk_ceiling_skipped:
+                        if record_telemetry and tok not in walk_ceiling_skipped:
                             walk_ceiling_skipped.add(tok)
                             if self.job_memory is not None:
                                 self.job_memory.record_ceiling_skip(1)
@@ -2129,7 +2170,7 @@ class VoxCPMEngine:
                     bal = VoxCPMEngine._known_token_balance(tok, ledger_state=ledger_state)
                     if bal is not None:
                         if known_door_s is not None and bal < known_door_s:
-                            if self.job_memory is not None:
+                            if record_telemetry and self.job_memory is not None:
                                 self.job_memory.record_sub_gate_skip(1)
                             sub_gate_skipped += 1
                             continue
@@ -2203,10 +2244,14 @@ class VoxCPMEngine:
         def _is_space_cooling_now(sp: str) -> bool:
             return _hf_ledger.is_space_cooling(sp, state=ledger_state)
 
+        def _is_space_quota_dead_in_job(sp: str) -> bool:
+            return bool(self.job_memory is not None and self.job_memory.space_quota_dead(sp))
+
         is_pinned_walk = False
         repin_candidate: Optional[str] = None
         pairs: List[Tuple[str, Optional[str]]] = []
         pair_rounds: List[int] = []
+        pair_only_if_pin_quota_dead: List[bool] = []
         last_resort_pairs: List[Tuple[str, Optional[str]]] = []
         sub_gate_filtered_total = 0
 
@@ -2222,6 +2267,13 @@ class VoxCPMEngine:
             alt_ordered: List[Optional[str]] = []
             if (not self.space_pin.repin_used) or pin_is_cooling:
                 healthy_alt = next(
+                    (
+                        sp
+                        for sp in candidate_spaces
+                        if sp != cur_pin and not _is_space_cooling_now(sp) and not _is_space_quota_dead_in_job(sp)
+                    ),
+                    None,
+                ) or next(
                     (sp for sp in candidate_spaces if sp != cur_pin and not _is_space_cooling_now(sp)),
                     None,
                 )
@@ -2232,6 +2284,7 @@ class VoxCPMEngine:
                     alt_ordered = _best_then_max_order(alt_best_toks)
                     repin_candidate = alt_space
 
+            protected_pin_head: set[Optional[str]] = set()
             if not pin_is_cooling:
                 # Part P3.1 & P3.3: build `repin_candidate` tokens EXCLUDING tokens queued on `cur_pin`
                 # (disjoint sets whenever >=2 solvent tokens exist) while keeping `[best0, best1, max0, ...]`
@@ -2251,14 +2304,17 @@ class VoxCPMEngine:
 
                 alt_set = set(alt_queue) if len(pin_ordered) >= 2 else set()
                 pin_queue = [t for t in pin_ordered if t not in alt_set]
+                protected_pin_head = set(pin_queue[:MAX_PINNED_QUOTA_REFUSALS])
                 for r_idx, tok in enumerate(pin_queue):
                     pairs.append((cur_pin, tok))
                     pair_rounds.append(r_idx)
+                    pair_only_if_pin_quota_dead.append(False)
                 if alt_space is not None:
                     if not _is_space_cooling_now(alt_space):
                         for r_idx, tok in enumerate(alt_queue):
                             pairs.append((alt_space, tok))
                             pair_rounds.append(r_idx)
+                            pair_only_if_pin_quota_dead.append(False)
                     else:
                         lr_tok = next(
                             (t for t in alt_ordered if t not in set(pin_queue)),
@@ -2268,6 +2324,7 @@ class VoxCPMEngine:
                             last_resort_pairs.append((alt_space, lr_tok))
             else:
                 pin_lr = pin_ordered[:1]
+                protected_pin_head = set(pin_lr)
                 for tok in pin_lr:
                     last_resort_pairs.append((cur_pin, tok))
                 if alt_space is not None:
@@ -2277,6 +2334,7 @@ class VoxCPMEngine:
                         for r_idx, tok in enumerate(chosen_alt[:MAX_PINNED_SPACE_TOKENS]):
                             pairs.append((alt_space, tok))
                             pair_rounds.append(r_idx)
+                            pair_only_if_pin_quota_dead.append(False)
                     else:
                         lr_tok = next(
                             (t for t in alt_ordered if t not in set(pin_lr)),
@@ -2284,8 +2342,47 @@ class VoxCPMEngine:
                         )
                         if lr_tok is not None or (None in alt_ordered):
                             last_resort_pairs.append((alt_space, lr_tok))
+
+            # Pool-Healthy-No-Fail (§3.2): allow disjoint mid-session re-pin across all remaining
+            # healthy Spaces whenever `cur_pin` proves quota-dead (even if `repin_used` is True).
+            quota_repin_spaces = sorted(
+                [sp for sp in candidate_spaces if sp != cur_pin and not _is_space_cooling_now(sp)],
+                key=lambda s_name: 1 if _is_space_quota_dead_in_job(s_name) else 0,
+            )
+            if quota_repin_spaces:
+                already_queued = set(pairs)
+                per_q_space_toks: dict[str, List[Optional[str]]] = {}
+                max_q_len = 0
+                for sp_idx, q_sp in enumerate(quota_repin_spaces):
+                    q_best, _ = _solvent_tokens_for_space(q_sp, record_telemetry=False)
+                    q_ord = _best_then_max_order(q_best)
+                    q_disjoint = (
+                        [t for t in q_ord if t not in protected_pin_head]
+                        if len(ordered_toks) >= 2
+                        else []
+                    )
+                    chosen_q = q_disjoint if q_disjoint else list(q_ord)
+                    if len(chosen_q) > 1 and sp_idx > 0:
+                        off = sp_idx % len(chosen_q)
+                        chosen_q = chosen_q[off:] + chosen_q[:off]
+                    per_q_space_toks[q_sp] = chosen_q
+                    if len(chosen_q) > max_q_len:
+                        max_q_len = len(chosen_q)
+                for r_idx in range(max_q_len):
+                    for q_sp in quota_repin_spaces:
+                        q_toks = per_q_space_toks[q_sp]
+                        if r_idx < len(q_toks):
+                            cand_pair = (q_sp, q_toks[r_idx])
+                            if cand_pair not in already_queued:
+                                already_queued.add(cand_pair)
+                                pairs.append(cand_pair)
+                                pair_rounds.append(r_idx)
+                                pair_only_if_pin_quota_dead.append(True)
         else:
-            healthy_spaces = [sp for sp in candidate_spaces if not _is_space_cooling_now(sp)]
+            healthy_spaces = sorted(
+                [sp for sp in candidate_spaces if not _is_space_cooling_now(sp)],
+                key=lambda s_name: 1 if _is_space_quota_dead_in_job(s_name) else 0,
+            )
             cooling_spaces = [sp for sp in candidate_spaces if _is_space_cooling_now(sp)]
 
             per_space_toks: dict[str, List[Optional[str]]] = {}
@@ -2303,6 +2400,7 @@ class VoxCPMEngine:
                     if round_idx < len(sp_toks):
                         pairs.append((sp, sp_toks[round_idx]))
                         pair_rounds.append(round_idx)
+                        pair_only_if_pin_quota_dead.append(False)
 
             for sp in cooling_spaces:
                 sp_best_toks, skipped_sp = _solvent_tokens_for_space(sp)
@@ -2311,14 +2409,16 @@ class VoxCPMEngine:
                 if sp_toks:
                     last_resort_pairs.append((sp, sp_toks[0]))
 
-        total_pairs = len(pairs) + len(last_resort_pairs) + sub_gate_filtered_total
-        filtered_pairs_with_rounds = [
-            ((sp, tok), r_idx)
-            for (sp, tok), r_idx in zip(pairs, pair_rounds)
+        normal_pairs_count = sum(1 for qd in pair_only_if_pin_quota_dead if not qd)
+        total_pairs = normal_pairs_count + len(last_resort_pairs) + sub_gate_filtered_total
+        filtered_triples = [
+            ((sp, tok), r_idx, qd)
+            for (sp, tok), r_idx, qd in zip(pairs, pair_rounds, pair_only_if_pin_quota_dead)
             if not self._pair_blocked_by_job(sp, tok, _effective_req_gate(sp))
         ]
-        pairs = [pt for pt, _r in filtered_pairs_with_rounds]
-        pair_rounds = [r for _pt, r in filtered_pairs_with_rounds]
+        pairs = [pt for pt, _r, _qd in filtered_triples]
+        pair_rounds = [r for _pt, r, _qd in filtered_triples]
+        pair_only_if_pin_quota_dead = [qd for _pt, _r, qd in filtered_triples]
         last_resort_pairs = [
             (sp, tok) for sp, tok in last_resort_pairs
             if not self._pair_blocked_by_job(sp, tok, _effective_req_gate(sp))
@@ -2330,6 +2430,7 @@ class VoxCPMEngine:
             )
             pairs = list(last_resort_pairs)
             pair_rounds = [0 for _ in pairs]
+            pair_only_if_pin_quota_dead = [False for _ in pairs]
         all_pairs_blocked = (
             (total_pairs > 0 and not pairs)
             or (
@@ -2375,6 +2476,26 @@ class VoxCPMEngine:
         attempt_cap_sec = max(0.05, min(base_timeout_sec, float(PAIR_ATTEMPT_TIMEOUT_CAP_SECONDS)))
 
         space_attempts: dict[str, int] = {}
+        walk_space_quota_refusals: dict[str, int] = {}
+        logged_quota_repin_spaces: set[str] = set()
+        pin_unblocked_count = (
+            sum(
+                1
+                for (sp_p, _t_p), qd_p in zip(pairs, pair_only_if_pin_quota_dead)
+                if sp_p == cur_pin and not qd_p
+            )
+            if (is_pinned_walk and cur_pin)
+            else 0
+        )
+        pin_quota_cap = min(MAX_PINNED_QUOTA_REFUSALS, max(1, pin_unblocked_count))
+        cur_pin_quota_dead = bool(
+            is_pinned_walk
+            and cur_pin
+            and (
+                _is_space_quota_dead_in_job(cur_pin)
+                or (pin_unblocked_count == 0 and not _is_space_cooling_now(cur_pin))
+            )
+        )
         cur_pin_attempts = 0
         pinned_quota_refusals = 0
         pinned_non_quota_failures = 0
@@ -2383,6 +2504,15 @@ class VoxCPMEngine:
         unpinned_max_fit_jumped = False
         free_refusal_sub_budget_cut = False
         for attempt, (space_name, active_token) in enumerate(pairs, 1):
+            only_if_pin_qd = (
+                pair_only_if_pin_quota_dead[attempt - 1]
+                if (attempt - 1) < len(pair_only_if_pin_quota_dead)
+                else False
+            )
+            if only_if_pin_qd and not cur_pin_quota_dead:
+                continue
+            if is_pinned_walk and space_name == cur_pin and cur_pin_quota_dead:
+                continue
             pair_round_idx = pair_rounds[attempt - 1] if (attempt - 1) < len(pair_rounds) else 0
             if time.time() > synth_deadline:
                 deadline_cut = True
@@ -2437,6 +2567,16 @@ class VoxCPMEngine:
             if not is_pinned_walk:
                 if space_attempts.get(space_name, 0) >= MAX_ATTEMPTS_PER_SPACE:
                     continue
+                if walk_space_quota_refusals.get(space_name, 0) >= MAX_PINNED_QUOTA_REFUSALS:
+                    has_fresh_space_ahead = any(
+                        rem_sp != space_name
+                        and walk_space_quota_refusals.get(rem_sp, 0) < MAX_PINNED_QUOTA_REFUSALS
+                        and (not _hf_ledger.is_space_cooling(rem_sp, state=ledger_state))
+                        and (not self._pair_blocked_by_job(rem_sp, rem_tok, _effective_req_gate(rem_sp)))
+                        for rem_sp, rem_tok in pairs[attempt:]
+                    )
+                    if has_fresh_space_ahead:
+                        continue
                 if not unpinned_max_fit_jumped and pair_round_idx >= 2 and walk_quota_refusals >= 2:
                     unpinned_max_fit_jumped = True
                     if self.job_memory is not None:
@@ -2447,7 +2587,7 @@ class VoxCPMEngine:
                     )
             else:
                 if space_name == cur_pin:
-                    # Part P3.1: strict cap applies to non-quota Space errors; fast quota refusals continue on `cur_pin`.
+                    # Part P3.1: strict cap applies to non-quota Space errors; quota refusals cap at `pin_quota_cap`.
                     if pinned_non_quota_failures >= MAX_PINNED_SPACE_TOKENS:
                         continue
                     cur_pin_attempts += 1
@@ -2457,6 +2597,29 @@ class VoxCPMEngine:
                         self._log(
                             f"🚀 VoxCPM 2 Max-Fit jump on pinned Space '{cur_pin}' "
                             f"after {pinned_quota_refusals} Best-Fit quota refusals"
+                        )
+                elif cur_pin_quota_dead:
+                    if space_attempts.get(space_name, 0) >= MAX_ATTEMPTS_PER_SPACE:
+                        continue
+                    if walk_space_quota_refusals.get(space_name, 0) >= MAX_PINNED_QUOTA_REFUSALS:
+                        continue
+                    if walk_space_quota_refusals.get(space_name, 0) >= 1:
+                        has_untried_alt_ahead = any(
+                            rem_sp != cur_pin
+                            and rem_sp != space_name
+                            and space_attempts.get(rem_sp, 0) == 0
+                            and (not _hf_ledger.is_space_cooling(rem_sp, state=ledger_state))
+                            and (not self._pair_blocked_by_job(rem_sp, rem_tok, _effective_req_gate(rem_sp)))
+                            for rem_sp, rem_tok in pairs[attempt:]
+                        )
+                        if has_untried_alt_ahead:
+                            continue
+                    if space_name not in logged_quota_repin_spaces:
+                        logged_quota_repin_spaces.add(space_name)
+                        self.space_pin.repin_used = True
+                        self._log(
+                            f"🔀 VoxCPM 2 quota-dead mid-session disjoint re-pin attempt: "
+                            f"'{cur_pin}' -> '{space_name}'"
                         )
                 elif repin_candidate is not None and space_name == repin_candidate and not self.space_pin.repin_used:
                     self.space_pin.repin_used = True
@@ -2654,7 +2817,9 @@ class VoxCPMEngine:
                     if eff_pin_enabled:
                         if self.space_pin.pin_if_unset(space_name):
                             self._log(f"📌 VoxCPM 2 Space pinned for job: '{space_name}'")
-                        elif repin_candidate is not None and space_name == repin_candidate:
+                        elif (repin_candidate is not None and space_name == repin_candidate) or (
+                            cur_pin_quota_dead and space_name != cur_pin
+                        ):
                             prev_fam = space_endpoint_family(cur_pin or "")
                             new_fam = space_endpoint_family(space_name)
                             self.pinned_space = space_name
@@ -2732,11 +2897,10 @@ class VoxCPMEngine:
                     quota_failures += 1
                     walk_quota_refusals += 1
                     walk_refusal_wall_s += attempt_wall_s
-                    if is_pinned_walk and space_name == cur_pin and attempt_wall_s < 15.0:
+                    sp_q_cnt = walk_space_quota_refusals.get(space_name, 0) + 1
+                    walk_space_quota_refusals[space_name] = sp_q_cnt
+                    if is_pinned_walk and space_name == cur_pin:
                         pinned_quota_refusals += 1
-                    else:
-                        if is_pinned_walk and space_name == cur_pin:
-                            pinned_non_quota_failures += 1
                     if self.job_memory is not None:
                         self.job_memory.record_quota_refusal(
                             attempt_wall_s,
@@ -2746,68 +2910,101 @@ class VoxCPMEngine:
                         )
 
                     _adm = _parse_admission_refusal(str(e_pair))
-                    if _adm is not None:
+                    if _adm is not None and float(_adm[1]) >= float(_adm[0]):
+                        _adm_req, _adm_left = float(_adm[0]), float(_adm[1])
                         if self.job_memory is not None:
-                            self.job_memory.record_observed_door(float(_adm[0]))
-                        drift_box: List[float] = []
-                        adm_st = VoxCPMEngine._record_admission_refusal(
-                            space_name,
-                            active_token,
-                            _adm[0],
-                            _adm[1],
-                            update_space_gate=(not session_mode),
-                            session_mode=session_mode,
-                            session_chars=len(clean_text) if session_mode else None,
-                            error_text=str(e_pair),
-                            drift_out=drift_box,
+                            self.job_memory.record_observed_door(_adm_req)
+                            self.job_memory.record_gate(space_name, active_token)
+                            self.job_memory.record_quota_dead_space(space_name)
+                        walk_space_quota_refusals[space_name] = max(
+                            sp_q_cnt, MAX_PINNED_QUOTA_REFUSALS
                         )
-                        if drift_box and self.job_memory is not None:
-                            self.job_memory.record_refusal_drift_delta(drift_box[0])
-                        if isinstance(adm_st, dict):
-                            ledger_state = adm_st
-                        refused_gate = float(_adm[0])
+                        if is_pinned_walk and space_name == cur_pin and not cur_pin_quota_dead:
+                            cur_pin_quota_dead = True
+                            self._log(
+                                f"🚫 Pinned Space '{cur_pin}' owner/account ZeroGPU quota exhausted "
+                                f"({_adm_req:g}s requested vs. {_adm_left:g}s left); rotating to healthy Space..."
+                            )
+                        else:
+                            self._log(
+                                f"⚠️ Space '{space_name}' owner/account ZeroGPU quota refused "
+                                f"({_adm_req:g}s requested vs. {_adm_left:g}s left); rotating Space..."
+                            )
                     else:
-                        refused_gate = float(req_gate_s)
+                        if _adm is not None:
+                            if self.job_memory is not None:
+                                self.job_memory.record_observed_door(float(_adm[0]))
+                            drift_box: List[float] = []
+                            adm_st = VoxCPMEngine._record_admission_refusal(
+                                space_name,
+                                active_token,
+                                _adm[0],
+                                _adm[1],
+                                update_space_gate=(not session_mode),
+                                session_mode=session_mode,
+                                session_chars=len(clean_text) if session_mode else None,
+                                error_text=str(e_pair),
+                                drift_out=drift_box,
+                            )
+                            if drift_box and self.job_memory is not None:
+                                self.job_memory.record_refusal_drift_delta(drift_box[0])
+                            if isinstance(adm_st, dict):
+                                ledger_state = adm_st
+                            refused_gate = float(_adm[0])
+                        else:
+                            refused_gate = float(req_gate_s)
 
-                    # Part P1.2 & P1.3: record scoped `refused_gate_s` ceiling without hard-zeroing `remaining_s`.
-                    if active_token:
-                        try:
-                            updated_st = _hf_ledger.record_refusal_ceiling(
+                        # Part P1.2 & P1.3: record scoped `refused_gate_s` ceiling without hard-zeroing `remaining_s`.
+                        if active_token:
+                            try:
+                                updated_st = _hf_ledger.record_refusal_ceiling(
+                                    active_token,
+                                    refused_gate,
+                                    mark_generic_taint=(_adm is None),
+                                )
+                                ledger_state = (
+                                    updated_st if isinstance(updated_st, dict) else _hf_ledger.load_pool_state()
+                                )
+                            except Exception:
+                                pass
+
+                        if self.job_memory is not None:
+                            if quota_kind == "gate":
+                                self.job_memory.record_gate(space_name, active_token)
+                            self.job_memory.record_refused_gate(
                                 active_token,
                                 refused_gate,
-                                mark_generic_taint=(_adm is None),
+                                left_s=float(_adm[1]) if _adm is not None else None,
                             )
-                            ledger_state = (
-                                updated_st if isinstance(updated_st, dict) else _hf_ledger.load_pool_state()
-                            )
-                        except Exception:
-                            pass
 
-                    if self.job_memory is not None:
                         if quota_kind == "gate":
-                            self.job_memory.record_gate(space_name, active_token)
-                        self.job_memory.record_refused_gate(
-                            active_token,
-                            refused_gate,
-                            left_s=float(_adm[1]) if _adm is not None else None,
-                        )
+                            self._log(
+                                f"⚠️ Token {tok_masked} refused at '{space_name}' admission gate "
+                                f"(ceiling<{refused_gate:g}s for 1h); rotating..."
+                            )
+                        else:
+                            if refused_gate <= 65.0 and "maximum allowed" not in err_lower:
+                                if self.job_memory is not None:
+                                    self.job_memory.record_dead_token(active_token)
+                                if active_token:
+                                    self._token_cooldowns[active_token] = time.time() + 1800
+                                    self._schedule_cooldown_persist()
+                            self._log(
+                                f"⚠️ Token {tok_masked} hit ZeroGPU quota/runs limit on '{space_name}' "
+                                f"(ceiling<{refused_gate:g}s for 1h); rotating..."
+                            )
 
-                    if quota_kind == "gate":
-                        self._log(
-                            f"⚠️ Token {tok_masked} refused at '{space_name}' admission gate "
-                            f"(ceiling<{refused_gate:g}s for 1h); rotating..."
-                        )
-                    else:
-                        if refused_gate <= 65.0 and "maximum allowed" not in err_lower:
-                            if self.job_memory is not None:
-                                self.job_memory.record_dead_token(active_token)
-                            if active_token:
-                                self._token_cooldowns[active_token] = time.time() + 1800
-                                self._schedule_cooldown_persist()
-                        self._log(
-                            f"⚠️ Token {tok_masked} hit ZeroGPU quota/runs limit on '{space_name}' "
-                            f"(ceiling<{refused_gate:g}s for 1h); rotating..."
-                        )
+                        if is_pinned_walk and space_name == cur_pin and not cur_pin_quota_dead:
+                            if pinned_quota_refusals >= pin_quota_cap:
+                                cur_pin_quota_dead = True
+                                if self.job_memory is not None:
+                                    self.job_memory.record_quota_dead_space(cur_pin)
+                                self._log(
+                                    f"🚫 Pinned Space '{cur_pin}' hit {pinned_quota_refusals} quota refusals; "
+                                    f"allowing disjoint mid-session re-pin..."
+                                )
+                        elif sp_q_cnt >= MAX_PINNED_QUOTA_REFUSALS and self.job_memory is not None:
+                            self.job_memory.record_quota_dead_space(space_name)
 
                     if _tier_norm != "paid" and (
                         walk_quota_refusals >= FREE_WALK_MAX_QUOTA_REFUSALS
@@ -2930,6 +3127,10 @@ class VoxCPMEngine:
                 self._log(f"⚠️ VoxCPM 2 Pair ({space_name}, {tok_masked}) failed: {_format_pair_error(e_pair)}")
                 time.sleep(0.5)
 
+        if is_pinned_walk and cur_pin_quota_dead and cur_pin and self.pinned_space == cur_pin:
+            self.pinned_space = None
+            self.space_pin.repin_used = False
+
         # Fallback to the Edge-TTS studio persona engine — ONLY when allow_fallback=True
         # (never allowed on VoxCPM clone jobs — Part 2).
         if not allow_fallback:
@@ -2988,4 +3189,4 @@ class VoxCPMEngine:
         )
 
 
-__all__ = ["VoxCPMEngine", "DEFAULT_VOXCPM_SPACE", "DEFAULT_BURMESE_CONTROL", "DEFAULT_CLONE_FIDELITY_CONTROL", "get_available_hf_tokens", "space_supports_clone", "is_voxcpm_v1_space", "is_cpu_demo_space", "master_voxcpm_audio", "space_api_endpoints", "space_endpoint_family", "SPACE_API_ENDPOINTS", "MAX_ATTEMPTS_PER_SPACE", "MAX_PINNED_SPACE_TOKENS", "MAX_REPIN_SPACE_TOKENS", "PAIR_ATTEMPT_TIMEOUT_CAP_SECONDS", "SEGMENT_BUDGET_FREE_SECONDS", "SEGMENT_BUDGET_PAID_SECONDS", "TOKEN_BALANCE_BUCKET_SECONDS", "FREE_WALK_MAX_QUOTA_REFUSALS", "FREE_WALK_MAX_REFUSAL_WALL_S", "EXPIRING_RESET_HORIZON_SECONDS", "TRANSIENT_RETRY_BACKOFF_SECONDS", "is_hf_expiring_quota_first_enabled", "is_voxcpm_capacity_or_congestion_error", "is_voxcpm_free_congestion_error", "has_solvent_voxcpm_tokens", "PRESET_MAP_YEYEE", "DEFAULT_VOXCPM_SPACES", "JobQuotaMemory", "JobSpacePin", "VoxCPMQuotaExhaustedError", "_resolve_result_path", "_resolve_result_and_gpu_seconds"]
+__all__ = ["VoxCPMEngine", "DEFAULT_VOXCPM_SPACE", "DEFAULT_BURMESE_CONTROL", "DEFAULT_CLONE_FIDELITY_CONTROL", "get_available_hf_tokens", "space_supports_clone", "is_voxcpm_v1_space", "is_cpu_demo_space", "master_voxcpm_audio", "space_api_endpoints", "space_endpoint_family", "SPACE_API_ENDPOINTS", "MAX_ATTEMPTS_PER_SPACE", "MAX_PINNED_SPACE_TOKENS", "MAX_REPIN_SPACE_TOKENS", "MAX_PINNED_QUOTA_REFUSALS", "PAIR_ATTEMPT_TIMEOUT_CAP_SECONDS", "SEGMENT_BUDGET_FREE_SECONDS", "SEGMENT_BUDGET_PAID_SECONDS", "TOKEN_BALANCE_BUCKET_SECONDS", "FREE_WALK_MAX_QUOTA_REFUSALS", "FREE_WALK_MAX_REFUSAL_WALL_S", "EXPIRING_RESET_HORIZON_SECONDS", "TRANSIENT_RETRY_BACKOFF_SECONDS", "is_hf_expiring_quota_first_enabled", "is_voxcpm_capacity_or_congestion_error", "is_voxcpm_free_congestion_error", "has_solvent_voxcpm_tokens", "PRESET_MAP_YEYEE", "DEFAULT_VOXCPM_SPACES", "JobQuotaMemory", "JobSpacePin", "VoxCPMQuotaExhaustedError", "_resolve_result_path", "_resolve_result_and_gpu_seconds"]
