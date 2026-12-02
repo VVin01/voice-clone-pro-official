@@ -2345,6 +2345,9 @@ async def process_single_job(
                         _hf_ledger.release_in_flight_gpu(str(job.id))
                         _hf_in_flight_acquired = False
                     if _use_gpu_route:
+                        from app.services import free_gpu_overflow as _free_gpu_paid_ts
+
+                        _free_gpu_paid_ts.record_paid_gpu_finished_ts()
                         _done_sl = int(getattr(engine_inst, "gpu_slices_completed", 0) or 0)
                         _calls_sl = int(getattr(engine_inst, "gpu_slice_calls_made", 0) or 0)
                         _rep_s = float(getattr(engine_inst, "gpu_reported_s_total", 0.0) or 0.0)
@@ -2773,6 +2776,147 @@ async def process_single_job(
                                 _dp_repark,
                             )
                             return False
+
+                        # Trigger B (Free Clone GPU Batch Overflow, 2026-12-02): runtime
+                        # VoxCPMQuotaExhaustedError with zero solvent tokens promotes into
+                        # WAITING_CHOICE gpu_overflow queue instead of failing fast — copying
+                        # temp -> dp_refs and setting parked=True so artifacts survive.
+                        from app.services import free_gpu_overflow as _free_gpu
+
+                        if (
+                            isinstance(e_vox, VoxCPMQuotaExhaustedError)
+                            and _free_gpu.free_gpu_overflow_enabled()
+                        ):
+                            _pool_snap_b = _hf_ledger.load_pool_state(force=True)
+                            try:
+                                _has_solvent_b = bool(
+                                    _hf_ledger.has_solvent_token_at_gate(
+                                        _next_door_s, state=_pool_snap_b
+                                    )
+                                )
+                            except TypeError:
+                                _has_solvent_b = bool(
+                                    _hf_ledger.has_solvent_token_at_gate(_next_door_s)
+                                )
+                            if not _has_solvent_b:
+                                _now_b = time.time()
+                                _dec_b = _free_gpu.check_promotion_guards(
+                                    int(job.user_id),
+                                    getattr(job, "input_text", None),
+                                    now=_now_b,
+                                )
+                                if _dec_b.allowed:
+                                    _dp_repark_b = bool(
+                                        _dp_choice_state
+                                        and _dp_choice_state.get("prompt_message_id")
+                                    )
+                                    _src_path_b = getattr(job, "source_audio_path", None)
+                                    if (
+                                        _src_path_b
+                                        and Path(_src_path_b).is_file()
+                                        and "temp" in str(_src_path_b)
+                                    ):
+                                        _dp_ref_dir_b = settings.storage_root / "dp_refs"
+                                        _dp_ref_dir_b.mkdir(parents=True, exist_ok=True)
+                                        _dp_ref_copy_b = (
+                                            _dp_ref_dir_b
+                                            / f"{job.id}{Path(_src_path_b).suffix or '.wav'}"
+                                        )
+                                        shutil.copy2(_src_path_b, _dp_ref_copy_b)
+                                        job.source_audio_path = str(_dp_ref_copy_b)
+
+                                    if _dp_choice_state is not None:
+                                        _dp_state_b = dict(_dp_choice_state)
+                                        if not float(_dp_state_b.get("first_parked_at") or 0.0):
+                                            _dp_state_b["first_parked_at"] = float(
+                                                _dp_choice_state.get("parked_at") or _now_b
+                                            )
+                                        _dp_state_b["parked_at"] = _now_b
+                                        _dp_state_b.pop("resumed_at", None)
+                                        _dp_state_b["completed_units"] = _done_u
+                                        _dp_state_b["total_units"] = _tot_u
+                                        _dp_state_b["needed_gpu_s"] = _rem_gpu_s
+                                        _dp_state_b["pinned_space"] = (
+                                            str(_pinned_sp) if _pinned_sp else None
+                                        )
+                                        _dp_state_b["worker_host"] = _vc.current_worker_host()
+                                        _dp_state_b["tier"] = _vc.TIER_FREE
+                                        _dp_state_b["park_reason"] = "quota_exhausted"
+                                        _dp_state_b["next_door_s"] = round(_next_door_s, 2)
+                                    else:
+                                        _dp_state_b = _vc.new_choice_state(
+                                            _vc.KIND_CLONE,
+                                            completed_units=_done_u,
+                                            total_units=_tot_u,
+                                            needed_gpu_s=_rem_gpu_s,
+                                            pinned_space=_pinned_sp,
+                                            worker_host=_vc.current_worker_host(),
+                                            tier=_vc.TIER_FREE,
+                                            park_reason="quota_exhausted",
+                                            next_door_s=_next_door_s,
+                                        )
+                                    _dp_state_b["gpu_overflow"] = _free_gpu.build_gpu_overflow_meta(
+                                        _free_gpu.TRIGGER_RUNTIME_QUOTA,
+                                        now=_now_b,
+                                    )
+                                    job.status = JobStatus.WAITING_CHOICE.value
+                                    job.voice_choice_state = _vc.dump_choice_state(_dp_state_b)
+                                    await session.commit()
+                                    parked = True
+                                    _free_gpu.record_free_gpu_promotion(
+                                        int(job.user_id),
+                                        getattr(job, "input_text", None),
+                                        job_id=str(job.id),
+                                        now=_now_b,
+                                    )
+                                    if bot is not None:
+                                        if _dp_repark_b:
+                                            await _vc.refresh_choice_prompt(
+                                                bot,
+                                                chat_id=_dp_state_b.get("prompt_chat_id")
+                                                or target_chat_id,
+                                                message_id=_dp_state_b.get("prompt_message_id"),
+                                                job_id=str(job.id),
+                                                kind=_vc.KIND_CLONE,
+                                                lang=lang,
+                                                state=_dp_state_b,
+                                            )
+                                        else:
+                                            _dp_mid_b = await _vc.deliver_choice_prompt(
+                                                bot,
+                                                chat_id=target_chat_id,
+                                                message_id=target_msg_id,
+                                                job_id=str(job.id),
+                                                kind=_vc.KIND_CLONE,
+                                                lang=lang,
+                                                state=_dp_state_b,
+                                            )
+                                            if _dp_mid_b:
+                                                _dp_state_b["prompt_chat_id"] = target_chat_id
+                                                _dp_state_b["prompt_message_id"] = _dp_mid_b
+                                                job.voice_choice_state = _vc.dump_choice_state(
+                                                    _dp_state_b
+                                                )
+                                                await session.commit()
+                                    logger.info(
+                                        "free_gpu_event action=promoted trigger=%s job=%s user=%s done_units=%d total_units=%d",
+                                        _free_gpu.TRIGGER_RUNTIME_QUOTA,
+                                        job.id,
+                                        job.user_id,
+                                        _done_u,
+                                        _tot_u,
+                                    )
+                                    return False
+                                else:
+                                    if _dec_b.reason in ("per_user", "dedup_user_24h", "dedup_sybil"):
+                                        _free_gpu.record_free_block_reason(_dec_b.reason, now=_now_b)
+                                    logger.info(
+                                        "free_gpu_event action=skipped_guard trigger=%s reason=%s job=%s user=%s",
+                                        _free_gpu.TRIGGER_RUNTIME_QUOTA,
+                                        _dec_b.reason,
+                                        job.id,
+                                        job.user_id,
+                                    )
 
                         # Free + quota exhaustion (or global Free park cap full) -> fail-fast + instant restore
                         # (0 s deducted, never fall back to Edge/persona).

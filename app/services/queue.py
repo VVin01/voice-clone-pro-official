@@ -564,7 +564,7 @@ def is_job_gpu_routed(job: Job) -> bool:
 
 
 async def count_active_voxcpm_jobs(session: AsyncSession) -> int:
-    """Count currently `RUNNING` HF-pool VoxCPM jobs (excludes `route='gpu'` rows)."""
+    """Count currently `RUNNING` HF-pool VoxCPM jobs (excludes paid & free-batch GPU rows)."""
     from sqlalchemy.orm import defer
 
     running_rows = (
@@ -581,12 +581,18 @@ async def count_active_voxcpm_jobs(session: AsyncSession) -> int:
     return sum(
         1
         for row in running_rows
-        if is_job_voxcpm_bound(row) and not is_job_gpu_routed(row)
+        if is_job_voxcpm_bound(row)
+        and not is_job_gpu_routed(row)
+        and not _gpu_mod.is_free_batch_gpu_route(getattr(row, "gpu_route_state", None))
     )
 
 
 async def count_active_gpu_jobs(session: AsyncSession) -> int:
-    """Count currently `RUNNING` standalone voice-clone jobs routed to RunPod GPU."""
+    """Count currently `RUNNING` PAID standalone voice-clone jobs routed to RunPod GPU.
+
+    Excludes Free GPU batch overflow rows (`lane='free_batch'`) so free overflow
+    never consumes a paid GPU concurrency slot.
+    """
     if not _gpu_mod.gpu_tier_enabled():
         return 0
     from sqlalchemy.orm import defer
@@ -602,7 +608,39 @@ async def count_active_gpu_jobs(session: AsyncSession) -> int:
             .where(Job.status == JobStatus.RUNNING.value)
         )
     ).scalars().all()
-    return sum(1 for row in running_rows if is_job_gpu_routed(row))
+    return sum(
+        1
+        for row in running_rows
+        if is_job_gpu_routed(row)
+        and not _gpu_mod.is_free_batch_gpu_route(getattr(row, "gpu_route_state", None))
+    )
+
+
+async def count_active_paid_gpu_jobs(session: AsyncSession) -> int:
+    """Alias for `count_active_gpu_jobs` (explicit paid-GPU clarity for free-batch guards)."""
+    return await count_active_gpu_jobs(session)
+
+
+async def count_active_free_gpu_jobs(session: AsyncSession) -> int:
+    """Count currently `RUNNING` Free GPU batch overflow jobs."""
+    from sqlalchemy.orm import defer
+
+    running_rows = (
+        await session.execute(
+            select(Job)
+            .options(
+                defer(Job.input_text),
+                defer(Job.final_script),
+                defer(Job.recap_config),
+            )
+            .where(Job.status == JobStatus.RUNNING.value)
+        )
+    ).scalars().all()
+    return sum(
+        1
+        for row in running_rows
+        if _gpu_mod.is_free_batch_gpu_route(getattr(row, "gpu_route_state", None))
+    )
 
 
 async def count_queued_voxcpm_jobs(session: AsyncSession) -> int:
