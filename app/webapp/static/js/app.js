@@ -773,9 +773,14 @@ function syncThemeUiState(mode) {
         btn.setAttribute("data-theme-state", resolved);
         btn.setAttribute("aria-pressed", resolved === "dark" ? "true" : "false");
     }
+    const admThemeBtn = document.getElementById("btn-monolith-adm-theme");
+    if (admThemeBtn) {
+        admThemeBtn.setAttribute("data-theme-state", resolved);
+        admThemeBtn.setAttribute("aria-pressed", resolved === "dark" ? "true" : "false");
+    }
     try {
         if (state.tg) {
-            const chromeColor = resolved === "dark" ? "#070b16" : "#dcebf7";
+            const chromeColor = resolved === "dark" ? "#050506" : "#f4f4f6";
             state.tg.setHeaderColor(chromeColor);
             state.tg.setBackgroundColor(chromeColor);
         }
@@ -793,12 +798,12 @@ function setThemeMode(mode) {
 window.setThemeMode = setThemeMode;
 
 function initThemeMode() {
-    let saved = "light";
+    let saved = "dark";
     try {
-        const attr = document.documentElement.getAttribute("data-theme");
+        document.documentElement.classList.remove("lite");
+        if (document.body) document.body.classList.remove("lite");
         const stored = localStorage.getItem("vcp_theme_mode");
-        if (stored === "dark" || stored === "light") saved = stored;
-        else if (attr === "dark" || attr === "light") saved = attr;
+        if (stored === "light" || stored === "dark") saved = stored;
     } catch (e) {}
     return syncThemeUiState(saved);
 }
@@ -3661,10 +3666,34 @@ function switchTab(tabId) {
     if (tabId === "tab-vip" && typeof refreshPlanPrices === "function") {
         refreshPlanPrices();
     }
+    const isAdmActive = tabId === "tab-admin" && !!(state && state.user && state.user.is_admin);
+    if (document.body) document.body.classList.toggle("monolith-admin-mode", isAdmActive);
+    if (!isAdmActive) {
+        const tray = document.getElementById("monolith-adm-telemetry-tray");
+        if (tray) tray.classList.add("hidden");
+        const ps = document.getElementById("monolith-pricing-sheet");
+        if (ps) ps.classList.add("hidden");
+        if (typeof setMonolithPricingVaultOpen === "function") {
+            setMonolithPricingVaultOpen(false);
+        }
+    }
     syncTabAdminLifecycle(tabId);
     syncTelegramBackButton();
 }
 window.switchTab = switchTab;
+
+function enterMonolithAdminMode() {
+    if (!(state && state.user && state.user.is_admin)) return;
+    haptic("light");
+    switchTab("tab-admin");
+}
+window.enterMonolithAdminMode = enterMonolithAdminMode;
+
+function exitMonolithAdminMode() {
+    haptic("light");
+    switchTab("tab-home");
+}
+window.exitMonolithAdminMode = exitMonolithAdminMode;
 
 function openProfileView() {
     haptic("light");
@@ -3920,6 +3949,12 @@ async function loadUserProfile() {
             const curLen = (document.getElementById("voice-text-input")?.value || "").length;
             charCount.innerText = `${curLen} / ${limit} ${t("char_counter_unit")}`;
         }
+        const buyTerms3 = document.querySelector('#buy-terms-card [data-i18n="buy_terms_3"]');
+        if (buyTerms3) {
+            const freeLim = Number(data.character_limit_free ?? 3000).toLocaleString("en-US");
+            const paidLim = Number(data.character_limit_purchased ?? 15000).toLocaleString("en-US");
+            buyTerms3.textContent = tf("buy_terms_3_dyn", { free: freeLim, paid: paidLim });
+        }
 
         updateGateBanner(data);
         refreshWelcomeStrip();
@@ -3933,9 +3968,11 @@ async function loadUserProfile() {
         if (data.is_banned) { setEntryGateMode("banned", data); lockEntryGate(); }
         updateVoicePreflight();
 
-        // Enable Admin Tab if user is administrator
+        // Enable Admin OS entry ONLY if user is administrator (§2.5)
+        const monolithAdmBtn = document.getElementById("btn-monolith-admin-mode");
         if (data.is_admin) {
             if (adminNavBtn) adminNavBtn.classList.remove("hidden");
+            if (monolithAdmBtn) monolithAdmBtn.classList.remove("hidden");
             // AZ-4: a newly-visible nav item re-flows the dock —
             // re-measure the sliding pill against the active item.
             try { moveNavPill(); } catch (e) {}
@@ -3943,6 +3980,9 @@ async function loadUserProfile() {
             try { moveSegPills(); } catch (e) {}
             if (adminTab) adminTab.classList.remove("hidden");
             ensureAdminConsoleScript();
+        } else {
+            if (monolithAdmBtn) monolithAdmBtn.classList.add("hidden");
+            if (document.body) document.body.classList.remove("monolith-admin-mode");
         }
 
         // Auto-resume active background Recap or Voice job if user closed and reopened Mini App
@@ -12277,7 +12317,8 @@ function updateTtsCharCount() {
         // voice counter uses) — before BW this was hardcoded 5,000 for
         // everyone while the server now enforces per-tier.
         const len = (input.value || "").length;
-        const max = state.user?.character_limit || (state.user?.is_vip ? (state.user?.character_limit_purchased ?? 15000) : (state.user?.character_limit_free ?? 3000));
+        const rawMax = state.user?.character_limit || (state.user?.is_vip ? (state.user?.character_limit_purchased ?? 15000) : (state.user?.character_limit_free ?? 3000));
+        const max = Math.min(Number(rawMax) || 3000, Number(state.user?.tts_character_limit || 15000));
         counter.textContent = `${len} / ${max} ${t("char_counter_unit")}`;
         counter.style.color = len > max ? "#ef4444" : "var(--text-muted)";
         syncTtsExcessAndCost(len, max);

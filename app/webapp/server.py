@@ -1016,6 +1016,7 @@ def _get_static_asset_cache_tag() -> str:
     h = hashlib.sha256()
     for rel in (
         "css/style.css",
+        "css/monolith.css",
         "js/i18n.js",
         "js/app.js",
         "js/admin.js",
@@ -1033,10 +1034,19 @@ async def serve_index():
     """Serve the Mini App main SPA interface with strict anti-caching headers."""
     index_file = STATIC_DIR / "index.html"
     if index_file.is_file():
+        tag = _get_static_asset_cache_tag()
         html = index_file.read_text(encoding="utf-8").replace(
             "?v=20261129_admin_r4b",
-            f"?v={_get_static_asset_cache_tag()}",
+            f"?v={tag}",
         )
+        monolith_css = STATIC_DIR / "css" / "monolith.css"
+        if monolith_css.is_file() and "/static/css/monolith.css" not in html:
+            style_link = f'<link rel="stylesheet" href="/static/css/style.css?v={tag}">'
+            mono_link = f'{style_link}\n    <link rel="stylesheet" href="/static/css/monolith.css?m={tag}">'
+            if style_link in html:
+                html = html.replace(style_link, mono_link, 1)
+            else:
+                html = html.replace("</head>", f'    <link rel="stylesheet" href="/static/css/monolith.css?m={tag}">\n</head>', 1)
         return HTMLResponse(
             html,
             headers={

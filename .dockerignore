@@ -22,3 +22,8 @@ start_bot.bat
 .impeccable.md
 PRODUCT.md
 .impeccable/
+node_modules/
+package.json
+package-lock.json
+tailwind.config.js
+app/webapp/static/css/monolith.src.css

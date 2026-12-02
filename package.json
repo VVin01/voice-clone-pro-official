@@ -1,0 +1,12 @@
+{
+  "name": "voice-clone-pro-webapp-assets",
+  "private": true,
+  "description": "Self-hosted Tailwind CSS v3 build pipeline for the Voice Clone Pro Monolith Mini App",
+  "scripts": {
+    "build:css": "tailwindcss -c tailwind.config.js -i app/webapp/static/css/monolith.src.css -o app/webapp/static/css/monolith.css --minify",
+    "watch:css": "tailwindcss -c tailwind.config.js -i app/webapp/static/css/monolith.src.css -o app/webapp/static/css/monolith.css --watch"
+  },
+  "devDependencies": {
+    "tailwindcss": "^3.4.17"
+  }
+}

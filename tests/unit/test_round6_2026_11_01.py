@@ -314,7 +314,7 @@ def test_e3_e4_index_fallbacks():
     # R40: index.html defaults are REGENERATED from the dictionary
     # (drift 0), so the old drifted static phrases are gone; the
     # dictionary's own preview label is the static paint now.
-    assert 'data-i18n="recap_step_nav_preview">Settings ချိန်ရန်<' in INDEX_HTML
+    assert 'data-i18n="recap_step_nav_preview">ဆက်တင် ချိန်ရန်<' in INDEX_HTML
     assert "စာတန်းထိုး အနေအထားချိန်ရန်" not in INDEX_HTML
     assert "စကွဲယား" not in INDEX_HTML
     # Batch AS (AS-1): the ratio card's static fallback is split into
