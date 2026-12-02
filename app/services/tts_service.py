@@ -72,6 +72,100 @@ EDGE_TTS_VOICES = {
     "emma": "en-US-EmmaMultilingualNeural",
     "vivienne": "fr-FR-VivienneMultilingualNeural",
 }
+EDGE_VOICE_LANGUAGE_UNSUPPORTED_CODE = "edge_voice_language_unsupported"
+EDGE_VOICE_LANGUAGE_UNSUPPORTED_REASON = "EDGE_VOICE_LANGUAGE_UNSUPPORTED"
+MYANMAR_DOMINANCE_THRESHOLD = 0.5
+
+
+def _resolve_edge_neural_voice(slug: str | None) -> str | None:
+    raw = str(slug or "").strip().lower()
+    if not raw:
+        return None
+    if raw in EDGE_TTS_VOICES:
+        return EDGE_TTS_VOICES[raw]
+    for canonical in EDGE_TTS_VOICES.values():
+        if canonical.lower() == raw:
+            return canonical
+    return None
+
+
+def edge_voice_supports_myanmar(slug: str | None) -> bool:
+    """Return True ONLY for Myanmar (my-MM) Edge TTS voices (thiha, nilar)."""
+    canonical = _resolve_edge_neural_voice(slug)
+    return bool(canonical and canonical.startswith("my-MM-"))
+
+
+def text_is_myanmar_dominant(text: str | None) -> bool:
+    """Return True when Myanmar-block letters exceed 50% of alphabetic chars.
+
+    Reuses ``app.services.myanmar_text._MY_BLOCK_RE`` (U+1000..U+109F).
+    Only alphabetic characters (``ch.isalpha()``) are counted in both
+    numerator and denominator so combining marks, digits, punctuation, and
+    whitespace cannot skew the share.
+    """
+    from app.services.myanmar_text import _MY_BLOCK_RE
+
+    raw = str(text or "")
+    if not raw or not _MY_BLOCK_RE.search(raw):
+        return False
+    total_letters = 0
+    myanmar_letters = 0
+    for ch in raw:
+        if ch.isalpha():
+            total_letters += 1
+            if _MY_BLOCK_RE.match(ch):
+                myanmar_letters += 1
+    if total_letters == 0:
+        return False
+    return (myanmar_letters / total_letters) > MYANMAR_DOMINANCE_THRESHOLD
+
+
+def is_edge_voice_language_mismatch(voice: str | None, text: str | None) -> bool:
+    """True ONLY for the proven-broken direction: Myanmar-dominant text +
+    non-Myanmar Edge voice."""
+    if not _resolve_edge_neural_voice(voice):
+        return False
+    return (not edge_voice_supports_myanmar(voice)) and text_is_myanmar_dominant(text)
+
+
+def edge_voice_language_unsupported_message(
+    voice: str | None,
+    lang: str = "my",
+) -> str:
+    """Localized user-facing message for an unsupported Edge voice×language pair."""
+    from app.services.i18n import t as _i18n_t
+    from app.services.voice_display import tts_voice_display_name
+
+    voice_display = tts_voice_display_name("edge", voice)
+    msg = _i18n_t(
+        EDGE_VOICE_LANGUAGE_UNSUPPORTED_CODE,
+        lang or "my",
+        voice_display=voice_display,
+    )
+    if msg == EDGE_VOICE_LANGUAGE_UNSUPPORTED_CODE:
+        return (
+            f"ရွေးထားတဲ့ အသံ ({voice_display}) က မြန်မာ စာသားကို မဖတ်နိုင်ပါဘူး။ "
+            "မြန်မာ အသံ (ကိုသီဟ / မနီလာ) ကို ရွေးပါ, ဒါမှမဟုတ် Gemini engine ကို သုံးပါ။"
+        )
+    return msg
+
+
+def _is_edge_no_audio_exception(exc: BaseException) -> bool:
+    if any(cls.__name__ == "NoAudioReceived" for cls in type(exc).__mro__):
+        return True
+    msg = str(exc)
+    return "NoAudioReceived" in msg or "stream produced no audio bytes" in msg
+
+
+class EdgeVoiceLanguageUnsupportedError(RuntimeError):
+    """Fail-fast error raised when Edge TTS returns NoAudioReceived on a
+    Myanmar-dominant text with a non-Myanmar Edge voice."""
+
+    code = EDGE_VOICE_LANGUAGE_UNSUPPORTED_CODE
+
+    def __init__(self, voice: str | None, message: str | None = None) -> None:
+        self.voice = voice
+        super().__init__(message or edge_voice_language_unsupported_message(voice))
 # Gemini charges one API call per generate_channel99_voice call (the
 # recap engine calls it per segment), so long TTS text is chunked at
 # sentence boundaries and the WAV parts concatenated.
@@ -344,6 +438,8 @@ async def create_tts_job(
         return None, "EMPTY_TEXT"
     if len(text) > tts_character_limit(user, is_admin=is_admin):
         return None, "TEXT_EXCEEDS_CHARACTER_LIMIT"
+    if engine == "edge" and is_edge_voice_language_mismatch(voice, text):
+        return None, EDGE_VOICE_LANGUAGE_UNSUPPORTED_REASON
 
     estimate = estimate_tts_seconds(text, speed_rate)
 
@@ -662,7 +758,16 @@ def _synthesize_tts_audio_sync(job: Job) -> tuple[Path, float]:
             log=lambda msg: logger.info("TTS edge: %s", msg),
         )
         voice = job.edge_voice or job.preset_voice or EDGE_TTS_VOICES["thiha"]
-        parts = _synth_chunks(engine_obj, chunks, voice)
+        try:
+            parts = _synth_chunks(engine_obj, chunks, voice)
+        except Exception as exc:
+            if (
+                not isinstance(exc, EdgeVoiceLanguageUnsupportedError)
+                and _is_edge_no_audio_exception(exc)
+                and is_edge_voice_language_mismatch(voice, normalized_input)
+            ):
+                raise EdgeVoiceLanguageUnsupportedError(voice) from exc
+            raise
 
     outputs_dir = Path(settings.storage_root) / "outputs"
     outputs_dir.mkdir(parents=True, exist_ok=True)

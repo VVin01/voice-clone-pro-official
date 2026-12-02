@@ -10576,6 +10576,16 @@ async function handleStartRecap() {
                 }
                 return;
             }
+            if (res.status === 400 && data && data.code === "edge_voice_language_unsupported") {
+                studioSubmitFailure("recap");
+                if (progressBox) progressBox.classList.add("hidden");
+                if (btn) btn.disabled = false;
+                const msg = typeof localizeServerText === "function"
+                    ? localizeServerText(data.detail || "")
+                    : (data.detail || "");
+                showStudioToast(msg || t("err_recap_failed"), "error", 6500);
+                return;
+            }
             throw new Error(data.detail || "Recap creation failed");
         }
 

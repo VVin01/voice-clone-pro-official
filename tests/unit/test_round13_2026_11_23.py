@@ -273,7 +273,7 @@ async def test_part_f_edge_voice_fidelity_tts_and_recap(r13_session):
     job_short, err1 = await create_tts_job(
         r13_session,
         user_id=user.id,
-        text="မင်္ဂလာပါ စမ်းသပ်နေပါသည်",
+        text="Hello, this is a voice fidelity test.",
         engine="edge",
         voice="andrew",
         speed_rate="+0%",
@@ -288,7 +288,7 @@ async def test_part_f_edge_voice_fidelity_tts_and_recap(r13_session):
     job_full, err2 = await create_tts_job(
         r13_session,
         user_id=user.id,
-        text="မင်္ဂလာပါ ဒုတိယ စမ်းသပ်ချက်",
+        text="Hello, second voice fidelity check.",
         engine="edge",
         voice="en-US-AvaMultilingualNeural",
         speed_rate="+0%",

@@ -6630,6 +6630,26 @@ async def get_voice_sample_audio(
 
 
 _EDGE_VOICE_SAMPLE_TEXT = "မင်္ဂလာပါခင်ဗျာ၊ ဗွိုက်စ် ကလိုန်း ပရို စတူဒီယိုမှ ကြိုဆိုပါတယ်။"
+_EDGE_VOICE_SAMPLE_TEXT_FR = "Bonjour, ceci est un aperçu de la voix."
+_EDGE_VOICE_SAMPLE_TEXT_EN = "Hello, this is a voice preview."
+_EDGE_VOICE_SAMPLE_TEXTS = {
+    "thiha": _EDGE_VOICE_SAMPLE_TEXT,
+    "nilar": _EDGE_VOICE_SAMPLE_TEXT,
+    "remy": _EDGE_VOICE_SAMPLE_TEXT_FR,
+    "vivienne": _EDGE_VOICE_SAMPLE_TEXT_FR,
+    "andrew": _EDGE_VOICE_SAMPLE_TEXT_EN,
+    "brian": _EDGE_VOICE_SAMPLE_TEXT_EN,
+    "ava": _EDGE_VOICE_SAMPLE_TEXT_EN,
+    "emma": _EDGE_VOICE_SAMPLE_TEXT_EN,
+}
+
+
+def _edge_voice_sample_text(voice_key: str) -> str:
+    """Return a sample preview sentence in a language supported by ``voice_key``."""
+    return _EDGE_VOICE_SAMPLE_TEXTS.get(
+        str(voice_key or "").strip().lower(),
+        _EDGE_VOICE_SAMPLE_TEXT_EN,
+    )
 
 
 @api_router.get("/voices/edge-sample/{voice_key}")
@@ -6667,7 +6687,7 @@ async def get_edge_voice_sample_audio(
 
             cache_dir.mkdir(parents=True, exist_ok=True)
             tmp_mp3 = cache_dir / f"preview_{key}.{uuid.uuid4().hex[:8]}.tmp.mp3"
-            comm = edge_tts.Communicate(_EDGE_VOICE_SAMPLE_TEXT, full_voice, rate="+0%")
+            comm = edge_tts.Communicate(_edge_voice_sample_text(key), full_voice, rate="+0%")
             await asyncio.wait_for(comm.save(str(tmp_mp3)), timeout=20)
             if tmp_mp3.is_file() and tmp_mp3.stat().st_size >= 256:
                 tmp_mp3.replace(cache_mp3)
@@ -12037,6 +12057,22 @@ async def create_recap_job(
             _is_fem = (_p_meta.get("gender") == "female") if _p_meta else (_voice_slug == "nilar")
             resolved_recap_edge_voice = _resolve_recap_edge_voice(None, p_info=_p_meta, is_female=_is_fem)
             req.edge_voice = resolved_recap_edge_voice
+        from app.services.tts_service import (
+            EDGE_VOICE_LANGUAGE_UNSUPPORTED_CODE,
+            edge_voice_language_unsupported_message,
+            edge_voice_supports_myanmar,
+        )
+
+        if not edge_voice_supports_myanmar(resolved_recap_edge_voice):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "code": EDGE_VOICE_LANGUAGE_UNSUPPORTED_CODE,
+                    "detail": edge_voice_language_unsupported_message(
+                        resolved_recap_edge_voice, lang="my"
+                    ),
+                },
+            )
     else:
         req.edge_voice = None
     # Batch BV: own-voice reference. voice_ref_path is server-only —
@@ -13425,11 +13461,24 @@ def _tts_error_status(reason: str) -> int:
     return 400
 
 
-def _tts_error_detail(reason: str, user: User) -> str:
+def _tts_error_detail(
+    reason: str,
+    user: User,
+    *,
+    voice: Optional[str] = None,
+) -> str:
     """User-facing detail for a TTS submit rejection — the daily-cap
     message NAMES the caller's own tier limit, mirroring the Batch AN
     voice-cap message."""
-    from app.services.tts_service import tts_character_limit, tts_daily_limit_minutes
+    from app.services.tts_service import (
+        EDGE_VOICE_LANGUAGE_UNSUPPORTED_REASON,
+        edge_voice_language_unsupported_message,
+        tts_character_limit,
+        tts_daily_limit_minutes,
+    )
+
+    if reason == EDGE_VOICE_LANGUAGE_UNSUPPORTED_REASON:
+        return edge_voice_language_unsupported_message(voice, lang="my")
 
     if reason == "TTS_DAILY_LIMIT_EXCEEDED":
         limit = tts_daily_limit_minutes(user, is_admin=False)
@@ -13479,7 +13528,12 @@ async def generate_tts(
     task, the recap-runner pattern) and is polled through the generic
     /jobs/{id}/status endpoint like every other job type.
     """
-    from app.services.tts_service import create_tts_job, execute_tts_job
+    from app.services.tts_service import (
+        EDGE_VOICE_LANGUAGE_UNSUPPORTED_CODE,
+        EDGE_VOICE_LANGUAGE_UNSUPPORTED_REASON,
+        create_tts_job,
+        execute_tts_job,
+    )
 
     engine = str(payload.engine or "gemini").strip().lower()
     voice = str(payload.voice or "").strip()
@@ -13494,10 +13548,19 @@ async def generate_tts(
         speed_rate=str(payload.speed or DEFAULT_SPEED),
     )
     if job is None:
+        detail = _tts_error_detail(reason, user, voice=voice)
         await db.rollback()
+        if reason == EDGE_VOICE_LANGUAGE_UNSUPPORTED_REASON:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "code": EDGE_VOICE_LANGUAGE_UNSUPPORTED_CODE,
+                    "detail": detail,
+                },
+            )
         raise HTTPException(
             status_code=_tts_error_status(reason),
-            detail=_tts_error_detail(reason, user),
+            detail=detail,
         )
     await db.commit()
     asyncio.create_task(execute_tts_job(job.id))
