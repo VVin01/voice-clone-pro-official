@@ -1072,6 +1072,12 @@ body.monolith-admin-mode #tab-admin #adm-acc-pricing {
 body:not(.monolith-admin-mode) #tab-admin #monolith-adm-pricing-vault {
   display: none !important;
 }
+/* B1: Remove right-side summary pills from Admin System accordions in Monolith mode ONLY
+   (preserves legacy-mode admin, user-app badges, and frozen i18n keys) */
+body.monolith-admin-mode #adm-screen-settings details.adm-accordion > summary.adm-acc-head .adm-acc-pill,
+body.monolith-admin-mode #adm-screen-settings details.adm-accordion > summary.adm-acc-head .badge-mini-gold {
+  display: none !important;
+}
 
 /* Compact monochrome Ops Sub-Rail (Jobs / Users / Broadcast) */
 #monolith-adm-ops-rail {
@@ -2217,28 +2223,70 @@ html[data-theme] body #tab-admin #adm-screen-jobs #adm-jobs-status-filters .filt
   color: var(--k-pri-text) !important;
 }
 
-/* G5 & G8-A: Admin System pricing vault — compact architectural ledger, single-row category chips, + Plan trigger */
+/* G5, G8-A, B2 & B3: Admin System collapsible Pricing Vault matching sibling accordions */
 html[data-theme] body #tab-admin #monolith-adm-pricing-vault {
-  padding: 14px 12px !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+  scroll-margin-top: 76px !important;
 }
-.monolith-vault-head {
+.monolith-vault-toggle {
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
+  gap: 10px;
+  min-height: 52px;
+  padding: 14px 16px;
+  background: transparent;
+  border: none;
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  color: var(--m-text);
+}
+#monolith-adm-pricing-vault[data-vault-open="1"] > .monolith-vault-toggle {
+  border-bottom: 1px solid var(--m-well-bd);
+}
+#monolith-adm-pricing-vault .monolith-vault-toggle .adm-acc-chev {
+  display: inline-block;
+  font-size: 13px;
+  color: var(--m-text-3);
+  transition: transform 0.16s ease;
+  transform: rotate(-90deg);
+}
+#monolith-adm-pricing-vault[data-vault-open="1"] > .monolith-vault-toggle .adm-acc-chev {
+  transform: rotate(0deg);
+}
+/* B3: Vault heading scoped override — exact sibling .adm-acc-title typography (13.5px / 700 / ls 0)
+   so Padauk-Bold strokes read solid & filled alongside sibling accordion headers */
+body.monolith-admin-mode #tab-admin #monolith-adm-pricing-vault .monolith-vault-title.card-label {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Padauk, "Noto Sans Myanmar", "Myanmar Text", sans-serif !important;
+  font-size: 13.5px !important;
+  font-weight: 700 !important;
+  letter-spacing: 0 !important;
+  line-height: 1.75 !important;
+  color: var(--m-text) !important;
+  -webkit-text-fill-color: var(--m-text) !important;
+  margin: 0 !important;
+}
+.monolith-vault-body {
+  display: none;
+  padding: 12px 14px 14px;
+}
+#monolith-adm-pricing-vault[data-vault-open="1"] > .monolith-vault-body {
+  display: block;
+}
+.monolith-vault-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
   margin-bottom: 10px;
 }
-.monolith-vault-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-html[data-theme] body #tab-admin #monolith-adm-pricing-vault .monolith-vault-actions .mini-chip {
+html[data-theme] body #tab-admin #monolith-adm-pricing-vault .monolith-vault-toolbar .mini-chip {
   min-height: 32px !important;
   height: 32px !important;
-  padding: 0 10px !important;
+  padding: 0 11px !important;
   font-size: 11.5px !important;
   font-weight: 700 !important;
   line-height: 1.4 !important;

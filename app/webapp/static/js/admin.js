@@ -3746,6 +3746,9 @@ window.adminSavePrice = adminSavePrice;
 function openAdminPricingShortcut() {
     showAdminSection("settings");
     if (document.body && document.body.classList.contains("monolith-admin-mode")) {
+        if (typeof setMonolithPricingVaultOpen === "function") {
+            setMonolithPricingVaultOpen(true);
+        }
         if (!window._adminPricingLoaded && typeof loadAdminPricing === "function") {
             loadAdminPricing();
         }
@@ -4913,7 +4916,32 @@ function _monolithSyncAdminChrome(sectionName) {
             btn.classList.toggle("is-active", btn.getAttribute("data-mops") === sectionName);
         });
     }
+    if (typeof setMonolithPricingVaultOpen === "function") {
+        setMonolithPricingVaultOpen(false);
+    }
 }
+
+function setMonolithPricingVaultOpen(isOpen) {
+    const vault = document.getElementById("monolith-adm-pricing-vault");
+    if (!vault) return;
+    const open = !!isOpen;
+    vault.setAttribute("data-vault-open", open ? "1" : "0");
+    const btn = document.getElementById("btn-monolith-vault-toggle");
+    if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+window.setMonolithPricingVaultOpen = setMonolithPricingVaultOpen;
+
+function toggleMonolithPricingVault() {
+    const vault = document.getElementById("monolith-adm-pricing-vault");
+    if (!vault) return;
+    const nextOpen = vault.getAttribute("data-vault-open") !== "1";
+    setMonolithPricingVaultOpen(nextOpen);
+    haptic("light");
+    if (nextOpen && !window._adminPricingLoaded && typeof loadAdminPricing === "function") {
+        loadAdminPricing();
+    }
+}
+window.toggleMonolithPricingVault = toggleMonolithPricingVault;
 
 function monolithSwitchAdminDock(group) {
     if (group === "today") showAdminSection("overview");

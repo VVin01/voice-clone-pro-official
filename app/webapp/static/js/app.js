@@ -3673,6 +3673,9 @@ function switchTab(tabId) {
         if (tray) tray.classList.add("hidden");
         const ps = document.getElementById("monolith-pricing-sheet");
         if (ps) ps.classList.add("hidden");
+        if (typeof setMonolithPricingVaultOpen === "function") {
+            setMonolithPricingVaultOpen(false);
+        }
     }
     syncTabAdminLifecycle(tabId);
     syncTelegramBackButton();

@@ -2904,22 +2904,25 @@
                 <!-- ── SCREEN: Settings ─────────────────────────────── -->
                 <div class="adm-screen hidden" id="adm-screen-settings">
                     <div class="card-label adm-settings-master-title mb-2" data-i18n="admin_settings_header">⚙️ စနစ် ဆက်တင်များ</div>
-                    <div class="card glass vcp-card mb-3" id="monolith-adm-pricing-vault">
-                        <div class="monolith-vault-head">
-                            <span class="card-label" data-i18n="monolith_pricing_vault_title">ဈေးနှုန်း အမြန်ပြင်ဆင်ရန်</span>
-                            <div class="monolith-vault-actions">
+                    <div class="card glass vcp-card mb-3" id="monolith-adm-pricing-vault" data-vault-open="0">
+                        <button type="button" class="monolith-vault-toggle" id="btn-monolith-vault-toggle" aria-expanded="false" aria-controls="monolith-adm-pricing-body" onclick="toggleMonolithPricingVault()">
+                            <span class="card-label monolith-vault-title" data-i18n="monolith_pricing_vault_title">ဈေးနှုန်း အမြန်ပြင်ဆင်ရန်</span>
+                            <span class="adm-acc-meta"><span class="adm-acc-chev" aria-hidden="true">▾</span></span>
+                        </button>
+                        <div class="monolith-vault-body" id="monolith-adm-pricing-body">
+                            <div class="monolith-vault-toolbar">
                                 <button type="button" class="mini-chip monolith-vault-new-btn" id="btn-monolith-new-plan" onclick="openMonolithPricingCreateSheet()" data-i18n="monolith_pricing_new_btn">+ Plan အသစ်</button>
                                 <button type="button" class="mini-chip" onclick="loadAdminPricing()" data-i18n="btn_refresh">ပြန်စစ်မည်</button>
                             </div>
-                        </div>
-                        <div class="monolith-vault-cat-strip" id="monolith-pricing-cat-btns" role="tablist">
-                            <button type="button" class="mini-chip active" data-mpcat="all" onclick="filterMonolithPricing('all')" data-i18n="adm_price_filter_all">အားလုံး</button>
-                            <button type="button" class="mini-chip" data-mpcat="voice" onclick="filterMonolithPricing('voice')" data-i18n="adm_price_filter_voice">အသံ</button>
-                            <button type="button" class="mini-chip" data-mpcat="recap" onclick="filterMonolithPricing('recap')" data-i18n="adm_price_filter_recap">ဗီဒီယို</button>
-                            <button type="button" class="mini-chip" data-mpcat="combo" onclick="filterMonolithPricing('combo')" data-i18n="adm_price_filter_combo">ပေါင်းစပ်</button>
-                        </div>
-                        <div id="monolith-adm-pricing-summary" class="space-y-2">
-                            <p class="text-muted text-xs" data-i18n="admin_loading">ရယူနေသည်…</p>
+                            <div class="monolith-vault-cat-strip" id="monolith-pricing-cat-btns" role="tablist">
+                                <button type="button" class="mini-chip active" data-mpcat="all" onclick="filterMonolithPricing('all')" data-i18n="adm_price_filter_all">အားလုံး</button>
+                                <button type="button" class="mini-chip" data-mpcat="voice" onclick="filterMonolithPricing('voice')" data-i18n="adm_price_filter_voice">အသံ</button>
+                                <button type="button" class="mini-chip" data-mpcat="recap" onclick="filterMonolithPricing('recap')" data-i18n="adm_price_filter_recap">ဗီဒီယို</button>
+                                <button type="button" class="mini-chip" data-mpcat="combo" onclick="filterMonolithPricing('combo')" data-i18n="adm_price_filter_combo">ပေါင်းစပ်</button>
+                            </div>
+                            <div id="monolith-adm-pricing-summary" class="space-y-2">
+                                <p class="text-muted text-xs" data-i18n="admin_loading">ရယူနေသည်…</p>
+                            </div>
                         </div>
                     </div>
 
