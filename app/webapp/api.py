@@ -3198,6 +3198,30 @@ def _recap_entry_pricing_duration(entry: dict) -> float:
     return 0.0
 
 
+def _recap_estimated_gemini_seconds(entry: Optional[dict], req: Any = None) -> float:
+    """Estimate narration seconds for Gemini pool taste pre-check.
+
+    Uses the submit-time recap credit hold (``recap_seconds_held`` — the
+    exact estimate ``reserve_for_job`` holds), bounded below by the
+    entry's resolved duration (``source_duration_seconds`` or segmented
+    ``probed_duration_seconds``), and falls back to
+    ``req.duration_seconds`` when neither is populated.
+    """
+    held = 0.0
+    try:
+        held = float((entry or {}).get("recap_seconds_held") or 0.0)
+    except (TypeError, ValueError):
+        held = 0.0
+    probed = float(_recap_entry_pricing_duration(entry or {}) or 0.0)
+    est = max(held, probed)
+    if est <= 0.0:
+        try:
+            est = max(0.0, float(getattr(req, "duration_seconds", 0) or 0.0))
+        except (TypeError, ValueError):
+            est = 0.0
+    return max(0.0, est)
+
+
 async def _top_up_recap_charge_to_total(
     user_id: int,
     entry: dict,
@@ -10174,7 +10198,10 @@ async def _execute_recap_background_job(
 
                     _cg_owner, _ = await _get_or_create_user(_cg_session, user_id)
                     _cg_route_ctx = await _resolve_gemini_route(
-                        _cg_session, _cg_owner, is_admin=is_admin_user
+                        _cg_session,
+                        _cg_owner,
+                        is_admin=is_admin_user,
+                        estimated_seconds=_recap_estimated_gemini_seconds(entry, req),
                     )
             except Exception:
                 logger.warning(
@@ -13546,6 +13573,8 @@ async def get_tts_quota(
     return {
         "referral_seconds": int(bal.referral_seconds or 0),
         "referral_minutes": round(int(bal.referral_seconds or 0) / 60, 1),
+        "clone_balance_seconds": int(bal.clone_spendable_seconds),
+        "clone_balance_minutes": round(float(bal.clone_spendable_minutes), 1),
         "daily_limit_minutes": limit_min,
         "unlimited": bool(is_admin or limit_min <= 0),
         "consumed_seconds": round(consumed, 1),

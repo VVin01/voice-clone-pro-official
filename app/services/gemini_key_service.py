@@ -1,13 +1,19 @@
-"""Batch CG — bring-your-own Gemini key + FREE Gemini taste accounting.
+"""Batch CG — bring-your-own Gemini key + Gemini pool taste accounting.
 
-Owner design (2026-11-07 14:02–14:27, spec batch-cg): Gemini TTS is
-routed **user's own key → service pool → Edge**. A user's key serves
-ONLY that user — never pooled, never shared, never logged, never
-echoed back (clients see •••• + last 4 only). FREE users get a small
-pool-funded "taste" (``free_gemini_taste_minutes`` of delivered
-Gemini audio per day) bounded additionally by a global FREE daily
-request budget (``free_gemini_daily_budget_requests``); PURCHASED
-pool use is not taste-governed; admins are exempt from both.
+Owner design (2026-11-07 14:02–14:27, spec batch-cg; updated 2026-11-23
+& 2026-12-01): Gemini TTS is routed **user's own key → service pool →
+Edge**. A user's key serves ONLY that user — never pooled, never shared,
+never logged, never echoed back (clients see •••• + last 4 only). Both
+FREE and PURCHASED pool draws are taste-governed per UTC day: FREE users
+get ``free_gemini_taste_minutes`` of delivered Gemini audio per day
+bounded additionally by a global FREE daily request budget
+(``free_gemini_daily_budget_requests``); PURCHASED users get
+``paid_gemini_taste_minutes`` per day (not counted against the global
+FREE budget). Pool admission pre-checks the job's estimated duration
+(``taste_used_seconds + estimated_seconds <= taste_limit_seconds`` when
+an estimate is supplied, preserving strict ``<`` when omitted) so a
+single job cannot overshoot the daily cap; own-key users and admins are
+exempt from pool taste and budget limits.
 
 Accounting lives in the ``gemini_pool_usage`` table and counts
 SUCCESSFUL pool draws only — a debit happens after a job delivered
@@ -294,6 +300,7 @@ class GeminiRouteContext:
     taste_used_seconds: float = 0.0
     budget_limit_requests: int = 0
     budget_used_requests: int = 0
+    estimated_seconds: float = 0.0
 
     @property
     def has_usable_own_key(self) -> bool:
@@ -303,10 +310,15 @@ class GeminiRouteContext:
     def pool_allowed(self) -> bool:
         if self.is_admin:
             return True
+        est = max(0.0, float(self.estimated_seconds or 0.0))
+        if est > 0.0:
+            within_taste = (self.taste_used_seconds + est) <= self.taste_limit_seconds
+        else:
+            within_taste = self.taste_used_seconds < self.taste_limit_seconds
         if self.tier == AccountCategory.PURCHASED.value:
-            return self.taste_used_seconds < self.taste_limit_seconds
+            return within_taste
         return (
-            self.taste_used_seconds < self.taste_limit_seconds
+            within_taste
             and self.budget_used_requests < self.budget_limit_requests
         )
 
@@ -327,7 +339,11 @@ class GeminiRouteContext:
 
 
 async def resolve_gemini_route(
-    session: AsyncSession, user: User, *, is_admin: bool
+    session: AsyncSession,
+    user: User,
+    *,
+    is_admin: bool,
+    estimated_seconds: float = 0.0,
 ) -> GeminiRouteContext:
     tier = (
         AccountCategory.PURCHASED.value
@@ -342,6 +358,7 @@ async def resolve_gemini_route(
         own_key_state=getattr(user, "gemini_key_state", "") or "",
         taste_limit_seconds=taste_limit_seconds(tier),
         budget_limit_requests=free_budget_limit_requests(),
+        estimated_seconds=max(0.0, float(estimated_seconds or 0.0)),
     )
     if not is_admin:
         ctx.taste_used_seconds = await taste_used_seconds(session, user.id)

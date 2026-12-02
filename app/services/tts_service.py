@@ -710,6 +710,13 @@ def _format_tts_retention_hours(hours: int, lang: str) -> str:
     return raw
 
 
+def _format_tts_clone_balance_minutes(minutes: float) -> str:
+    val = round(float(minutes), 1)
+    if val <= 0.0:
+        val = 0.1
+    return f"{int(val)}" if val == int(val) else f"{val:.1f}"
+
+
 def build_tts_completion_caption(
     lang: str,
     *,
@@ -721,6 +728,8 @@ def build_tts_completion_caption(
     fell_back: bool = False,
     taste_blocked: bool = False,
     key_broken: bool = False,
+    is_purchased: bool = False,
+    clone_balance_minutes: Optional[float] = None,
 ) -> str:
     """Build the compact TTS completion caption (Part F)."""
     import html as _html
@@ -739,6 +748,18 @@ def build_tts_completion_caption(
         caption += "\n" + _tts_t("tts_fallback_note", lang)
         if taste_blocked:
             caption += "\n" + _tts_t("tts_taste_key_hint", lang)
+            if (
+                is_purchased
+                and clone_balance_minutes is not None
+                and float(clone_balance_minutes) > 0
+            ):
+                caption += "\n" + _tts_t(
+                    "tts_taste_clone_steer_hint",
+                    lang,
+                    minutes=_format_tts_clone_balance_minutes(
+                        float(clone_balance_minutes)
+                    ),
+                )
     if key_broken:
         caption += "\n" + _tts_t("tts_own_key_broken_note", lang)
     return caption
@@ -785,13 +806,23 @@ async def _deliver_tts_to_chat(job: Job, out_path: Path) -> None:
 
         filename = branded_download_filename("TTS", "wav", job_id=job.id)
         lang = "my"
+        is_purchased = False
+        clone_balance_minutes: Optional[float] = None
+        taste_blocked = (getattr(job, "tts_route", None) == "edge_taste")
         try:
             from app.db.session import AsyncSessionLocal
-            from app.services.ledger import get_or_create_user
+            from app.services.ledger import get_minute_balance, get_or_create_user
 
             async with AsyncSessionLocal() as _sess:
                 _owner, _ = await get_or_create_user(_sess, job.user_id)
                 lang = _owner.language_code or "my"
+                is_purchased = (
+                    _owner.account_category == AccountCategory.PURCHASED.value
+                )
+                if taste_blocked and is_purchased:
+                    _bal = await get_minute_balance(_sess, job.user_id)
+                    if _bal is not None and _bal.clone_spendable_seconds > 0:
+                        clone_balance_minutes = float(_bal.clone_spendable_minutes)
         except Exception:
             pass
         from app.services.voice_display import (
@@ -817,8 +848,10 @@ async def _deliver_tts_to_chat(job: Job, out_path: Path) -> None:
             job_id=str(job.id),
             retention_hours=ret_days * 24,
             fell_back=fell_back,
-            taste_blocked=(getattr(job, "tts_route", None) == "edge_taste"),
+            taste_blocked=taste_blocked,
             key_broken=bool(getattr(job, "gemini_key_broken", False)),
+            is_purchased=is_purchased,
+            clone_balance_minutes=clone_balance_minutes,
         )
         kb = build_tts_completion_keyboard(lang, app_url=str(getattr(settings, "mini_app_url", "") or ""))
         send_kwargs: dict[str, Any] = {"caption": caption, "parse_mode": "HTML"}
@@ -878,7 +911,10 @@ async def execute_tts_job(job_id: str) -> None:
 
                 _owner, _ = await get_or_create_user(session, job.user_id)
                 route_ctx = await resolve_gemini_route(
-                    session, _owner, is_admin=settings.is_admin(job.user_id)
+                    session,
+                    _owner,
+                    is_admin=settings.is_admin(job.user_id),
+                    estimated_seconds=float(job.seconds_estimated or 0.0),
                 )
                 job._cg_route_ctx = route_ctx
             except Exception:

@@ -506,6 +506,7 @@
     "tts_delivery_caption": "🎉 <b>Your audio is ready!</b>\n🎙️ Voice: {engine} · {voice}\n⏱ {duration}\n🆔 Task: <code>#{job_id}</code>\n\nFiles are kept for {retention_hours} hours — please download in time.",
     "tts_fallback_note": "ℹ️ The Gemini voices are temporarily full, so this one was made with the Edge voice instead.",
     "tts_taste_key_hint": "💡 Today's Gemini taste is used up. To keep using Gemini voices, add your own Gemini key (free from Google AI Studio) in Profile — or just keep enjoying the Edge voice.",
+    "tts_taste_clone_steer_hint": "🎙️ You still have {minutes} min of Voice Clone balance left — you can use it in the Clone tab.",
     "tts_own_key_broken_note": "🔑 Your saved Gemini key stopped working, so this job was made with another voice instead. You can replace the key in Profile.",
     "recap_key_hint_note": "\n💡 Today's Gemini taste is used up, so the narration used a substitute voice. To keep Gemini voices, add your own Gemini key in Profile.",
     "recap_own_key_broken_note": "\n🔑 Your saved Gemini key stopped working, so this job used a substitute voice. You can replace the key in Profile.",
