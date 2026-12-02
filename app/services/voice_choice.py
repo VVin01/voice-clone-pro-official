@@ -251,11 +251,22 @@ def build_choice_keyboard(
     """
     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+    from app.services import free_gpu_overflow as _free_gpu
+
     cancel_key = (
         "dp_btn_cancel_free"
         if (is_free_choice_state(state) and kind != KIND_RECAP)
         else "dp_btn_cancel"
     )
+    if _free_gpu.is_free_gpu_queued(state) and kind != KIND_RECAP:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(
+                    text=t(cancel_key, lang),
+                    callback_data=f"dp:cancel:{job_id}",
+                )]
+            ]
+        )
     rows = [
         [InlineKeyboardButton(
             text=t("dp_btn_wait", lang),
@@ -284,10 +295,14 @@ def choice_prompt_text(
     eta: Optional[str] = None,
     state: Optional[dict] = None,
 ) -> str:
+    from app.services import free_gpu_overflow as _free_gpu
+
     if isinstance(state, dict):
         done = int(state.get("completed_units", done) or 0)
         total = max(1, int(state.get("total_units", total) or 1))
         needed_gpu_s = float(state.get("needed_gpu_s", needed_gpu_s) or 0.0)
+    if _free_gpu.is_free_gpu_queued(state) and kind != KIND_RECAP:
+        return t("dp_park_prompt_clone_free_overflow", lang)
     if is_free_choice_state(state) and kind != KIND_RECAP:
         eta_str = eta or _hf_ledger.congestion_resume_eta_label()
         return t(
@@ -523,6 +538,16 @@ async def _cancel_and_refund_parked_job(session, job: Job, state: dict) -> bool:
 
             await refund_job_seconds(session, job.user_id, str(job.id))
     await session.commit()
+    from app.services import free_gpu_overflow as _free_gpu
+
+    _ov_cancel = _free_gpu.get_gpu_overflow_meta(state)
+    if _ov_cancel is not None and int(_ov_cancel.get("gpu_attempts") or 0) == 0:
+        _free_gpu.release_free_gpu_promotion_on_cancel(
+            int(job.user_id),
+            str(job.id),
+            text=getattr(job, "input_text", None),
+            now=now_ts,
+        )
     cleanup_clone_park_artifacts(str(job.id), getattr(job, "source_audio_path", None))
     logger.info(
         "dp_park_event action=cancelled tier=%s kind=%s job=%s user=%s wait_s=%.1f",
@@ -582,6 +607,96 @@ async def apply_user_choice(session, job: Optional[Job], choice: str, actor_id: 
 
 
 # ── Resumer sweep ───────────────────────────────────────────────────
+
+async def promote_free_park_to_gpu_queue(
+    session,
+    job: Job,
+    state: dict,
+    bot,
+    *,
+    trigger: str,
+    now: float | None = None,
+) -> bool:
+    """Promote a parked Free VOICE_CLONE job into the Free GPU overflow queue in place.
+
+    Keeps `Job.status == WAITING_CHOICE`, holds the existing reservation, and preserves
+    `storage/dp_refs/` intact (never invokes `_expire_parked_job` or artifact cleanup).
+    """
+    from app.models.schema import User
+    from app.services import free_gpu_overflow as _free_gpu
+
+    ts = time.time() if now is None else float(now)
+    new_state = dict(state)
+    new_state["tier"] = TIER_FREE
+    new_state["gpu_overflow"] = _free_gpu.build_gpu_overflow_meta(trigger, now=ts)
+
+    res = await session.execute(
+        update(Job)
+        .where(Job.id == job.id, Job.status == WAITING)
+        .values(voice_choice_state=dump_choice_state(new_state))
+        .execution_options(synchronize_session=False)
+    )
+    if res.rowcount != 1:
+        await session.rollback()
+        return False
+    await session.commit()
+    job.voice_choice_state = dump_choice_state(new_state)
+
+    _hf_ledger.release_in_flight_gpu(str(job.id))
+    _free_gpu.record_free_gpu_promotion(
+        int(job.user_id),
+        getattr(job, "input_text", None),
+        job_id=str(job.id),
+        now=ts,
+    )
+
+    if bot is not None:
+        user = await session.get(User, job.user_id)
+        lang = getattr(user, "language_code", None) or "my"
+        target_cid = new_state.get("prompt_chat_id") or job.chat_id or job.user_id
+        target_mid = new_state.get("prompt_message_id") or getattr(job, "status_message_id", None)
+        if target_mid:
+            await refresh_choice_prompt(
+                bot,
+                chat_id=target_cid,
+                message_id=target_mid,
+                job_id=str(job.id),
+                kind=KIND_CLONE,
+                lang=lang,
+                state=new_state,
+            )
+        else:
+            sent_mid = await deliver_choice_prompt(
+                bot,
+                chat_id=target_cid,
+                message_id=None,
+                job_id=str(job.id),
+                kind=KIND_CLONE,
+                lang=lang,
+                state=new_state,
+            )
+            if sent_mid:
+                new_state["prompt_chat_id"] = target_cid
+                new_state["prompt_message_id"] = sent_mid
+                await session.execute(
+                    update(Job)
+                    .where(Job.id == job.id, Job.status == WAITING)
+                    .values(voice_choice_state=dump_choice_state(new_state))
+                    .execution_options(synchronize_session=False)
+                )
+                await session.commit()
+                job.voice_choice_state = dump_choice_state(new_state)
+
+    logger.info(
+        "free_gpu_event action=promoted trigger=%s job=%s user=%s done_units=%d total_units=%d",
+        trigger,
+        job.id,
+        job.user_id,
+        int(new_state.get("completed_units") or 0),
+        max(1, int(new_state.get("total_units") or 1)),
+    )
+    return True
+
 
 async def _flip_to_queued(session, job: Job, state: dict) -> bool:
     if is_free_choice_state(state):
@@ -846,10 +961,61 @@ async def _sweep_one(
             sweep_ctx["still_parked_paid"] += 1
         return
 
+    from app.services import free_gpu_overflow as _free_gpu
+
+    # Free GPU batch overflow: jobs already promoted into the GPU backup queue are
+    # owned exclusively by `_free_gpu_batch_loop` (skip HF resume and HF expiry).
+    if _free_gpu.is_free_gpu_queued(state):
+        counts["still_parked"] += 1
+        if sweep_ctx is not None:
+            sweep_ctx["still_parked_free"] += 1
+        return
+
     # Free congestion park evaluation:
     # §2.2: Use first_parked_at (never reset) for the 2 h total-park-age valve.
     first_pa = free_park_first_parked_at(state)
-    if first_pa > 0 and (now - first_pa) > FREE_PARK_SAFETY_VALVE_SECONDS:
+    resume_count = free_park_resume_count(state)
+    valve_expired = first_pa > 0 and (now - first_pa) > FREE_PARK_SAFETY_VALVE_SECONDS
+    cap_reached = resume_count >= FREE_PARK_RESUME_CAP
+
+    # Trigger A (Free Clone GPU Batch Overflow, 2026-12-02): when enabled, intercept
+    # free parks at resume-cap or 2 h valve BEFORE `_expire_parked_job` deletes dp_refs.
+    if _free_gpu.free_gpu_overflow_enabled() and kind_lbl == KIND_CLONE:
+        promote_cap = min(FREE_PARK_RESUME_CAP, _free_gpu.free_gpu_promote_after_resumes())
+        trigger_a: Optional[str] = None
+        if valve_expired:
+            trigger_a = FREE_PARK_EXPIRED_REASON
+        elif resume_count >= promote_cap:
+            trigger_a = FREE_PARK_RESUME_CAP_REASON
+
+        if trigger_a is not None:
+            dec = _free_gpu.check_promotion_guards(
+                int(job.user_id),
+                getattr(job, "input_text", None),
+                now=now,
+            )
+            if dec.allowed:
+                promoted = await promote_free_park_to_gpu_queue(
+                    session, job, state, bot, trigger=trigger_a, now=now
+                )
+                if promoted:
+                    counts["still_parked"] += 1
+                    if sweep_ctx is not None:
+                        sweep_ctx["still_parked_free"] += 1
+                        sweep_ctx["promoted_free_gpu"] = int(sweep_ctx.get("promoted_free_gpu") or 0) + 1
+                    return
+            else:
+                if dec.reason in ("per_user", "dedup_user_24h", "dedup_sybil"):
+                    _free_gpu.record_free_block_reason(dec.reason, now=now)
+                logger.info(
+                    "free_gpu_event action=skipped_guard trigger=%s reason=%s job=%s user=%s",
+                    trigger_a,
+                    dec.reason,
+                    job.id,
+                    job.user_id,
+                )
+
+    if valve_expired:
         await _expire_parked_job(session, job, state, bot, reason_tag=FREE_PARK_EXPIRED_REASON)
         counts["expired"] += 1
         if sweep_ctx is not None:
@@ -858,8 +1024,7 @@ async def _sweep_one(
 
     # §2.1: Resume cap — if we have already hit FREE_PARK_RESUME_CAP resumes,
     # the next would-be resume instead expires with the cap tag.
-    resume_count = free_park_resume_count(state)
-    if resume_count >= FREE_PARK_RESUME_CAP:
+    if cap_reached:
         logger.info(
             "Free parked job %s reached resume cap (%d/%d); expiring with reason=%s",
             job.id, resume_count, FREE_PARK_RESUME_CAP, FREE_PARK_RESUME_CAP_REASON,

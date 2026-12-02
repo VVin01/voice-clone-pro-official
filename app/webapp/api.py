@@ -3664,11 +3664,16 @@ def _format_voice_bal_short(seconds: int) -> str:
 
 
 def _serialize_voice_choice_meta(raw_state: Any, lang: str = "my") -> Optional[dict]:
+    from app.services import free_gpu_overflow as _fg
+
     st = _voice_choice.parse_choice_state(raw_state)
     if not st:
         return None
     kind = str(st.get("kind") or _voice_choice.KIND_CLONE)
-    if _voice_choice.is_free_choice_state(st) and kind != _voice_choice.KIND_RECAP:
+    is_fg_overflow = _fg.is_free_gpu_queued(st)
+    if is_fg_overflow:
+        eta = ""
+    elif _voice_choice.is_free_choice_state(st) and kind != _voice_choice.KIND_RECAP:
         from app.services import hf_pool_ledger as _hf_ledger
 
         eta = _hf_ledger.congestion_resume_eta_label()
@@ -3686,6 +3691,8 @@ def _serialize_voice_choice_meta(raw_state: Any, lang: str = "my") -> Optional[d
         "prompt_text": _voice_choice.choice_prompt_text(kind, lang, eta=eta, state=st),
         "can_edge_all": kind == _voice_choice.KIND_RECAP,
     }
+    if is_fg_overflow:
+        out["overflow"] = True
     if st.get("tier"):
         out["tier"] = st.get("tier")
     return out
@@ -5844,10 +5851,17 @@ def _live_job_payload(
         "finished_at": finished.isoformat() if finished else None,
     }
     if status == JobStatus.WAITING_CHOICE.value:
+        from app.services import free_gpu_overflow as _fg
+
         _vc_st = _voice_choice.parse_choice_state(getattr(job, "voice_choice_state", None))
         payload["choice"] = _vc_st.get("choice") if _vc_st else None
         if _vc_st and _vc_st.get("tier"):
             payload["tier"] = _vc_st.get("tier")
+        if _vc_st and _fg.is_free_gpu_queued(_vc_st):
+            payload["overflow"] = True
+            payload["eta_seconds"] = None
+            payload["eta_range_seconds"] = None
+            payload["eta_overrun"] = False
     return payload
 
 
@@ -6089,6 +6103,13 @@ async def _cleanup_cancelled_parked_voice_job(job: Job) -> None:
         str(job.id), getattr(job, "source_audio_path", None)
     )
     if st is not None:
+        try:
+            from app.services import free_gpu_overflow as _fg
+
+            if _fg.is_free_gpu_queued(st):
+                _fg.release_free_gpu_promotion_on_cancel(job.user_id, str(job.id))
+        except Exception:
+            pass
         parked_at = float(st.get("parked_at") or 0.0)
         wait_s = max(0.0, time.time() - parked_at) if parked_at > 0 else 0.0
         tier_lbl = (
@@ -15926,6 +15947,44 @@ async def get_admin_gpu_status(
             }
         )
 
+    from app.services import free_gpu_overflow as _fg
+
+    free_cost_stmt = (
+        select(
+            JobCostTelemetry.runtime_seconds,
+            JobCostTelemetry.estimated_cost_usd,
+        )
+        .where(
+            JobCostTelemetry.provider == _fg.FREE_GPU_PROVIDER,
+            JobCostTelemetry.created_at >= today_cutoff,
+        )
+    )
+    free_cost_rows = (await db.execute(free_cost_stmt)).all()
+    free_today_cost_usd = sum(float(c_usd or 0.0) for _, c_usd in free_cost_rows)
+    free_today_gpu_s = sum(float(rt_s or 0.0) for rt_s, _ in free_cost_rows)
+
+    q_stmt = select(Job.voice_choice_state).where(
+        Job.status == JobStatus.WAITING_CHOICE.value,
+        Job.voice_choice_state.is_not(None),
+    )
+    q_rows = (await db.execute(q_stmt)).scalars().all()
+    fg_queue_depth = 0
+    fg_oldest_queued_at: Optional[float] = None
+    for raw_vc in q_rows:
+        vc_st = _voice_choice.parse_choice_state(raw_vc)
+        if not vc_st or not _fg.is_free_gpu_queued(vc_st):
+            continue
+        fg_queue_depth += 1
+        ov_meta = _fg.get_gpu_overflow_meta(vc_st) or {}
+        q_at = float(ov_meta.get("queued_at") or vc_st.get("parked_at") or 0.0)
+        if q_at > 0.0 and (fg_oldest_queued_at is None or q_at < fg_oldest_queued_at):
+            fg_oldest_queued_at = q_at
+    fg_oldest_wait_s = (
+        max(0.0, now_ts - fg_oldest_queued_at)
+        if fg_oldest_queued_at is not None
+        else 0.0
+    )
+
     st = _gpu_mod.load_state(force=True)
     acct = _gpu_mod.resolve_account()
     bal_info = st.get("balance") or {}
@@ -15933,6 +15992,31 @@ async def get_admin_gpu_status(
     br_info = st.get("breaker") or {}
     hp_info = st.get("health") or {}
     rec_info = st.get("reconcile") or {}
+
+    fg_st = _fg.load_free_state(force=True, now=now_ts)
+    fg_enabled = _fg.free_gpu_overflow_enabled()
+    fg_paused = _fg.free_gpu_queue_paused()
+    fg_budget_usd = _fg.free_gpu_daily_budget_usd()
+    fg_floor_usd = _fg.free_gpu_min_balance_usd()
+    fg_spend_usd = max(float(fg_st.get("spend_usd") or 0.0), free_today_cost_usd)
+    fg_gpu_s = max(float(fg_st.get("gpu_s") or 0.0), free_today_gpu_s)
+    if fg_budget_usd > 0.0:
+        fg_budget_pct = min(100.0, round((fg_spend_usd / fg_budget_usd) * 100.0, 1))
+    else:
+        fg_budget_pct = 100.0 if fg_spend_usd > 0.0 else 0.0
+    fg_bal_above_floor = bool(bal_est is not None and bal_est >= fg_floor_usd)
+
+    raw_block_reason = str(fg_st.get("last_block_reason") or "").strip()
+    if not fg_enabled:
+        fg_last_block_reason = "disabled"
+    elif fg_paused:
+        fg_last_block_reason = "paused"
+    elif raw_block_reason:
+        fg_last_block_reason = raw_block_reason
+    elif bal_est is not None and bal_est < fg_floor_usd:
+        fg_last_block_reason = "floor"
+    else:
+        fg_last_block_reason = ""
 
     return {
         "configured": acct is not None,
@@ -15975,6 +16059,57 @@ async def get_admin_gpu_status(
             "total_cost_est_usd": round(today_cost_usd, 6),
             "total_gpu_seconds_used": round(today_gpu_s, 2),
             "jobs": today_jobs[:50],
+        },
+        "free_overflow": {
+            "enabled": fg_enabled,
+            "paused": fg_paused,
+            "flush_requested_at": _fg.free_gpu_flush_requested_at(),
+            "today": {
+                "spend_usd": round(fg_spend_usd, 6),
+                "daily_budget_usd": round(fg_budget_usd, 4),
+                "budget_pct": fg_budget_pct,
+                "batches_dispatched": int(fg_st.get("batches_dispatched") or 0),
+                "max_batches_per_day": _fg.free_gpu_max_batches_per_day(),
+                "jobs_rescued": int(fg_st.get("jobs_rescued") or 0),
+                "jobs_failed": int(fg_st.get("jobs_failed") or 0),
+                "gpu_seconds_used": round(fg_gpu_s, 2),
+                "cold_start_s": round(float(fg_st.get("cold_s") or 0.0), 2),
+            },
+            "queue": {
+                "depth": fg_queue_depth,
+                "oldest_wait_s": round(fg_oldest_wait_s, 1),
+            },
+            "balance": {
+                "balance_est_usd": bal_est,
+                "min_balance_usd": round(fg_floor_usd, 4),
+                "above_floor": fg_bal_above_floor,
+            },
+            "last_block_reason": fg_last_block_reason,
+            "last_block_ts": float(fg_st.get("last_block_ts") or 0.0),
+            "settings": {
+                "free_gpu_overflow_enabled": fg_enabled,
+                "free_gpu_daily_budget_usd": fg_budget_usd,
+                "free_gpu_max_batches_per_day": _fg.free_gpu_max_batches_per_day(),
+                "free_gpu_batch_size": _fg.free_gpu_batch_size(),
+                "free_gpu_backstop_wait_s": _fg.free_gpu_backstop_wait_s(),
+                "free_gpu_backstop_min_jobs": _fg.free_gpu_backstop_min_jobs(),
+                "free_gpu_min_balance_usd": fg_floor_usd,
+                "free_gpu_max_jobs_per_user_per_day": _fg.free_gpu_max_jobs_per_user_per_day(),
+                "free_gpu_promote_after_resumes": _fg.free_gpu_promote_after_resumes(),
+                "free_gpu_queue_paused": fg_paused,
+            },
+            "defaults": {
+                "free_gpu_overflow_enabled": False,
+                "free_gpu_daily_budget_usd": 0.50,
+                "free_gpu_max_batches_per_day": 6,
+                "free_gpu_batch_size": 10,
+                "free_gpu_backstop_wait_s": 7200,
+                "free_gpu_backstop_min_jobs": 5,
+                "free_gpu_min_balance_usd": 3.00,
+                "free_gpu_max_jobs_per_user_per_day": 1,
+                "free_gpu_promote_after_resumes": 6,
+                "free_gpu_queue_paused": False,
+            },
         },
     }
 
@@ -17483,6 +17618,17 @@ class AdminSettingsPayload(BaseModel):
     gpu_tier_mode: Optional[str] = None
     gpu_active_account: Optional[str] = None
     gpu_canary_user_ids: Optional[str] = None
+    free_gpu_overflow_enabled: Optional[bool] = None
+    free_gpu_daily_budget_usd: Optional[float] = None
+    free_gpu_max_batches_per_day: Optional[int] = None
+    free_gpu_batch_size: Optional[int] = None
+    free_gpu_backstop_wait_s: Optional[int] = None
+    free_gpu_backstop_min_jobs: Optional[int] = None
+    free_gpu_min_balance_usd: Optional[float] = None
+    free_gpu_max_jobs_per_user_per_day: Optional[int] = None
+    free_gpu_promote_after_resumes: Optional[int] = None
+    free_gpu_queue_paused: Optional[bool] = None
+    free_gpu_flush_requested_at: Optional[float] = None
 
 
 @api_router.get("/admin/settings")
@@ -17573,6 +17719,17 @@ async def get_admin_settings(
         "gpu_tier_mode": str(getattr(settings, "gpu_tier_mode", "off") or "off"),
         "gpu_active_account": str(getattr(settings, "gpu_active_account", "primary") or "primary"),
         "gpu_canary_user_ids": str(getattr(settings, "gpu_canary_user_ids", "") or ""),
+        "free_gpu_overflow_enabled": bool(getattr(settings, "free_gpu_overflow_enabled", False)),
+        "free_gpu_daily_budget_usd": float(getattr(settings, "free_gpu_daily_budget_usd", 0.50)),
+        "free_gpu_max_batches_per_day": int(getattr(settings, "free_gpu_max_batches_per_day", 6)),
+        "free_gpu_batch_size": int(getattr(settings, "free_gpu_batch_size", 10)),
+        "free_gpu_backstop_wait_s": int(getattr(settings, "free_gpu_backstop_wait_s", 7200)),
+        "free_gpu_backstop_min_jobs": int(getattr(settings, "free_gpu_backstop_min_jobs", 5)),
+        "free_gpu_min_balance_usd": float(getattr(settings, "free_gpu_min_balance_usd", 3.00)),
+        "free_gpu_max_jobs_per_user_per_day": int(getattr(settings, "free_gpu_max_jobs_per_user_per_day", 1)),
+        "free_gpu_promote_after_resumes": int(getattr(settings, "free_gpu_promote_after_resumes", 6)),
+        "free_gpu_queue_paused": bool(getattr(settings, "free_gpu_queue_paused", False)),
+        "free_gpu_flush_requested_at": float(getattr(settings, "free_gpu_flush_requested_at", 0.0)),
     }
 
 
@@ -17965,6 +18122,80 @@ def _validate_admin_settings_updates(updates: dict) -> dict:
             if len(raw_ids) > 500:
                 raise HTTPException(status_code=400, detail="gpu_canary_user_ids too long")
             cleaned[key] = raw_ids
+        elif key in ("free_gpu_overflow_enabled", "free_gpu_queue_paused"):
+            cleaned[key] = bool(value)
+        elif key == "free_gpu_daily_budget_usd":
+            try:
+                v = float(value)
+            except (TypeError, ValueError):
+                v = -1.0
+            if not math.isfinite(v) or v < 0.0 or v > 100.0:
+                raise HTTPException(status_code=400, detail="free_gpu_daily_budget_usd must be between 0 and 100")
+            cleaned[key] = round(v, 4)
+        elif key == "free_gpu_max_batches_per_day":
+            try:
+                v = int(value)
+            except (TypeError, ValueError):
+                v = -1
+            if v < 0 or v > 100:
+                raise HTTPException(status_code=400, detail="free_gpu_max_batches_per_day must be between 0 and 100")
+            cleaned[key] = v
+        elif key == "free_gpu_batch_size":
+            try:
+                v = int(value)
+            except (TypeError, ValueError):
+                v = -1
+            if v < 1 or v > 50:
+                raise HTTPException(status_code=400, detail="free_gpu_batch_size must be between 1 and 50")
+            cleaned[key] = v
+        elif key == "free_gpu_backstop_wait_s":
+            try:
+                v = int(value)
+            except (TypeError, ValueError):
+                v = -1
+            if v < 0 or v > 86400:
+                raise HTTPException(status_code=400, detail="free_gpu_backstop_wait_s must be between 0 and 86400")
+            cleaned[key] = v
+        elif key == "free_gpu_backstop_min_jobs":
+            try:
+                v = int(value)
+            except (TypeError, ValueError):
+                v = -1
+            if v < 1 or v > 50:
+                raise HTTPException(status_code=400, detail="free_gpu_backstop_min_jobs must be between 1 and 50")
+            cleaned[key] = v
+        elif key == "free_gpu_min_balance_usd":
+            try:
+                v = float(value)
+            except (TypeError, ValueError):
+                v = -1.0
+            if not math.isfinite(v) or v < 0.0 or v > 500.0:
+                raise HTTPException(status_code=400, detail="free_gpu_min_balance_usd must be between 0 and 500")
+            cleaned[key] = round(v, 4)
+        elif key == "free_gpu_max_jobs_per_user_per_day":
+            try:
+                v = int(value)
+            except (TypeError, ValueError):
+                v = -1
+            if v < 0 or v > 20:
+                raise HTTPException(status_code=400, detail="free_gpu_max_jobs_per_user_per_day must be between 0 and 20")
+            cleaned[key] = v
+        elif key == "free_gpu_promote_after_resumes":
+            try:
+                v = int(value)
+            except (TypeError, ValueError):
+                v = -1
+            if v < 1 or v > 6:
+                raise HTTPException(status_code=400, detail="free_gpu_promote_after_resumes must be between 1 and 6")
+            cleaned[key] = v
+        elif key == "free_gpu_flush_requested_at":
+            try:
+                v = float(value)
+            except (TypeError, ValueError):
+                v = -1.0
+            if not math.isfinite(v) or v < 0.0:
+                raise HTTPException(status_code=400, detail="free_gpu_flush_requested_at must be >= 0")
+            cleaned[key] = round(v, 3)
     return cleaned
 
 
@@ -19489,6 +19720,7 @@ async def get_admin_analytics(
     gemini_text_usd = 0.0
     gemini_tts_usd = 0.0
     gpu_usd = 0.0
+    gpu_free_overflow_usd = 0.0
     bandwidth_usd = 0.0
     gemini_in_tok = 0
     gemini_out_tok = 0
@@ -19508,9 +19740,11 @@ async def get_admin_analytics(
             gemini_requests += int(c_reqs or 0)
         elif prov == "gemini_tts":
             gemini_tts_usd += usd
-        elif prov in ("voxcpm", "runpod", "gpu"):
+        elif prov in ("voxcpm", "runpod", "runpod_free", "gpu"):
             gpu_usd += usd
             gpu_runtime_sec += float(c_rt or 0.0)
+            if prov == "runpod_free":
+                gpu_free_overflow_usd += usd
         elif prov == "bandwidth":
             bandwidth_usd += usd
             bandwidth_bytes += int(c_bytes or 0)
@@ -19571,6 +19805,7 @@ async def get_admin_analytics(
             "gemini_text_usd": round(gemini_text_usd, 6),
             "gemini_tts_usd": round(gemini_tts_usd, 6),
             "gpu_usd": round(gpu_usd, 6),
+            "gpu_free_overflow_usd": round(gpu_free_overflow_usd, 6),
             "bandwidth_usd": round(bandwidth_usd, 6),
             "storage_usd": round(storage_usd, 6),
             "total_cost_usd": round(total_cost_usd, 4),

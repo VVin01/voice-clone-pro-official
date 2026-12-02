@@ -12278,4 +12278,176 @@ html[data-theme="dark"] #tab-admin .adm-gpu-tile-num {
     font-size: 11.5px;
     line-height: 1.45;
     color: var(--text-muted, #475569);
+    overflow-wrap: anywhere;
+}
+
+/* Free Clone GPU Batch Overflow (Round 3, 2026-12-02): Admin control surface */
+#tab-admin .adm-fg-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+}
+#tab-admin .adm-fg-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+#tab-admin .adm-fg-title {
+    font-size: 13px;
+    font-weight: 700;
+    line-height: 1.5;
+    color: var(--text, #0f172a);
+    min-width: 0;
+    overflow-wrap: break-word;
+}
+html[data-theme="dark"] #tab-admin .adm-fg-title {
+    color: var(--text, #f8fafc);
+}
+#tab-admin .adm-fg-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+#tab-admin .adm-fg-pill.is-on {
+    background: rgba(16, 185, 129, 0.16);
+    color: #047857;
+    border: 1px solid rgba(16, 185, 129, 0.35);
+}
+html[data-theme="dark"] #tab-admin .adm-fg-pill.is-on {
+    color: #6ee7b7;
+}
+#tab-admin .adm-fg-pill.is-paused {
+    background: rgba(245, 158, 11, 0.16);
+    color: #b45309;
+    border: 1px solid rgba(245, 158, 11, 0.35);
+}
+html[data-theme="dark"] #tab-admin .adm-fg-pill.is-paused {
+    color: #fcd34d;
+}
+#tab-admin .adm-fg-pill.is-off {
+    background: rgba(148, 163, 184, 0.18);
+    color: var(--text-muted, #475569);
+    border: 1px solid rgba(148, 163, 184, 0.32);
+}
+#tab-admin .adm-fg-spend-card {
+    padding: 12px;
+    border-radius: 14px;
+    background: var(--surface-1, #ffffff);
+    border: 1px solid var(--border-glass, rgba(15, 23, 42, 0.10));
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+html[data-theme="dark"] #tab-admin .adm-fg-spend-card {
+    background: rgba(15, 23, 42, 0.72);
+    border-color: rgba(148, 163, 184, 0.16);
+}
+#tab-admin .adm-fg-spend-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+#tab-admin .adm-fg-spend-lbl {
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.5;
+    color: var(--text-muted, #475569);
+}
+#tab-admin .adm-fg-spend-val {
+    font-size: 13.5px;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    color: var(--text, #0f172a);
+}
+html[data-theme="dark"] #tab-admin .adm-fg-spend-val {
+    color: var(--text, #f8fafc);
+}
+#tab-admin .adm-fg-bar-track {
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.22);
+    overflow: hidden;
+}
+#tab-admin .adm-fg-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #0284c7, #10b981);
+    transition: width 0.25s ease;
+}
+#tab-admin .adm-fg-bar-fill.is-warn {
+    background: linear-gradient(90deg, #d97706, #f59e0b);
+}
+#tab-admin .adm-fg-bar-fill.is-full {
+    background: linear-gradient(90deg, #dc2626, #ef4444);
+}
+#tab-admin .adm-fg-spend-sub {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-muted, #475569);
+    font-variant-numeric: tabular-nums;
+}
+#tab-admin .adm-fg-actions-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+@media (max-width: 375px) {
+    #tab-admin .adm-fg-actions-row {
+        grid-template-columns: 1fr;
+    }
+}
+#tab-admin .adm-fg-action-btn {
+    width: 100%;
+    min-width: 0;
+    white-space: normal;
+    text-align: center;
+    line-height: 1.45;
+    padding: 9px 10px;
+    font-size: 12px;
+}
+#tab-admin .adm-fg-param {
+    gap: 4px;
+    min-width: 0;
+}
+#tab-admin .adm-fg-param-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+#tab-admin .adm-fg-def-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.3;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(2, 132, 199, 0.12);
+    color: #0369a1;
+    white-space: nowrap;
+}
+html[data-theme="dark"] #tab-admin .adm-fg-def-badge {
+    background: rgba(56, 189, 248, 0.15);
+    color: #7dd3fc;
+}
+#tab-admin .adm-fg-param-hint {
+    margin: 2px 0 0;
+    padding-top: 2px;
+    font-size: 11px;
+    line-height: 1.7;
+    color: var(--text-muted, #475569);
+    overflow-wrap: break-word;
 }

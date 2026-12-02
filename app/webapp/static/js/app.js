@@ -1568,6 +1568,7 @@ function liveJobStageText(job) {
     if (job.status === "SCRIPT_READY") return t("hist_script_ready_badge");
     // Batch DP: a parked job is waiting on its owner's voice choice
     if (job.status === "WAITING_CHOICE") {
+        if (job.overflow) return t("live_job_status_free_overflow");
         return job.choice === "wait"
             ? t("live_job_status_waiting_capacity")
             : t("live_job_status_waiting_choice");
@@ -1712,10 +1713,10 @@ function liveJobsSheetRowHtml(job) {
     let action = "";
     if (isWaiting) {
         const cancelLbl = job.tier === "free" ? t("dp_btn_cancel_free") : t("dp_btn_cancel");
-        if (job.choice !== "wait") {
+        if (!job.overflow && job.choice !== "wait") {
             action = `<button type="button" class="mini-chip" onclick="submitLiveJobVoiceChoice('${job.id}','wait')">${t("dp_btn_wait")}</button> `;
         }
-        if (isRecap) {
+        if (!job.overflow && isRecap) {
             action += `<button type="button" class="mini-chip" onclick="submitLiveJobVoiceChoice('${job.id}','edge_all')">${t("dp_btn_edge_all")}</button> `;
         }
         action += `<button type="button" class="mini-chip" onclick="submitLiveJobVoiceChoice('${job.id}','cancel')">${cancelLbl}</button>`;
@@ -5828,10 +5829,14 @@ function startJobPolling(jobId) {
                 setVoiceStage("working");
                 const vcChoice = data.voice_choice && data.voice_choice.choice ? data.voice_choice.choice : null;
                 const vcTier = data.voice_choice && data.voice_choice.tier ? data.voice_choice.tier : null;
+                const vcOverflow = !!(data.voice_choice && data.voice_choice.overflow);
+                if (cancelBtn) { cancelBtn.disabled = false; cancelBtn.classList.remove("hidden"); }
                 if (progressFill) paintProgressBarFill(progressFill, { status: "WAITING_CHOICE", progress_percent: 0 });
-                if (statusMsg) statusMsg.innerText = vcChoice === "wait" ? t("live_job_status_waiting_capacity") : t("live_job_status_waiting_choice");
-                if (etaText) etaText.innerText = t("recap_waiting_choice_bot_hint");
-                LiveJobs.track({ id: jobId, kind: "voice", status: "WAITING_CHOICE", choice: vcChoice, tier: vcTier, progress_percent: 0, stage_index: 0, stage_total: 1 });
+                if (statusMsg) statusMsg.innerText = vcOverflow
+                    ? t("live_job_status_free_overflow")
+                    : (vcChoice === "wait" ? t("live_job_status_waiting_capacity") : t("live_job_status_waiting_choice"));
+                if (etaText) etaText.innerText = vcOverflow ? "" : t("recap_waiting_choice_bot_hint");
+                LiveJobs.track({ id: jobId, kind: "voice", status: "WAITING_CHOICE", choice: vcChoice, tier: vcTier, overflow: vcOverflow, progress_percent: 0, stage_index: 0, stage_total: 1 });
             } else if (data.status === "RUNNING") {
                 setVoiceStage("working");
                 if (spinner) { spinner.innerText = "⚡"; if (spinner.classList) spinner.classList.add("spinner-wave"); }

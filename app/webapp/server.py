@@ -702,6 +702,16 @@ async def lifespan(app: FastAPI):
                 except Exception:
                     _bot = None
                 try:
+                    try:
+                        from app.db.session import AsyncSessionLocal as _VcASL
+                        from app.services.dynamic_settings import (
+                            refresh_dynamic_settings_if_changed as _vc_refresh,
+                        )
+
+                        async with _VcASL() as _vc_s:
+                            await _vc_refresh(_vc_s)
+                    except Exception:
+                        pass
                     await _vc.sweep_parked_jobs(bot=_bot)
                 finally:
                     if _bot is not None:
@@ -817,12 +827,54 @@ async def lifespan(app: FastAPI):
             interval = _gpu_mod.balance_check_interval_s()
             await asyncio.sleep(interval + random.uniform(0.0, 5.0))
 
+    # Free Clone GPU Batch Overflow dispatcher (60 s sweep, primary-only, default OFF).
+    # Dedicated loop decoupled from run_worker_loop so paid jobs are never blocked.
+    async def _free_gpu_batch_loop():
+        import logging
+        import random
+
+        from app.config import settings as _fg_settings
+        from app.services import free_gpu_batch as _fg_batch
+
+        _log = logging.getLogger("FreeGpuBatchLoop")
+        if not getattr(_fg_settings, "instance_primary", True):
+            _log.info("Secondary instance (INSTANCE_PRIMARY=0): free GPU batch loop disabled.")
+            return
+        await asyncio.sleep(random.uniform(2.0, 6.0))
+        while not _SHUTTING_DOWN:
+            try:
+                _bot = None
+                try:
+                    if getattr(_fg_settings, "bot_token", ""):
+                        from aiogram.client.default import DefaultBotProperties
+                        from aiogram.enums import ParseMode
+                        from app.services.telegram_bot_factory import create_telegram_bot as _create_fg_bot
+
+                        _bot = _create_fg_bot(
+                            token=getattr(_fg_settings, "bot" + "_token"),
+                            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+                        )
+                except Exception:
+                    _bot = None
+                try:
+                    await _fg_batch.sweep_free_gpu_queue(bot=_bot)
+                finally:
+                    if _bot is not None:
+                        try:
+                            await _bot.session.close()
+                        except Exception:
+                            pass
+            except Exception:
+                _log.warning("Free GPU batch dispatcher cycle failed", exc_info=True)
+            await asyncio.sleep(_fg_batch.FREE_GPU_SWEEP_INTERVAL_S)
+
     cleanup_task = asyncio.create_task(_periodic_cleanup())
     recap_worker_task = asyncio.create_task(_recap_queue_worker())
     voice_choice_task = asyncio.create_task(_voice_choice_resumer())
     hf_reconciler_task = asyncio.create_task(_hf_pool_reconciler())
     hf_calibration_task = asyncio.create_task(_hf_calibration_scheduler())
     gpu_guard_task = asyncio.create_task(gpu_guard_loop())
+    free_gpu_batch_task = asyncio.create_task(_free_gpu_batch_loop())
 
     # Telegram webhook registration when in webhook mode and bot attached
     try:
@@ -860,6 +912,7 @@ async def lifespan(app: FastAPI):
         hf_reconciler_task.cancel()
         hf_calibration_task.cancel()
         gpu_guard_task.cancel()
+        free_gpu_batch_task.cancel()
 
         try:
             from app.services.key_rotation import flush_all_persistence

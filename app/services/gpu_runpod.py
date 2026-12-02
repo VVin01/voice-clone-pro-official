@@ -664,7 +664,19 @@ def parse_gpu_route_state(raw: str | None) -> dict[str, Any]:
             pass
     if parsed.get("hybrid_escalated") is True:
         out["hybrid_escalated"] = True
+    lane = str(parsed.get("lane") or "").strip().lower()
+    if lane == "free_batch":
+        out["lane"] = lane
+    bid = str(parsed.get("batch_id") or "").strip()
+    if bid:
+        out["batch_id"] = bid[:48]
     return out
+
+
+def is_free_batch_gpu_route(raw: str | None) -> bool:
+    """True when ``Job.gpu_route_state`` belongs to the Free GPU batch overflow lane."""
+    st = parse_gpu_route_state(raw)
+    return st.get("route") == "gpu" and st.get("lane") == "free_batch"
 
 
 def dump_gpu_route_state(state: Mapping[str, Any]) -> str:
@@ -680,6 +692,12 @@ def reset_gpu_state_for_tests() -> None:
     with _REROUTE_LOCK:
         _REROUTED_JOBS.clear()
     _RESERVE_FALLBACK_LOGGED = False
+    try:
+        from app.services import free_gpu_overflow as _free_gpu
+
+        _free_gpu.reset_free_gpu_state_for_tests()
+    except Exception:
+        pass
 
 
 # ── Breaker ─────────────────────────────────────────────────────────
@@ -774,8 +792,23 @@ def job_cost_estimate_usd(
     return round(cost_per_s_usd() * secs * reconcile_k(state), 6)
 
 
-def record_spend(cost_usd: float, *, raw_usd: float | None = None) -> None:
-    """Accumulate a slice/job cost estimate against the balance snapshot."""
+def record_spend(
+    cost_usd: float,
+    *,
+    raw_usd: float | None = None,
+    provider: str = "runpod",
+    gpu_s: float = 0.0,
+    cold_s: float = 0.0,
+    now: float | None = None,
+) -> None:
+    """Accumulate a slice/job cost estimate against the shared RunPod balance snapshot.
+
+    Both paid (``provider="runpod"``) and free overflow (``provider="runpod_free"``)
+    slices MUST call this so ``spend_since_snapshot_usd`` and ``reconcile.raw_sum_usd``
+    stay matched to the single RunPod account ``clientBalance`` (preventing reconcile
+    factor ``k`` drift). When ``provider="runpod_free"``, free daily spend is also
+    ledgered separately in ``aj_gpu:free_state``.
+    """
     amt = max(0.0, float(cost_usd or 0.0))
     if amt <= 0:
         return
@@ -792,6 +825,14 @@ def record_spend(cost_usd: float, *, raw_usd: float | None = None) -> None:
         update_state(_mut)
     except Exception:
         logger.debug("gpu: record_spend failed", exc_info=True)
+
+    if str(provider or "runpod").strip().lower() == "runpod_free":
+        try:
+            from app.services import free_gpu_overflow as _free_gpu
+
+            _free_gpu.record_free_spend(amt, gpu_s=gpu_s, cold_s=cold_s, now=now)
+        except Exception:
+            logger.debug("gpu: record_free_spend hook failed", exc_info=True)
 
 
 # ── Eligibility ─────────────────────────────────────────────────────
@@ -1718,6 +1759,7 @@ __all__ = [
     "decode_audio_to_wav",
     "health_throttled_empty",
     "parse_gpu_route_state",
+    "is_free_batch_gpu_route",
     "dump_gpu_route_state",
     "hybrid_enabled",
     "hybrid_max_chars",
