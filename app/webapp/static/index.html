@@ -2905,9 +2905,18 @@
                 <div class="adm-screen hidden" id="adm-screen-settings">
                     <div class="card-label adm-settings-master-title mb-2" data-i18n="admin_settings_header">⚙️ စနစ် ဆက်တင်များ</div>
                     <div class="card glass vcp-card mb-3" id="monolith-adm-pricing-vault">
-                        <div class="flex items-center justify-between gap-2 mb-2">
+                        <div class="monolith-vault-head">
                             <span class="card-label" data-i18n="monolith_pricing_vault_title">ဈေးနှုန်း အမြန်ပြင်ဆင်ရန်</span>
-                            <button type="button" class="mini-chip" onclick="loadAdminPricing()" data-i18n="btn_refresh">ပြန်စစ်မည်</button>
+                            <div class="monolith-vault-actions">
+                                <button type="button" class="mini-chip monolith-vault-new-btn" id="btn-monolith-new-plan" onclick="openMonolithPricingCreateSheet()" data-i18n="monolith_pricing_new_btn">+ Plan အသစ်</button>
+                                <button type="button" class="mini-chip" onclick="loadAdminPricing()" data-i18n="btn_refresh">ပြန်စစ်မည်</button>
+                            </div>
+                        </div>
+                        <div class="monolith-vault-cat-strip" id="monolith-pricing-cat-btns" role="tablist">
+                            <button type="button" class="mini-chip active" data-mpcat="all" onclick="filterMonolithPricing('all')" data-i18n="adm_price_filter_all">အားလုံး</button>
+                            <button type="button" class="mini-chip" data-mpcat="voice" onclick="filterMonolithPricing('voice')" data-i18n="adm_price_filter_voice">အသံ</button>
+                            <button type="button" class="mini-chip" data-mpcat="recap" onclick="filterMonolithPricing('recap')" data-i18n="adm_price_filter_recap">ဗီဒီယို</button>
+                            <button type="button" class="mini-chip" data-mpcat="combo" onclick="filterMonolithPricing('combo')" data-i18n="adm_price_filter_combo">ပေါင်းစပ်</button>
                         </div>
                         <div id="monolith-adm-pricing-summary" class="space-y-2">
                             <p class="text-muted text-xs" data-i18n="admin_loading">ရယူနေသည်…</p>
@@ -3682,21 +3691,43 @@
                 </div>
 
                 <div class="space-y-2.5 text-xs">
+                    <div id="monolith-ps-create-fields" class="hidden space-y-2.5">
+                        <label class="block space-y-1">
+                            <span class="text-muted" data-i18n="monolith_ps_code_lbl">ပက်ကေ့ချ် ကုဒ်</span>
+                            <input type="text" id="monolith-ps-new-code" class="studio-input w-full px-3 font-mono" placeholder="promo_newyear" maxlength="48" oninput="clearMonolithPricingError()">
+                        </label>
+                        <label class="block space-y-1">
+                            <span class="text-muted" data-i18n="monolith_ps_name_lbl">ပက်ကေ့ချ် အမည်</span>
+                            <input type="text" id="monolith-ps-new-name" class="studio-input w-full px-3" data-i18n-ph="monolith_ps_name_ph" placeholder="နှစ်သစ် ပရိုမို" maxlength="80" oninput="clearMonolithPricingError()">
+                        </label>
+                        <label class="block space-y-1">
+                            <span class="text-muted" data-i18n="monolith_ps_cat_lbl">အမျိုးအစား</span>
+                            <select id="monolith-ps-new-cat" class="studio-input w-full px-3" onchange="clearMonolithPricingError()">
+                                <option value="combo" data-i18n="monolith_ps_cat_combo">ပေါင်းစပ်</option>
+                                <option value="voice" data-i18n="monolith_ps_cat_voice">အသံ</option>
+                                <option value="recap" data-i18n="monolith_ps_cat_recap">ဗီဒီယို Credit</option>
+                            </select>
+                        </label>
+                        <label class="block space-y-1">
+                            <span class="text-muted" data-i18n="monolith_ps_badge_lbl">တံဆိပ် · မထည့်လည်းရ</span>
+                            <input type="text" id="monolith-ps-new-badge" class="studio-input w-full px-3" data-i18n-ph="monolith_ps_badge_ph" placeholder="အထူး 🔥" maxlength="40" oninput="clearMonolithPricingError()">
+                        </label>
+                    </div>
                     <label class="block space-y-1">
                         <span class="text-muted" data-i18n="adm_price_fld_mmk">ဈေးနှုန်း (ကျပ်)</span>
-                        <input type="number" id="monolith-ps-price" class="studio-input w-full px-3 font-extrabold tabular" min="0" step="100" oninput="updateMonolithPricingDiff()">
+                        <input type="number" id="monolith-ps-price" class="studio-input w-full px-3 font-extrabold tabular" min="0" step="100" oninput="updateMonolithPricingDiff(); clearMonolithPricingError()">
                     </label>
                     <label class="block space-y-1">
                         <span class="text-muted" data-i18n="adm_price_fld_min">အသံမိနစ်</span>
-                        <input type="number" id="monolith-ps-min" class="studio-input w-full px-3 tabular" min="0" oninput="updateMonolithPricingDiff()">
+                        <input type="number" id="monolith-ps-min" class="studio-input w-full px-3 tabular" min="0" oninput="updateMonolithPricingDiff(); clearMonolithPricingError()">
                     </label>
                     <label class="block space-y-1">
                         <span class="text-muted" data-i18n="adm_price_fld_cr">Recap Credit</span>
-                        <input type="number" id="monolith-ps-cr" class="studio-input w-full px-3 tabular" min="0" oninput="updateMonolithPricingDiff()">
+                        <input type="number" id="monolith-ps-cr" class="studio-input w-full px-3 tabular" min="0" oninput="updateMonolithPricingDiff(); clearMonolithPricingError()">
                     </label>
                     <label class="block space-y-1">
                         <span class="text-muted" data-i18n="adm_price_fld_vdays">သက်တမ်း (ရက်)</span>
-                        <input type="number" id="monolith-ps-vdays" class="studio-input w-full px-3 tabular" min="0" max="3650" oninput="updateMonolithPricingDiff()">
+                        <input type="number" id="monolith-ps-vdays" class="studio-input w-full px-3 tabular" min="0" max="3650" oninput="updateMonolithPricingDiff(); clearMonolithPricingError()">
                     </label>
                     <div class="m-well rounded-2xl px-3.5 py-2.5 flex items-center justify-between">
                         <span data-i18n="adm_price_fld_active">ဖွင့်ထားမည်</span>
@@ -3709,6 +3740,7 @@
                         <span class="text-muted" data-i18n="monolith_pricing_diff_lbl">ပြောင်းလဲမှု</span>
                         <span id="monolith-ps-diff-txt" class="font-bold tabular">—</span>
                     </div>
+                    <div id="monolith-ps-error" class="hidden monolith-ps-error text-xs" role="alert"></div>
                 </div>
 
                 <div class="space-y-2 pt-1">

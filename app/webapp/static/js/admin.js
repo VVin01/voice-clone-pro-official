@@ -3745,6 +3745,16 @@ window.adminSavePrice = adminSavePrice;
 
 function openAdminPricingShortcut() {
     showAdminSection("settings");
+    if (document.body && document.body.classList.contains("monolith-admin-mode")) {
+        if (!window._adminPricingLoaded && typeof loadAdminPricing === "function") {
+            loadAdminPricing();
+        }
+        const vault = document.getElementById("monolith-adm-pricing-vault");
+        if (vault) {
+            setTimeout(() => vault.scrollIntoView({ behavior: "smooth", block: "start" }), 120);
+        }
+        return;
+    }
     const acc = document.getElementById("adm-acc-pricing");
     if (acc) {
         const wasOpen = acc.open;
@@ -4877,6 +4887,8 @@ let _monolithLastOpsSection = "jobs";
 let _monolithSparkDays = [];
 let _monolithSparkSel = -1;
 let _monolithEditingPlan = null;
+let _monolithPricingMode = "edit";
+let _monolithPricingFilter = "all";
 
 function _monolithSyncAdminChrome(sectionName) {
     const dock = document.getElementById("monolith-adm-dock");
@@ -5068,6 +5080,17 @@ function _monolithPaintAdminOverview(stats) {
     _monolithFetchHeroSparkline();
 }
 
+function filterMonolithPricing(cat) {
+    _monolithPricingFilter = cat || "all";
+    document.querySelectorAll("#monolith-pricing-cat-btns [data-mpcat]").forEach(b => {
+        b.classList.toggle("active", b.getAttribute("data-mpcat") === _monolithPricingFilter);
+    });
+    if (Array.isArray(window._lastAdminPricingPlans)) {
+        _monolithRenderPricingSummary(window._lastAdminPricingPlans);
+    }
+}
+window.filterMonolithPricing = filterMonolithPricing;
+
 function _monolithRenderPricingSummary(plans) {
     const box = document.getElementById("monolith-adm-pricing-summary");
     if (!box) return;
@@ -5076,7 +5099,15 @@ function _monolithRenderPricingSummary(plans) {
         box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
         return;
     }
-    box.innerHTML = list.map(p => {
+    const filtered = _monolithPricingFilter === "all" ? list : list.filter(p => {
+        const g = p.is_topup ? "topup" : String(p.category || "voice").toLowerCase();
+        return g === _monolithPricingFilter;
+    });
+    if (!filtered.length) {
+        box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+        return;
+    }
+    box.innerHTML = filtered.map(p => {
         const code = String(p.code || "");
         const nKey = `admin_plan_name_${code}`;
         const title = (t(nKey) !== nKey) ? t(nKey) : (p.name || code);
@@ -5094,38 +5125,117 @@ function _monolithRenderPricingSummary(plans) {
     }).join("");
 }
 
+function clearMonolithPricingError() {
+    const errEl = document.getElementById("monolith-ps-error");
+    if (!errEl) return;
+    errEl.textContent = "";
+    errEl.classList.add("hidden");
+}
+window.clearMonolithPricingError = clearMonolithPricingError;
+
+function _showMonolithPricingError(msg) {
+    const errEl = document.getElementById("monolith-ps-error");
+    if (errEl) {
+        errEl.textContent = String(msg || _admL("မအောင်မြင်ပါ", "Request failed"));
+        errEl.classList.remove("hidden");
+        try { errEl.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch {}
+    }
+    showStudioToast(String(msg || _admL("မအောင်မြင်ပါ", "Request failed")), "error");
+}
+
+function _extractPricingApiErr(r) {
+    const d = r && r.data ? r.data : {};
+    if (Array.isArray(d.detail)) {
+        return d.detail.map(x => (x && (x.msg || x.message)) || String(x)).join(" · ");
+    }
+    return d.detail || d.message || (r && r.status ? `HTTP ${r.status}` : _admL("မအောင်မြင်ပါ", "Request failed"));
+}
+
 function openMonolithPricingSheet(code) {
     const list = Array.isArray(window._lastAdminPricingPlans) ? window._lastAdminPricingPlans : [];
     const plan = list.find(p => String(p.code) === String(code));
     if (!plan) return;
+    _monolithPricingMode = "edit";
     _monolithEditingPlan = plan;
     const nKey = `admin_plan_name_${plan.code}`;
     const title = (t(nKey) !== nKey) ? t(nKey) : (plan.name || plan.code);
     const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = String(val); };
     const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = String(val); };
+    const createFields = document.getElementById("monolith-ps-create-fields");
+    if (createFields) createFields.classList.add("hidden");
+    const codeSub = document.getElementById("monolith-ps-code");
+    if (codeSub) codeSub.classList.remove("hidden");
     setTxt("monolith-ps-title", title);
     setTxt("monolith-ps-code", plan.code);
-    setVal("monolith-ps-price", Number(plan.price_mmk || 0));
+    const priceEl = document.getElementById("monolith-ps-price");
+    if (priceEl) { priceEl.placeholder = ""; priceEl.value = String(Number(plan.price_mmk || 0)); }
     setVal("monolith-ps-min", Number(plan.minutes || 0));
     setVal("monolith-ps-cr", Number(plan.recap_credits || 0));
     setVal("monolith-ps-vdays", plan.validity_days ?? 30);
     const actEl = document.getElementById("monolith-ps-active");
     if (actEl) actEl.checked = plan.is_active !== false;
+    const saveBtn = document.getElementById("btn-monolith-ps-save");
+    if (saveBtn) saveBtn.textContent = t("monolith_pricing_save_btn");
     const diffBox = document.getElementById("monolith-ps-diff-box");
     if (diffBox) diffBox.classList.add("hidden");
+    clearMonolithPricingError();
     const sheet = document.getElementById("monolith-pricing-sheet");
-    if (sheet) sheet.classList.remove("hidden");
+    if (sheet) {
+        sheet.dataset.mode = "edit";
+        sheet.classList.remove("hidden");
+        const panel = sheet.querySelector(".monolith-sheet-panel");
+        if (panel) panel.scrollTop = 0;
+    }
 }
 window.openMonolithPricingSheet = openMonolithPricingSheet;
+
+function openMonolithPricingCreateSheet() {
+    _monolithPricingMode = "create";
+    _monolithEditingPlan = null;
+    const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = String(val); };
+    const setTxt = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = String(val); };
+    const createFields = document.getElementById("monolith-ps-create-fields");
+    if (createFields) createFields.classList.remove("hidden");
+    const codeSub = document.getElementById("monolith-ps-code");
+    if (codeSub) codeSub.classList.add("hidden");
+    setTxt("monolith-ps-title", t("monolith_pricing_create_title"));
+    setVal("monolith-ps-new-code", "");
+    setVal("monolith-ps-new-name", "");
+    setVal("monolith-ps-new-cat", "combo");
+    setVal("monolith-ps-new-badge", "");
+    const priceEl = document.getElementById("monolith-ps-price");
+    if (priceEl) { priceEl.value = ""; priceEl.placeholder = "15000"; }
+    setVal("monolith-ps-min", 0);
+    setVal("monolith-ps-cr", 0);
+    setVal("monolith-ps-vdays", 30);
+    const actEl = document.getElementById("monolith-ps-active");
+    if (actEl) actEl.checked = true;
+    const saveBtn = document.getElementById("btn-monolith-ps-save");
+    if (saveBtn) saveBtn.textContent = t("monolith_pricing_create_btn");
+    const diffBox = document.getElementById("monolith-ps-diff-box");
+    if (diffBox) diffBox.classList.add("hidden");
+    clearMonolithPricingError();
+    const sheet = document.getElementById("monolith-pricing-sheet");
+    if (sheet) {
+        sheet.dataset.mode = "create";
+        sheet.classList.remove("hidden");
+        const panel = sheet.querySelector(".monolith-sheet-panel");
+        if (panel) panel.scrollTop = 0;
+    }
+}
+window.openMonolithPricingCreateSheet = openMonolithPricingCreateSheet;
 
 function closeMonolithPricingSheet() {
     const sheet = document.getElementById("monolith-pricing-sheet");
     if (sheet) sheet.classList.add("hidden");
+    clearMonolithPricingError();
     _monolithEditingPlan = null;
+    _monolithPricingMode = "edit";
 }
 window.closeMonolithPricingSheet = closeMonolithPricingSheet;
 
 function updateMonolithPricingDiff() {
+    if (_monolithPricingMode === "create") return;
     const p = _monolithEditingPlan;
     const box = document.getElementById("monolith-ps-diff-box");
     const txt = document.getElementById("monolith-ps-diff-txt");
@@ -5142,9 +5252,7 @@ function updateMonolithPricingDiff() {
 window.updateMonolithPricingDiff = updateMonolithPricingDiff;
 
 async function monolithSavePricingSheet(btnEl) {
-    const p = _monolithEditingPlan;
-    if (!p) return;
-    const code = String(p.code);
+    clearMonolithPricingError();
     const price = parseInt(document.getElementById("monolith-ps-price")?.value || "0", 10) || 0;
     const minutes = parseInt(document.getElementById("monolith-ps-min")?.value || "0", 10) || 0;
     const recap_credits = parseInt(document.getElementById("monolith-ps-cr")?.value || "0", 10) || 0;
@@ -5152,11 +5260,51 @@ async function monolithSavePricingSheet(btnEl) {
     const parsedVdays = rawVdays === "" ? 30 : parseInt(rawVdays, 10);
     const validity_days = Number.isFinite(parsedVdays) ? parsedVdays : 30;
     const is_active = !!(document.getElementById("monolith-ps-active")?.checked);
+
+    if (_monolithPricingMode === "create") {
+        const payload = {
+            code: (document.getElementById("monolith-ps-new-code")?.value || "").trim(),
+            name: (document.getElementById("monolith-ps-new-name")?.value || "").trim(),
+            category: document.getElementById("monolith-ps-new-cat")?.value || "combo",
+            price_mmk: price,
+            minutes,
+            recap_credits,
+            validity_days,
+            badge: (document.getElementById("monolith-ps-new-badge")?.value || "").trim(),
+            is_active,
+        };
+        if (!payload.code || !payload.name || payload.price_mmk < 100) {
+            _showMonolithPricingError(_admL("ကုဒ်၊ အမည် နှင့် ဈေးနှုန်း မှန်ကန်စွာ ဖြည့်ပါ", "Enter valid code, name, and price"));
+            return;
+        }
+        const r = await _admMutate("/api/admin/pricing", {
+            method: "POST",
+            body: payload,
+            silentError: true,
+        }, btnEl);
+        if (!r.ok) {
+            if (!r.skipped) _showMonolithPricingError(_extractPricingApiErr(r));
+            return;
+        }
+        showStudioToast((r.data && r.data.message) || _admL("ဖန်တီးပြီးပါပြီ", "Created"), "success");
+        closeMonolithPricingSheet();
+        await loadAdminPricing();
+        if (typeof refreshPlanPrices === "function") await refreshPlanPrices();
+        return;
+    }
+
+    const p = _monolithEditingPlan;
+    if (!p) return;
+    const code = String(p.code);
     const r = await _admMutate(`/api/admin/pricing/${encodeURIComponent(code)}`, {
         method: "POST",
         body: { price_mmk: price, minutes, recap_credits, validity_days, is_active },
+        silentError: true,
     }, btnEl);
-    if (!r.ok) return;
+    if (!r.ok) {
+        if (!r.skipped) _showMonolithPricingError(_extractPricingApiErr(r));
+        return;
+    }
     showStudioToast((r.data && r.data.message) || _admL("ဈေးနှုန်း သိမ်းဆည်းပြီးပါပြီ", "Price saved"), "success");
     closeMonolithPricingSheet();
     await loadAdminPricing();

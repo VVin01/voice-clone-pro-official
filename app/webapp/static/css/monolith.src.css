@@ -1063,9 +1063,13 @@ body.monolith-admin-mode #monolith-adm-dock {
 }
 
 /* ── ADMIN OS LAYOUT REFINEMENTS & AUDIT FIXES ── */
-/* Replace bulky top header & 3x2 nav visually with sleek floating dock + ops sub-rail */
+/* Replace bulky top header, 3x2 nav & legacy pricing accordion visually in Monolith mode ONLY */
 body.monolith-admin-mode #tab-admin > .pane-header,
-body.monolith-admin-mode #tab-admin #adm-nav {
+body.monolith-admin-mode #tab-admin #adm-nav,
+body.monolith-admin-mode #tab-admin #adm-acc-pricing {
+  display: none !important;
+}
+body:not(.monolith-admin-mode) #tab-admin #monolith-adm-pricing-vault {
   display: none !important;
 }
 
@@ -2213,9 +2217,83 @@ html[data-theme] body #tab-admin #adm-screen-jobs #adm-jobs-status-filters .filt
   color: var(--k-pri-text) !important;
 }
 
-/* G5: Admin System pricing list — compact single-line architectural ledger rows (~half height) */
+/* G5 & G8-A: Admin System pricing vault — compact architectural ledger, single-row category chips, + Plan trigger */
 html[data-theme] body #tab-admin #monolith-adm-pricing-vault {
   padding: 14px 12px !important;
+}
+.monolith-vault-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.monolith-vault-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+html[data-theme] body #tab-admin #monolith-adm-pricing-vault .monolith-vault-actions .mini-chip {
+  min-height: 32px !important;
+  height: 32px !important;
+  padding: 0 10px !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.4 !important;
+  white-space: nowrap !important;
+  border-radius: 999px !important;
+}
+html[data-theme] body #tab-admin #monolith-adm-pricing-vault .monolith-vault-new-btn {
+  background: var(--k-pri-bg) !important;
+  color: var(--k-pri-text) !important;
+  -webkit-text-fill-color: var(--k-pri-text) !important;
+  border: 1px solid var(--k-pri-bd) !important;
+  box-shadow: var(--k-pri-rim), 0 1.5px 0 var(--k-pri-lip) !important;
+}
+.monolith-vault-cat-strip {
+  display: grid !important;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+  gap: 5px !important;
+  margin-bottom: 10px !important;
+}
+html[data-theme] body #tab-admin #monolith-adm-pricing-vault #monolith-pricing-cat-btns .mini-chip {
+  width: 100% !important;
+  min-width: 0 !important;
+  min-height: 32px !important;
+  height: 32px !important;
+  padding: 0 6px !important;
+  border-radius: 999px !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.4 !important;
+  white-space: nowrap !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  background: var(--m-well) !important;
+  border: 1px solid var(--m-well-bd) !important;
+  color: var(--m-text-2) !important;
+  -webkit-text-fill-color: var(--m-text-2) !important;
+  box-shadow: none !important;
+  transition: transform 120ms ease, background 180ms ease, color 160ms ease !important;
+}
+html[data-theme] body #tab-admin #monolith-adm-pricing-vault #monolith-pricing-cat-btns .mini-chip.active {
+  background: var(--k-pri-bg) !important;
+  color: var(--k-pri-text) !important;
+  -webkit-text-fill-color: var(--k-pri-text) !important;
+  border-color: var(--k-pri-bd) !important;
+  box-shadow: var(--k-pri-rim), 0 1.5px 0 var(--k-pri-lip) !important;
+}
+.monolith-ps-error {
+  padding: 9px 12px;
+  border-radius: 14px;
+  background: var(--m-err-fill);
+  border: 1px solid var(--m-err-bd);
+  color: var(--m-err-text);
+  font-weight: 600;
+  line-height: 1.55;
 }
 #monolith-adm-pricing-summary {
   display: flex !important;
