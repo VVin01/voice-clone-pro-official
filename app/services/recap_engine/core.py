@@ -575,6 +575,31 @@ class EdgeTTSEngine:
                 msg = str(exc).strip()
                 errors.append(f"{route_name}#{attempt}: {name}: {msg}")
                 self.log(f"⚠️ Edge TTS {route_name} attempt {attempt}/{len(routes)} failed: {name}: {msg}")
+                if (
+                    any(cls.__name__ == "NoAudioReceived" for cls in type(exc).__mro__)
+                    or "NoAudioReceived" in msg
+                    or "stream produced no audio bytes" in msg
+                ):
+                    try:
+                        from app.services.tts_service import (
+                            EdgeVoiceLanguageUnsupportedError,
+                            edge_voice_language_unsupported_message,
+                            is_edge_voice_language_mismatch,
+                        )
+                    except Exception:
+                        is_edge_voice_language_mismatch = None  # type: ignore[assignment]
+                    if (
+                        is_edge_voice_language_mismatch is not None
+                        and is_edge_voice_language_mismatch(voice, clean_text)
+                    ):
+                        self.log(
+                            f"⛔ Edge TTS voice/language mismatch (voice={voice}); "
+                            "stopping after attempt 1 without further retries."
+                        )
+                        raise EdgeVoiceLanguageUnsupportedError(
+                            voice,
+                            edge_voice_language_unsupported_message(voice, lang="my"),
+                        ) from exc
         else:
             preview = clean_text[:160].replace("\n", " ")
             if all(is_edge_refused(e) for e in errors):
@@ -8615,7 +8640,12 @@ class EdgeSmartSync:
                         produced = engine.generate_channel99_voice(speak, base_edge_voice)
                     except Exception as first:
                         plain = without_english(speak)
-                        if is_edge_refused(first) or plain == speak or not any(ch.isalpha() for ch in plain):
+                        if (
+                            type(first).__name__ == "EdgeVoiceLanguageUnsupportedError"
+                            or is_edge_refused(first)
+                            or plain == speak
+                            or not any(ch.isalpha() for ch in plain)
+                        ):
                             raise
                         # A line mixing English and Burmese sometimes gets no audio at all
                         self.log(f"⚠️ [{idx}/{total_segments}] no audio — trying again without the English words "

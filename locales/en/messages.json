@@ -508,6 +508,7 @@
     "tts_taste_key_hint": "💡 Today's Gemini taste is used up. To keep using Gemini voices, add your own Gemini key (free from Google AI Studio) in Profile — or just keep enjoying the Edge voice.",
     "tts_taste_clone_steer_hint": "🎙️ You still have {minutes} min of Voice Clone balance left — you can use it in the Clone tab.",
     "tts_own_key_broken_note": "🔑 Your saved Gemini key stopped working, so this job was made with another voice instead. You can replace the key in Profile.",
+    "edge_voice_language_unsupported": "The selected voice ({voice_display}) cannot read Burmese text. Please choose a Burmese voice (Thiha / Nilar) or use the Gemini engine.",
     "recap_key_hint_note": "\n💡 Today's Gemini taste is used up, so the narration used a substitute voice. To keep Gemini voices, add your own Gemini key in Profile.",
     "recap_own_key_broken_note": "\n🔑 Your saved Gemini key stopped working, so this job used a substitute voice. You can replace the key in Profile.",
     "gemini_key_invalid_error": "Google did not accept this Gemini key — please check the key and try again.",

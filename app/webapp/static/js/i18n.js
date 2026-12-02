@@ -1450,6 +1450,7 @@ const translations = {
         srv_voice_daily_limit: "ယနေ့ အခမဲ့ ကန့်သတ်ချက် ပြည့်သွားပါပြီ။",
         srv_voice_daily_minutes: "ယနေ့အတွက် အသံ အသုံးချနိုင်သော မိနစ် ({limit} မိနစ်) ပြည့်သွားပါပြီ။ မနက်ဖြန် ပြန်ကြိုးစားပါ။",
         srv_tts_daily_limit: "🎧 ဒီနေ့အတွက် TTS အသံ ဖန်တီးခွင့် {limit} မိနစ် ပြည့်သွားပါပြီ။ မနက်ဖြန် ထပ်မံ ကြိုးစားကြည့်ပါခင်ဗျာ။",
+        srv_edge_voice_language_unsupported: "ရွေးထားတဲ့ အသံ ({voice_display}) က မြန်မာ စာသားကို မဖတ်နိုင်ပါဘူး။ မြန်မာ အသံ (ကိုသီဟ / မနီလာ) ကို ရွေးပါ, ဒါမှမဟုတ် Gemini engine ကို သုံးပါ။",
         srv_concurrent_limit: "တစ်ပြိုင်တည်း လုပ်ဆောင်နေသော အလုပ်များနေပါသည်။ ခဏစောင့်ပြီးမှ ပြန်ကြိုးစားပါ။",
         srv_text_too_long: "စာသား စာလုံးရေ ကန့်သတ်ချက်ထက် ကျော်လွန်နေပါသည်။",
         srv_text_empty: "စာသား ရိုက်ထည့်ပေးပါ။",
@@ -3228,6 +3229,7 @@ const translations = {
         srv_voice_daily_limit: "Today's free limit has been reached.",
         srv_voice_daily_minutes: "Your daily Voice usage allowance ({limit} mins) has been reached. Please try again tomorrow.",
         srv_tts_daily_limit: "🎧 Your daily TTS allowance ({limit} mins) has been reached. Please try again tomorrow.",
+        srv_edge_voice_language_unsupported: "The selected voice ({voice_display}) cannot read Burmese text. Please choose a Burmese voice (Thiha / Nilar) or use the Gemini engine.",
         srv_concurrent_limit: "Too many concurrent jobs are running. Please wait a moment and try again.",
         srv_text_too_long: "Text exceeds the allowed character limit.",
         srv_text_empty: "Please enter text first.",
@@ -3734,6 +3736,7 @@ function localizeServerText(raw) {
     if (/ယနေ့ အခမဲ့ ကန့်သတ်ချက် ပြည့်သွားပါပြီ/.test(s)) return t("srv_voice_daily_limit");
     if ((m = s.match(/မိနစ် \((\d+)\s*မိနစ်\) ပြည့်သွားပါပြီ/))) return tf("srv_voice_daily_minutes", { limit: m[1] });
     if ((m = s.match(/TTS အသံ ဖန်တီးခွင့် (\d+) မိနစ် ပြည့်သွားပါပြီ/))) return tf("srv_tts_daily_limit", { limit: m[1] });
+    if ((m = s.match(/ရွေးထားတဲ့ အသံ \(([^)]+)\) က မြန်မာ စာသားကို မဖတ်နိုင်ပါဘူး/))) return tf("srv_edge_voice_language_unsupported", { voice_display: m[1] });
     if (/တစ်ပြိုင်တည်း လုပ်ဆောင်နေသော အလုပ်များနေပါသည်/.test(s)) return t("srv_concurrent_limit");
     if ((m = s.match(/စာသား စာလုံးရေ \(([^)]+)\)[^\n]*ကန့်သတ်ချက် \(([^)\s]+)[^)]*\) ထက် ကျော်လွန်နေပါတယ်/))) {
         return tf("srv_voice_text_over_limit", { len: m[1], limit: m[2] });
