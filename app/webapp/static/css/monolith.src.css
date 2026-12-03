@@ -10,6 +10,12 @@
 }
 @font-face {
   font-family: 'Padauk';
+  src: url('/static/fonts/Padauk-Regular.ttf') format('truetype');
+  font-weight: 400 500;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Padauk';
   src: url('/static/fonts/Padauk-Bold.ttf') format('truetype');
   font-weight: 600 800;
   font-display: swap;
@@ -4059,4 +4065,537 @@ html[lang="my"] body #tab-admin #adm-ov-users-card .adm-users-sec-hd {
   letter-spacing: 0 !important;
   font-size: 12px !important;
   line-height: 1.72 !important;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   BURMESE CLIPPING ROUND 2 (2026-12-03) — V21 & V22
+   V21: Systemic fixed-height Burmese control clearance (strictly html[lang="my"]
+        only — English layout metrics untouched; V7 equal-height result buttons
+        and V8 machined 3D depth preserved).
+   V22: History filter row (#tab-history .hub-filter-row) rebalanced + wrap-safe
+        at 390–440px across both themes and both languages.
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── V22: HISTORY FILTER ROW FIT & WRAP AT 390–440px (BOTH THEMES & LANGUAGES) ── */
+html[data-theme] body #tab-history .hub-filter-row,
+html.lite[data-theme] body #tab-history .hub-filter-row {
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  gap: 6px 5px !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  margin-top: 0 !important;
+  padding: 2px 0 4px !important;
+  box-sizing: border-box !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-history .hub-filter-chip,
+html[data-theme] body #tab-history .hub-refresh-chip,
+html.lite[data-theme] body #tab-history .hub-filter-chip,
+html.lite[data-theme] body #tab-history .hub-refresh-chip {
+  flex: 0 0 auto !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  height: auto !important;
+  min-height: 38px !important;
+  padding: 6px 9px !important;
+  gap: 4px !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.45 !important;
+  border-radius: 999px !important;
+  white-space: nowrap !important;
+  box-sizing: border-box !important;
+  overflow: visible !important;
+  margin-left: 0 !important;
+}
+@media (min-width: 416px) {
+  html[data-theme] body #tab-history .hub-refresh-chip,
+  html.lite[data-theme] body #tab-history .hub-refresh-chip {
+    margin-left: auto !important;
+  }
+}
+html[lang="my"][data-theme] body #tab-history .hub-filter-chip,
+html[lang="my"][data-theme] body #tab-history .hub-refresh-chip,
+html.lite[lang="my"][data-theme] body #tab-history .hub-filter-chip,
+html.lite[lang="my"][data-theme] body #tab-history .hub-refresh-chip {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif !important;
+  height: auto !important;
+  min-height: 40px !important;
+  padding: 6px 8px 9px !important;
+  font-size: 11.25px !important;
+  line-height: 1.78 !important;
+  overflow: visible !important;
+}
+
+/* ── V21.1: PADAUK-FIRST STRUT METRICS ON BURMESE INTERACTIVE CONTROLS ──
+   Putting Padauk/Myanmar fonts before Latin UI fonts ensures the CSS inline-flex
+   line-box strut uses Myanmar ascent/descent rather than Latin 0.20em descent. */
+html[lang="my"] body button,
+html[lang="my"] body .btn,
+html[lang="my"] body .vcp-btn,
+html[lang="my"] body .mini-chip,
+html[lang="my"] body .filter-chip,
+html[lang="my"] body .filter-pill,
+html[lang="my"] body .vcp-chip,
+html[lang="my"] body .pill-btn,
+html[lang="my"] body .seg-btn,
+html[lang="my"] body .vcp-seg-btn,
+html[lang="my"] body .speed-seg,
+html[lang="my"] body .capsule-seg,
+html[lang="my"] body .vcp-badge,
+html[lang="my"] body .vcp-bal-period,
+html[lang="my"] body .home-free-period-badge,
+html[lang="my"] body .vcp-hero-ready-chip,
+html[lang="my"] body .nav-label {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif !important;
+}
+
+/* ── V21.2: VOICE, TTS & RECAP SPEED PILLS (1-LINE AT 390px + AUTO-HEIGHT GROW) ── */
+html[lang="my"][data-theme] body #tab-voice #speed-selector.speed-capsule,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker.speed-capsule {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  align-items: stretch !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 52px !important;
+  padding: 5px !important;
+  gap: 2px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg {
+  flex: 1 1 0 !important;
+  min-width: 0 !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 42px !important;
+  padding: 7px 3px 9px !important;
+  font-size: 11.5px !important;
+  line-height: 1.78 !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active {
+  flex: 0 0 auto !important;
+  flex-shrink: 0 !important;
+  min-width: max-content !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 42px !important;
+  padding: 7px 12px 10px !important;
+  font-size: 12.5px !important;
+  line-height: 1.82 !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active .seg-full,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active .seg-full {
+  display: inline-block !important;
+  line-height: 1.82 !important;
+  padding-top: 0 !important;
+  padding-bottom: 1px !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+}
+@media (max-width: 376px) {
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg {
+    font-size: 11px !important;
+    padding: 6px 2px 8px !important;
+  }
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active {
+    font-size: 11.5px !important;
+    padding: 7px 9px 9px !important;
+  }
+}
+@media (max-width: 336px) {
+  html[lang="my"][data-theme] body #tab-voice #speed-selector.speed-capsule,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker.speed-capsule {
+    flex-wrap: wrap !important;
+    border-radius: 22px !important;
+  }
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active {
+    min-width: 0 !important;
+    max-width: 100% !important;
+    white-space: normal !important;
+  }
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active .seg-full,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active .seg-full {
+    white-space: normal !important;
+  }
+}
+html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg,
+html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg.active,
+html[lang="my"][data-theme] body #tab-recap .seg-capsule .capsule-seg,
+html[lang="my"][data-theme] body #tab-tts #tts-engine-picker .seg-btn {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 44px !important;
+  padding-top: 7px !important;
+  padding-bottom: 10px !important;
+  line-height: 1.8 !important;
+  overflow: visible !important;
+}
+
+/* ── V21.3: FULL-SIZE BUTTONS, PLAN "ဝယ်ရန်" CTAS, JOB MODAL & SUCCESS BOX ── */
+html[lang="my"][data-theme] body .btn:not(.mini-btn),
+html[lang="my"][data-theme] body .vcp-btn:not(.vcp-btn--sm),
+html[lang="my"][data-theme] body #tab-vip .pricing-card .btn,
+html[lang="my"][data-theme] body #tab-vip .pricing-card button.btn,
+html[lang="my"][data-theme] body #btn-generate-voice,
+html[lang="my"][data-theme] body #btn-generate-tts,
+html[lang="my"][data-theme] body #btn-start-recap-sticky,
+html[lang="my"][data-theme] body #btn-extract-dl,
+html[lang="my"][data-theme] body #btn-submit-slip-action,
+html[lang="my"][data-theme] body #btn-save-admin-settings {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 50px !important;
+  padding-top: 10px !important;
+  padding-bottom: 13px !important;
+  line-height: 1.82 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body .btn.mini-btn,
+html[lang="my"][data-theme] body .vcp-btn.vcp-btn--sm,
+html[lang="my"][data-theme] body .vcp-subview-back-btn,
+html[lang="my"][data-theme] body .btn-file-upload,
+html[lang="my"][data-theme] body .preview-recap-voice-btn,
+html[lang="my"][data-theme] body .tutorial-banner-btn,
+html[lang="my"][data-theme] body .hub-link {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 42px !important;
+  padding-top: 7px !important;
+  padding-bottom: 10px !important;
+  line-height: 1.8 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body .mini-chip,
+html[lang="my"][data-theme] body .vcp-chip,
+html[lang="my"][data-theme] body .pill-btn,
+html[lang="my"][data-theme] body .mini-toggle {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 36px !important;
+  padding-top: 5px !important;
+  padding-bottom: 8px !important;
+  line-height: 1.78 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-vip .pricing-card {
+  height: auto !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-vip .plan-tab-btn,
+html[lang="my"][data-theme] body #tab-vip .vcp-vip-subnav .seg-btn {
+  height: auto !important;
+  min-height: 44px !important;
+  padding: 7px 8px 10px !important;
+  line-height: 1.8 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-vip .pricing-card .vcp-plan-badge,
+html[lang="my"][data-theme] body #tab-vip .pricing-card .plan-validity,
+html[lang="my"][data-theme] body #tab-vip .pricing-card .vcp-plan-validity,
+html[lang="my"][data-theme] body #tab-vip .pricing-card .plan-validity-pill {
+  height: auto !important;
+  padding-top: 4px !important;
+  padding-bottom: 6px !important;
+  line-height: 1.78 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-vip .pricing-card .plan-name,
+html[lang="my"][data-theme] body #tab-vip .pricing-card .plan-price {
+  line-height: 1.72 !important;
+  padding-bottom: 3px !important;
+  overflow: visible !important;
+}
+
+/* V7 + V21: Voice & TTS Success Box — preserve equal-height 2-col grid while
+   expanding Padauk line-height & bottom clearance so both buttons grow together */
+html[lang="my"][data-theme] body #tab-voice .result-actions,
+html[lang="my"][data-theme] body #tab-tts .result-actions {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  align-items: stretch !important;
+}
+html[lang="my"][data-theme] body #tab-voice .result-actions > .btn,
+html[lang="my"][data-theme] body #tab-tts .result-actions > .btn,
+html[lang="my"][data-theme] body #btn-download-audio,
+html[lang="my"][data-theme] body #btn-voice-send-telegram,
+html[lang="my"][data-theme] body #btn-download-tts,
+html[lang="my"][data-theme] body #btn-tts-send-telegram {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 52px !important;
+  padding: 10px 10px 13px !important;
+  line-height: 1.82 !important;
+  white-space: normal !important;
+  overflow: visible !important;
+}
+
+/* V10 + V21: Job-started modal (#submit-confirm) Burmese button & copy clearance */
+html[lang="my"][data-theme] body #submit-confirm .submit-confirm-card,
+html.lite[lang="my"][data-theme] body #submit-confirm .submit-confirm-card {
+  overflow: visible !important;
+  padding: 20px 18px 22px !important;
+}
+html[lang="my"][data-theme] body #submit-confirm .submit-confirm-card h3,
+html[lang="my"][data-theme] body #submit-confirm #submit-confirm-cost,
+html[lang="my"][data-theme] body #submit-confirm #submit-confirm-stage,
+html[lang="my"][data-theme] body #submit-confirm .submit-confirm-hint {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif !important;
+  line-height: 1.78 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #submit-confirm .submit-confirm-actions .btn,
+html[lang="my"][data-theme] body #submit-confirm #submit-confirm-watch,
+html[lang="my"][data-theme] body #submit-confirm #submit-confirm-back {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 52px !important;
+  padding: 10px 14px 13px !important;
+  line-height: 1.82 !important;
+  overflow: visible !important;
+}
+
+/* ── V21.4: HOME BALANCE PILLS ("အကန့်အသတ်မရှိ") & STUDIO LAUNCHER CARDS ── */
+html[lang="my"][data-theme] body #tab-home #home-free-card,
+html[lang="my"][data-theme] body #tab-home .vcp-bal-grid {
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-home .vcp-bal-tile,
+html[lang="my"][data-theme] body #tab-home #home-free-card .vcp-bal-tile {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 98px !important;
+  padding: 10px 6px 12px !important;
+  gap: 5px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-home .vcp-bal-head,
+html[lang="my"][data-theme] body #tab-home .vcp-bal-lbl,
+html[lang="my"][data-theme] body #tab-home .vcp-bal-val {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif !important;
+  line-height: 1.72 !important;
+  padding-bottom: 2px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-home .vcp-bal-period,
+html[lang="my"][data-theme] body #tab-home .vcp-bal-tile .vcp-bal-period,
+html[lang="my"][data-theme] body #tab-home .home-free-period-badge {
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 28px !important;
+  padding: 4px 7px 7px !important;
+  line-height: 1.82 !important;
+  border-radius: 8px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-home .vcp-hero-ready-chip,
+html[lang="my"][data-theme] body #tab-home .vcp-badge,
+html[lang="my"][data-theme] body #tab-home #home-tier-badge {
+  height: auto !important;
+  min-height: 28px !important;
+  padding: 3px 10px 6px !important;
+  line-height: 1.78 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-home #home-start-recap-tile,
+html[lang="my"][data-theme] body #tab-home .vcp-studio-hero-tile {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 88px !important;
+  padding: 15px 15px 19px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-home #home-start-card .home-tile,
+html[lang="my"][data-theme] body #tab-home #home-tools-card .home-tile,
+html.lite[lang="my"][data-theme] body #tab-home #home-start-card .home-tile,
+html.lite[lang="my"][data-theme] body #tab-home #home-tools-card .home-tile {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 74px !important;
+  padding: 13px 14px 16px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-home #home-tools-card .home-tile-grid {
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-home .home-tile-name {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif !important;
+  line-height: 1.72 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-home .home-tile-hint,
+html[lang="my"][data-theme] body #tab-home .home-help-entry-desc,
+html[lang="my"][data-theme] body #tab-home .home-tut-desc {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif !important;
+  display: block !important;
+  line-height: 1.85 !important;
+  padding-top: 1px !important;
+  padding-bottom: 4px !important;
+  overflow: visible !important;
+}
+
+/* ── V21.5: USER BOTTOM NAV & ADMIN 4-TAB DOCK CLEARANCE ── */
+html[lang="my"][data-theme] body nav.bottom-nav {
+  height: auto !important;
+  min-height: 70px !important;
+  padding: 5px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body nav.bottom-nav .nav-item {
+  height: auto !important;
+  min-height: 62px !important;
+  padding: 6px 2px 10px !important;
+  gap: 3px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body nav.bottom-nav .nav-item .nav-label,
+html[lang="my"][data-theme] body nav.bottom-nav .nav-item.active .nav-label {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", sans-serif !important;
+  font-size: 11px !important;
+  line-height: 1.88 !important;
+  padding-top: 1px !important;
+  padding-bottom: 4px !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+}
+html[lang="my"][data-theme] body #monolith-adm-dock {
+  height: auto !important;
+  padding: 6px 5px 8px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #monolith-adm-dock .monolith-adm-dock-lens {
+  top: 6px !important;
+  bottom: 8px !important;
+}
+html[lang="my"][data-theme] body #monolith-adm-dock .monolith-adm-dock-btn {
+  height: auto !important;
+  min-height: 62px !important;
+  padding: 6px 2px 10px !important;
+  gap: 3px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #monolith-adm-dock .monolith-adm-dock-btn > span:not(.monolith-adm-dock-badge) {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", sans-serif !important;
+  font-size: 11px !important;
+  line-height: 1.88 !important;
+  padding-top: 1px !important;
+  padding-bottom: 4px !important;
+  overflow: visible !important;
+}
+
+/* ── V21.6: ADMIN "ကျပ်" INCOME NUMBERS, TOP-BAR PILLS & OPS/VAULT CONTROLS ── */
+html[lang="my"][data-theme] body header.top-nav .lang-pill-btn {
+  height: auto !important;
+  min-height: 30px !important;
+  padding: 2px 7px 5px !important;
+  line-height: 1.62 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body header.top-nav #btn-monolith-exit-admin,
+html[lang="my"][data-theme] body header.top-nav #monolith-adm-pulse-pill {
+  height: auto !important;
+  min-height: 32px !important;
+  padding: 3px 10px 6px !important;
+  line-height: 1.68 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body header.top-nav .header-more-item {
+  height: auto !important;
+  min-height: 42px !important;
+  padding-top: 7px !important;
+  padding-bottom: 9px !important;
+  line-height: 1.78 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-admin #monolith-adm-hero,
+html[lang="my"][data-theme] body #tab-admin .adm-ov-tile,
+html[lang="my"][data-theme] body #tab-admin #adm-top-plans-card {
+  height: auto !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-admin #monolith-adm-hero-rev,
+html[lang="my"][data-theme] body #tab-admin #monolith-adm-spark-caption,
+html[lang="my"][data-theme] body #tab-admin .adm-ov-tile-num,
+html[lang="my"][data-theme] body #tab-admin .adm-top-plan-amt,
+html[lang="my"][data-theme] body #tab-admin .adm-top-plan-name,
+html[lang="my"][data-theme] body #tab-admin .adm-top-plan-cnt,
+html[lang="my"][data-theme] body #tab-admin .monolith-price-right,
+html[lang="my"][data-theme] body #tab-admin .adm-price-val,
+html[lang="my"][data-theme] body #tab-admin .adm-price-title,
+html[lang="my"][data-theme] body #tab-admin .stat-num,
+html[lang="my"][data-theme] body #tab-admin .slip-amt,
+html[lang="my"][data-theme] body #tab-admin .adm-slip-amt {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif !important;
+  height: auto !important;
+  line-height: 1.72 !important;
+  padding-top: 2px !important;
+  padding-bottom: 5px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-admin #monolith-adm-ops-rail button {
+  height: auto !important;
+  min-height: 40px !important;
+  padding: 6px 8px 9px !important;
+  line-height: 1.78 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-admin #adm-screen-jobs #adm-jobs-status-filters .filter-pill {
+  height: auto !important;
+  min-height: 34px !important;
+  padding: 4px 6px 7px !important;
+  line-height: 1.72 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-admin #monolith-adm-pricing-vault .monolith-vault-toolbar .mini-chip,
+html[lang="my"][data-theme] body #tab-admin #monolith-adm-pricing-vault #monolith-pricing-cat-btns .mini-chip {
+  height: auto !important;
+  min-height: 36px !important;
+  padding: 5px 10px 8px !important;
+  line-height: 1.75 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-admin #monolith-adm-pricing-vault #monolith-pricing-cat-btns .mini-chip {
+  padding-left: 6px !important;
+  padding-right: 6px !important;
+}
+html[lang="my"][data-theme] body #tab-admin .adm-slip-act-btn,
+html[lang="my"][data-theme] body #tab-admin .adm-slip-reject-btn {
+  height: auto !important;
+  min-height: 40px !important;
+  padding-top: 7px !important;
+  padding-bottom: 10px !important;
+  line-height: 1.78 !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body .vcp-badge,
+html[lang="my"][data-theme] body .history-item-badge,
+html[lang="my"][data-theme] body .badge-studio,
+html[lang="my"][data-theme] body #tab-history .hub-row .vcp-badge,
+html[lang="my"][data-theme] body #tab-history .hub-row-badges .vcp-badge,
+html[lang="my"][data-theme] body #tab-history .hub-row-meta .vcp-badge,
+html[lang="my"][data-theme] body #tab-admin .queue-item .vcp-badge {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 26px !important;
+  padding-top: 3px !important;
+  padding-bottom: 6px !important;
+  line-height: 1.78 !important;
+  overflow: visible !important;
 }
