@@ -303,10 +303,15 @@ def choice_prompt_text(
         needed_gpu_s = float(state.get("needed_gpu_s", needed_gpu_s) or 0.0)
     if _free_gpu.is_free_gpu_queued(state) and kind != KIND_RECAP:
         return t("dp_park_prompt_clone_free_overflow", lang)
-    if is_free_choice_state(state) and kind != KIND_RECAP:
+    if is_free_choice_state(state):
         eta_str = eta or _hf_ledger.congestion_resume_eta_label()
+        key_free = (
+            "dp_park_prompt_recap_free"
+            if kind == KIND_RECAP
+            else "dp_park_prompt_clone_free"
+        )
         return t(
-            "dp_park_prompt_clone_free",
+            key_free,
             lang,
             done=max(0, int(done)),
             total=max(1, int(total)),
@@ -959,6 +964,19 @@ async def _sweep_one(
         counts["still_parked"] += 1
         if sweep_ctx is not None:
             sweep_ctx["still_parked_paid"] += 1
+        return
+
+    if state.get("choice") == CHOICE_EDGE_ALL and state.get("kind") == KIND_RECAP:
+        if await _flip_to_queued(session, job, state):
+            counts["resumed"] += 1
+            if sweep_ctx is not None:
+                sweep_ctx["resumed_free"] = int(sweep_ctx.get("resumed_free") or 0) + 1
+            logger.info(
+                "dp_park_event action=resumed tier=free kind=recap job=%s user=%s wait_s=%.1f choice=edge_all",
+                job.id,
+                job.user_id,
+                wait_s,
+            )
         return
 
     from app.services import free_gpu_overflow as _free_gpu

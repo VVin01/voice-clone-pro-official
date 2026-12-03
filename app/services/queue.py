@@ -729,6 +729,21 @@ async def count_free_parked_clone_jobs(session: AsyncSession) -> int:
     return sum(1 for uid in uids if not settings.is_admin(uid))
 
 
+async def count_free_parked_jobs(session: AsyncSession) -> int:
+    """Count global `WAITING_CHOICE` voice-clone and recap jobs owned by non-admin FREE users."""
+    stmt = (
+        select(Job.user_id)
+        .join(User, User.id == Job.user_id)
+        .where(
+            Job.status == JobStatus.WAITING_CHOICE.value,
+            Job.job_type.in_([JobType.VOICE_CLONE.value, JobType.RECAP.value]),
+            User.account_category == AccountCategory.FREE.value,
+        )
+    )
+    uids = (await session.execute(stmt)).scalars().all()
+    return sum(1 for uid in uids if not settings.is_admin(uid))
+
+
 def _is_free_parked_resume(job: Job) -> bool:
     """True when `job` is a Free-tier job previously parked in WAITING_CHOICE and resumed."""
     raw_vc = getattr(job, "voice_choice_state", None)

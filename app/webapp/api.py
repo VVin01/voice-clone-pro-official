@@ -3673,7 +3673,7 @@ def _serialize_voice_choice_meta(raw_state: Any, lang: str = "my") -> Optional[d
     is_fg_overflow = _fg.is_free_gpu_queued(st)
     if is_fg_overflow:
         eta = ""
-    elif _voice_choice.is_free_choice_state(st) and kind != _voice_choice.KIND_RECAP:
+    elif _voice_choice.is_free_choice_state(st):
         from app.services import hf_pool_ledger as _hf_ledger
 
         eta = _hf_ledger.congestion_resume_eta_label()
@@ -11101,10 +11101,10 @@ async def _execute_recap_background_job(
         logger.info(f"Recap job {job_id} successfully finished.")
 
     except RecapParkRequested as park_req:
-        # Part 1 & Part 3: PAID job hit VoxCPM quota/congestion exhaustion.
+        # Part 1 & Part 3 + Recap-Healthy-No-Fail (§3.2):
+        # Paid jobs OR Free jobs hitting Space/queue/healthy-pool congestion
         # PARK (`WAITING_CHOICE`) — reservation held, 0 settled, completed
-        # segments preserved in workspace checkpoint, owner prompted with
-        # Wait / Redo in Gemini-Studio / Cancel & Instant Full Refund.
+        # segments preserved in workspace checkpoint.
         await _release_in_flight_gpu_async(job_id)
         _done_u = int(getattr(park_req, "completed_units", 0) or 0)
         _tot_u = max(
@@ -11117,9 +11117,172 @@ async def _execute_recap_background_job(
         )
         _pinned_sp = getattr(park_req, "pinned_space", None)
         _gate_s = await asyncio.to_thread(_hf_ledger.get_space_gate, _pinned_sp)
+        _next_door_s = max(
+            45.0,
+            float(
+                getattr(park_req, "next_door_s", None)
+                or _gate_s
+                or _hf_ledger.DEFAULT_SPACE_GATE_S
+            ),
+        )
         _rem_gpu_s = round(
             max(1, _tot_u - _done_u) * _gate_s * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER, 2
         )
+        _is_free_recap_park = not bool(is_vip or settings.is_admin(user_id))
+        _free_cap_overflow = False
+        _dp_repark = False
+        _dp_lang = "my"
+        _dp_parked = False
+        _dp_state = (
+            _voice_choice.new_choice_state(
+                _voice_choice.KIND_RECAP,
+                completed_units=_done_u,
+                total_units=_tot_u,
+                needed_gpu_s=_rem_gpu_s,
+                pinned_space=_pinned_sp,
+                worker_host=_voice_choice.current_worker_host(),
+                tier=_voice_choice.TIER_FREE,
+                park_reason=_voice_choice.PARK_REASON_CONGESTION,
+                next_door_s=_next_door_s,
+            )
+            if _is_free_recap_park
+            else _voice_choice.new_choice_state(
+                _voice_choice.KIND_RECAP,
+                completed_units=_done_u,
+                total_units=_tot_u,
+                needed_gpu_s=_rem_gpu_s,
+                pinned_space=_pinned_sp,
+                worker_host=_voice_choice.current_worker_host(),
+            )
+        )
+        try:
+            async with AsyncSessionLocal() as session:
+                _dp_user = await session.get(User, user_id)
+                _dp_lang = getattr(_dp_user, "language_code", None) or "my"
+                if _is_free_recap_park:
+                    from app.services.queue import (
+                        MAX_GLOBAL_FREE_PARKED_JOBS,
+                        count_free_parked_jobs,
+                    )
+
+                    _free_parked_cnt = await count_free_parked_jobs(session)
+                    if _free_parked_cnt >= MAX_GLOBAL_FREE_PARKED_JOBS:
+                        _free_cap_overflow = True
+                if not _free_cap_overflow:
+                    _dp_row = await session.get(Job, job_id)
+                    _dp_existing = (
+                        _voice_choice.parse_choice_state(
+                            getattr(_dp_row, "voice_choice_state", None)
+                        )
+                        if _dp_row is not None
+                        else None
+                    )
+                    if _is_free_recap_park and _dp_existing is not None:
+                        _now_park_ts = time.time()
+                        _dp_state = dict(_dp_existing)
+                        if not float(_dp_state.get("first_parked_at") or 0.0):
+                            _dp_state["first_parked_at"] = float(
+                                _dp_existing.get("parked_at") or _now_park_ts
+                            )
+                        _dp_state["parked_at"] = _now_park_ts
+                        _dp_state.pop("resumed_at", None)
+                        _dp_state["completed_units"] = _done_u
+                        _dp_state["total_units"] = _tot_u
+                        _dp_state["needed_gpu_s"] = _rem_gpu_s
+                        _dp_state["pinned_space"] = str(_pinned_sp) if _pinned_sp else None
+                        _dp_state["worker_host"] = _voice_choice.current_worker_host()
+                        _dp_state["tier"] = _voice_choice.TIER_FREE
+                        _dp_state["park_reason"] = _voice_choice.PARK_REASON_CONGESTION
+                        _dp_state["next_door_s"] = round(_next_door_s, 2)
+                        _dp_repark = bool(_dp_existing.get("prompt_message_id"))
+                    elif (not _is_free_recap_park) and _dp_existing and _dp_existing.get("prompt_message_id"):
+                        _dp_state = dict(_dp_existing)
+                        _dp_state["parked_at"] = time.time()
+                        _dp_state.pop("resumed_at", None)
+                        _dp_state["completed_units"] = _done_u
+                        _dp_state["total_units"] = _tot_u
+                        _dp_state["needed_gpu_s"] = _rem_gpu_s
+                        _dp_state["pinned_space"] = str(_pinned_sp) if _pinned_sp else None
+                        _dp_state["worker_host"] = _voice_choice.current_worker_host()
+                        _dp_repark = True
+                    _dp_res = await session.execute(
+                        update(Job)
+                        .where(Job.id == job_id, Job.status == JobStatus.RUNNING.value)
+                        .values(
+                            status=JobStatus.WAITING_CHOICE.value,
+                            voice_choice_state=_voice_choice.dump_choice_state(_dp_state),
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
+                    await session.commit()
+                    _dp_parked = _dp_res.rowcount == 1
+        except Exception as park_err:
+            logger.warning(f"Recap job {job_id}: park state write failed: {park_err}")
+        if _free_cap_overflow:
+            entry["status"] = "FAILED"
+            if (
+                (credit_deducted and not entry.get("credit_refunded"))
+                or (
+                    entry.get("billing_mode") == _RECAP_BILLING_CREDIT_PLUS_VOICE
+                    and not entry.get("voice_refunded")
+                )
+            ):
+                await _refund_recap_job_charge(user_id, entry)
+            _bal_cap = "—"
+            try:
+                from app.services.ledger import get_minute_balance as _get_mb_cap
+
+                async with AsyncSessionLocal() as _cap_s:
+                    _mb_cap = await _get_mb_cap(_cap_s, user_id)
+                    _bal_cap = _format_voice_bal_short(int(_mb_cap.clone_spendable_seconds))
+            except Exception:
+                pass
+            _cap_msg = t("worker_error_free_park_cap", _dp_lang, bal=_bal_cap)
+            entry["error_message"] = _cap_msg
+            try:
+                async with AsyncSessionLocal() as _cap_db:
+                    await _cap_db.execute(
+                        update(Job)
+                        .where(Job.id == job_id)
+                        .values(
+                            status=JobStatus.FAILED.value,
+                            error_message=_cap_msg,
+                            finished_at=func.now(),
+                        )
+                    )
+                    await _cap_db.commit()
+            except Exception as _cap_db_err:
+                logger.warning(f"Recap job {job_id}: park-cap status update failed: {_cap_db_err}")
+            await _clear_recap_stranded_reset_count(job_id)
+            try:
+                await _send_recap_failure_dm(
+                    job_id=job_id,
+                    chat_id=chat_id,
+                    title=_clean_recap_display_title(
+                        entry.get("title"),
+                        entry.get("url") or entry.get("source_path"),
+                    ),
+                    reason=_cap_msg,
+                    credits_refunded=(
+                        int(entry.get("credits_refunded") or 0)
+                        if entry.get("credit_refunded")
+                        else 0
+                    ),
+                    entry=entry,
+                )
+            except Exception as _cap_dm_err:
+                logger.warning(f"Could not send DM for park-cap recap job {job_id}: {_cap_dm_err}")
+            try:
+                if "job_dir" in locals() and job_dir and job_dir.exists():
+                    _strip_failed_recap_job_media(job_dir)
+            except Exception as _cap_strip_err:
+                logger.warning(f"Recap job {job_id}: park-cap media strip failed: {_cap_strip_err}")
+            logger.info(
+                "Free recap job %s failed-fast on quota/congestion (reason=free_park_cap, 0s deducted): %s",
+                job_id,
+                park_req,
+            )
+            return
         logger.info(
             "Recap job %s parking (WAITING_CHOICE) at %d/%d (needed=%.1fs): %s",
             job_id,
@@ -11128,54 +11291,23 @@ async def _execute_recap_background_job(
             _rem_gpu_s,
             park_req,
         )
-        _dp_state = _voice_choice.new_choice_state(
-            _voice_choice.KIND_RECAP,
-            completed_units=_done_u,
-            total_units=_tot_u,
-            needed_gpu_s=_rem_gpu_s,
-            pinned_space=_pinned_sp,
-            worker_host=_voice_choice.current_worker_host(),
-        )
-        _dp_repark = False
-        _dp_lang = "my"
-        _dp_parked = False
-        try:
-            async with AsyncSessionLocal() as session:
-                _dp_row = await session.get(Job, job_id)
-                _dp_existing = (
-                    _voice_choice.parse_choice_state(
-                        getattr(_dp_row, "voice_choice_state", None)
-                    )
-                    if _dp_row is not None
-                    else None
-                )
-                if _dp_existing and _dp_existing.get("prompt_message_id"):
-                    _dp_state = dict(_dp_existing)
-                    _dp_state["parked_at"] = time.time()
-                    _dp_state.pop("resumed_at", None)
-                    _dp_state["completed_units"] = _done_u
-                    _dp_state["total_units"] = _tot_u
-                    _dp_state["needed_gpu_s"] = _rem_gpu_s
-                    _dp_state["pinned_space"] = str(_pinned_sp) if _pinned_sp else None
-                    _dp_state["worker_host"] = _voice_choice.current_worker_host()
-                    _dp_repark = True
-                _dp_res = await session.execute(
-                    update(Job)
-                    .where(Job.id == job_id, Job.status == JobStatus.RUNNING.value)
-                    .values(
-                        status=JobStatus.WAITING_CHOICE.value,
-                        voice_choice_state=_voice_choice.dump_choice_state(_dp_state),
-                    )
-                    .execution_options(synchronize_session=False)
-                )
-                await session.commit()
-                _dp_parked = _dp_res.rowcount == 1
-                if _dp_parked:
-                    _dp_user = await session.get(User, user_id)
-                    _dp_lang = getattr(_dp_user, "language_code", None) or "my"
-        except Exception as park_err:
-            logger.warning(f"Recap job {job_id}: park state write failed: {park_err}")
         if _dp_parked:
+            if _is_free_recap_park:
+                _free_r_tag = getattr(park_req, "reason_tag", None) or "space_timeout"
+                _free_sp_tos = getattr(park_req, "space_timeouts", None) or {}
+                _free_q_refs = int(getattr(park_req, "quota_refusals", 0) or 0)
+                logger.info(
+                    "dp_park_event action=parked tier=free kind=recap job=%s user=%s reason=%s done_units=%d total_units=%d needed_gpu_s=%.1f space_timeouts=%s quota_refusals=%d repark=%s",
+                    job_id,
+                    user_id,
+                    _free_r_tag,
+                    _done_u,
+                    _tot_u,
+                    _rem_gpu_s,
+                    _free_sp_tos,
+                    _free_q_refs,
+                    _dp_repark,
+                )
             entry["status"] = "WAITING_CHOICE"
             entry["progress_label"] = t("dp_parked_label", _dp_lang)
             entry["voice_choice"] = _serialize_voice_choice_meta(_dp_state, _dp_lang)
@@ -11294,13 +11426,25 @@ async def _execute_recap_background_job(
                     _bal_str = _format_voice_bal_short(int(_mb_rec.clone_spendable_seconds))
             except Exception:
                 pass
-            _eta_str = _voice_choice.quota_reset_estimate_label()
-            display_err = t(
-                "worker_error_quota_exhausted",
-                _err_lang,
-                eta=_eta_str,
-                bal=_bal_str,
+            from app.services.voxcpm_engine import (
+                _ledger_proves_solvent_capacity as _recap_ledger_solvent,
             )
+
+            _is_pool_solvent = await asyncio.to_thread(_recap_ledger_solvent)
+            if _is_pool_solvent:
+                display_err = t(
+                    "worker_error_free_park_cap",
+                    _err_lang,
+                    bal=_bal_str,
+                )
+            else:
+                _eta_str = _voice_choice.quota_reset_estimate_label()
+                display_err = t(
+                    "worker_error_quota_exhausted",
+                    _err_lang,
+                    eta=_eta_str,
+                    bal=_bal_str,
+                )
         elif isinstance(e, PlannerFullModelUnavailableError):
             display_err = t("recap_failure_reason_planner_congestion", _err_lang)
         elif isinstance(e, RecapCloneSynthesisError):
