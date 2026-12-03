@@ -326,6 +326,10 @@ def run_recap_pipeline(
     gemini_route: Any = None,
     paid_tier: bool = False,
     voice_choice_mode: Optional[str] = None,
+    job_id: Optional[str] = None,
+    user_id: Optional[int] = None,
+    is_admin: bool = False,
+    needed_gpu_s: Optional[float] = None,
     voxcpm_control: Optional[str] = None,
     voxcpm_ref_audio: Optional[str] = None,
     is_female: bool = False,
@@ -776,6 +780,10 @@ def run_recap_pipeline(
         # Batch DP: park-and-ask plumbing (paid tier + owner choice).
         paid_tier=paid_tier,
         voice_choice_mode=voice_choice_mode,
+        job_id=job_id,
+        user_id=user_id,
+        is_admin=is_admin,
+        needed_gpu_s=needed_gpu_s,
     )
     runner.voice_volume_percent = 100
     runner.short_pauses = True

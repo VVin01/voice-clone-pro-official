@@ -10251,6 +10251,34 @@ async def _execute_recap_background_job(
                 )
                 _cg_route_ctx = None
 
+        _recap_needed_gpu_s: Optional[float] = None
+        if tts_engine == "voxcpm" and bool(is_vip or is_admin_user):
+            _vc_existing = (
+                entry.get("voice_choice")
+                if isinstance(entry.get("voice_choice"), dict)
+                else {}
+            )
+            if float(_vc_existing.get("needed_gpu_s") or 0.0) > 0.0:
+                _recap_needed_gpu_s = float(_vc_existing["needed_gpu_s"])
+            elif "_est_gpu_s" in locals() and _est_gpu_s:
+                _recap_needed_gpu_s = float(_est_gpu_s)
+            else:
+                try:
+                    _, _, _calc_gpu_s = await asyncio.to_thread(
+                        _hf_ledger.estimate_voxcpm_units_and_budget,
+                        kind="recap",
+                        planned_segments=entry.get("segments_count"),
+                        duration_seconds=float(
+                            entry.get("probed_duration_seconds")
+                            or entry.get("source_duration_seconds")
+                            or getattr(req, "duration_seconds", None)
+                            or 60.0
+                        ),
+                    )
+                    _recap_needed_gpu_s = float(_calc_gpu_s)
+                except Exception:
+                    _recap_needed_gpu_s = None
+
         def _make_recap_fn(source, target_dir, **extra_kw):
             return functools.partial(
             downloader.generate_recap_video,
@@ -10266,6 +10294,10 @@ async def _execute_recap_background_job(
             # exactly as before.
             paid_tier=bool(is_vip or is_admin_user),
             voice_choice_mode=voice_choice_mode,
+            job_id=job_id,
+            user_id=user_id,
+            is_admin=bool(is_admin_user),
+            needed_gpu_s=_recap_needed_gpu_s,
             voxcpm_control=voxcpm_control,
             voxcpm_ref_audio=voxcpm_ref_audio,
             is_female=is_female,
