@@ -874,7 +874,7 @@ def test_analyze_honesty_wiring_present():
 # ── 8. yt-dlp pin ───────────────────────────────────────────────────
 
 def test_yt_dlp_pinned_to_deployed_version():
-    lines = [l.strip() for l in REQUIREMENTS.splitlines() if l.strip().startswith("yt-dlp")]
+    lines = [l.strip() for l in REQUIREMENTS.splitlines() if l.strip().startswith("yt-dlp==")]
     assert lines == ["yt-dlp==2026.11.23"]
 
 

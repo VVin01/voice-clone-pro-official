@@ -94,3 +94,4 @@ watchfiles==1.3.0
 websockets==16.1.1
 yarl==1.25.1
 yt-dlp==2026.11.23
+yt-dlp-ejs==0.8.0
