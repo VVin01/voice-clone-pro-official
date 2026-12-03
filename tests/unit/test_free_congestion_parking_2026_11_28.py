@@ -195,15 +195,35 @@ def test_1a_classifier_pure_congestion_vs_pure_quota_and_mixed_walk():
         RuntimeError("No GPU was available after waiting 60s")
     ) is True
 
-    # Pure quota exhaustion -> False (even if wrapping a TimeoutError cause)
+    # Unseeded ledger (no solvent proof) -> quota/runs-limit errors return False (fail-fast)
     wrapped_quota = vox_mod.VoxCPMQuotaExhaustedError("Pool exhausted")
     wrapped_quota.__cause__ = TimeoutError("earlier timeout")
     assert vox_mod.is_voxcpm_free_congestion_error(wrapped_quota) is False
 
-    # Generic HF runs-limit refusal -> capacity error True, Free congestion False (fail-fast!)
     runs_limit_err = RuntimeError("You have reached the ZeroGPU runs limit for today")
     assert vox_mod.is_voxcpm_capacity_or_congestion_error(runs_limit_err) is True
     assert vox_mod.is_voxcpm_free_congestion_error(runs_limit_err) is False
+
+    # Seeded solvent ledger -> HF ZeroGPU quota / runs-limit refusals ARE congestion-class (True!)
+    hf_ledger.save_pool_state(
+        {
+            "tokens": {
+                hf_ledger.token_digest("hf_solv_check"): {
+                    "status": "ok",
+                    "remaining_s": 210.0,
+                    "base_s": 300.0,
+                    "resets_at": "",
+                    "cooldown_until": "",
+                    "updated_at": _iso(now),
+                },
+            },
+            "space_gates": {"awints001/voxcpm2-a": 60.0},
+            "in_flight_gpu_s": 0.0,
+        },
+        now_ts=now,
+    )
+    assert vox_mod.is_voxcpm_free_congestion_error(wrapped_quota) is True
+    assert vox_mod.is_voxcpm_free_congestion_error(runs_limit_err) is True
 
     # Mixed walk #1: 2 quota refusals + 2 Space timeouts, >=1 solvent token at 45s door -> True (park!)
     tok_dead = "hf_dead_tok"
@@ -385,7 +405,25 @@ async def test_1b_worker_free_congestion_parks_while_runs_limit_and_mixed_exhaus
     assert cb_datas == ["dp:wait:vc_free_nogpu", "dp:cancel:vc_free_nogpu"]
     assert btn_texts[1] == t("dp_btn_cancel_free", "my")
 
-    # Case 2: Generic "ZeroGPU runs limit" -> FAILED + exact worker_error_quota_exhausted + 0s debit
+    # Case 2: Generic "ZeroGPU runs limit" with solvent ledger -> WAITING_CHOICE (congestion park, NOT FAILED)
+    now_c2 = time.time()
+    hf_ledger.save_pool_state(
+        {
+            "tokens": {
+                hf_ledger.token_digest("hf_c2_solvent"): {
+                    "status": "ok",
+                    "remaining_s": 240.0,
+                    "base_s": 300.0,
+                    "resets_at": "",
+                    "cooldown_until": "",
+                    "updated_at": _iso(now_c2),
+                },
+            },
+            "space_gates": {"awints001/voxcpm2-a": 60.0},
+            "in_flight_gpu_s": 0.0,
+        },
+        now_ts=now_c2,
+    )
     await _seed_free_job(3102, "vc_free_runslim")
     monkeypatch.setattr(
         vox_mod.VoxCPMEngine,
@@ -401,14 +439,16 @@ async def test_1b_worker_free_congestion_parks_while_runs_limit_and_mixed_exhaus
             await worker_mod.process_single_job(s, j2, bot=bot)
             await s.refresh(j2)
             snap2 = await billing_mod.get_wallet_snapshot(s, 3102)
-    assert j2.status == JobStatus.FAILED.value
-    assert j2.voice_choice_state is None
-    assert "မိနစ် လုံးဝ မဖြတ်ထားပါ" in (j2.error_message or "")
-    assert snap2["reserved_voice_seconds"] == 0
-    assert snap2["available_voice_seconds"] == 300
+    assert j2.status == JobStatus.WAITING_CHOICE.value
+    st2 = vc_mod.parse_choice_state(j2.voice_choice_state)
+    assert st2["tier"] == "free"
+    assert st2["park_reason"] == "congestion"
+    assert snap2["reserved_voice_seconds"] == 60
+    assert "အခမဲ့ မိနစ် လုံးဝ မဖြတ်ထားပါဘူး" in bot.sent[-1]["text"]
     assert any(
-        "Free voice job vc_free_runslim failed-fast" in r.getMessage()
-        and "reason=quota_exhausted" in r.getMessage()
+        "dp_park_event action=parked tier=free" in r.getMessage()
+        and "job=vc_free_runslim" in r.getMessage()
+        and "reason=space_quota_congestion" in r.getMessage()
         for r in caplog.records
     )
 
