@@ -1370,6 +1370,7 @@ function openAdminMediaModal(jobId, jobType, downloadUrl, deliverablesJson, titl
     const bodyEl = document.getElementById("admin-media-body");
     const delivEl = document.getElementById("admin-media-deliverables");
     if (!modal) return;
+    window._lastAdminMediaModalState = { jobId, jobType, downloadUrl, deliverablesJson, title };
 
     let deliverables = {};
     try {
@@ -1442,7 +1443,7 @@ function openAdminMediaModal(jobId, jobType, downloadUrl, deliverablesJson, titl
         if (!mediaAvailable) {
             // Media gone: ALL download controls disabled together, so the
             // card can never show one live button next to a dead one.
-            const dis = (label) => `<span class="mini-chip" style="opacity: 0.45; pointer-events: none;" aria-disabled="true">${escapeHtml(label)}</span>`;
+            const dis = (label) => `<span class="btn secondary-btn adm-deliv-btn is-disabled" style="opacity: 0.45; pointer-events: none;" aria-disabled="true">${escapeHtml(label)}</span>`;
             if (jobType === "RECAP") {
                 buttons += dis(t("adm_media_dl_video"));
                 buttons += dis(t("adm_media_dl_audio"));
@@ -1454,25 +1455,25 @@ function openAdminMediaModal(jobId, jobType, downloadUrl, deliverablesJson, titl
             buttons += dis(t("dl_open_in_browser_tab"));
         } else if (jobType === "RECAP") {
             if (deliverables.video) {
-                buttons += `<a href="${signedAdminHref(deliverables.video)}" download="${brandedDlName("Recap", "mp4", title, jobId)}" data-dl-url="${deliverables.video}" data-dl-name="${brandedDlName("Recap", "mp4", title, jobId)}" class="mini-chip gold">${escapeHtml(t("adm_media_dl_video"))}</a>`;
+                buttons += `<a href="${signedAdminHref(deliverables.video)}" download="${brandedDlName("Recap", "mp4", title, jobId)}" data-dl-url="${deliverables.video}" data-dl-name="${brandedDlName("Recap", "mp4", title, jobId)}" class="btn secondary-btn adm-deliv-btn">${escapeHtml(t("adm_media_dl_video"))}</a>`;
             }
             if (deliverables.audio) {
-                buttons += `<a href="${signedAdminHref(deliverables.audio)}" download="${brandedDlName("RecapAudio", "mp3", title, jobId)}" data-dl-url="${deliverables.audio}" data-dl-name="${brandedDlName("RecapAudio", "mp3", title, jobId)}" class="mini-chip">${escapeHtml(t("adm_media_dl_audio"))}</a>`;
+                buttons += `<a href="${signedAdminHref(deliverables.audio)}" download="${brandedDlName("RecapAudio", "mp3", title, jobId)}" data-dl-url="${deliverables.audio}" data-dl-name="${brandedDlName("RecapAudio", "mp3", title, jobId)}" class="btn secondary-btn adm-deliv-btn">${escapeHtml(t("adm_media_dl_audio"))}</a>`;
             }
             if (deliverables.srt) {
-                buttons += `<a href="${signedAdminHref(deliverables.srt)}" download="${brandedDlName("Subtitles", "srt", title, jobId)}" data-dl-url="${deliverables.srt}" data-dl-name="${brandedDlName("Subtitles", "srt", title, jobId)}" class="mini-chip">${escapeHtml(t("adm_media_dl_srt"))}</a>`;
+                buttons += `<a href="${signedAdminHref(deliverables.srt)}" download="${brandedDlName("Subtitles", "srt", title, jobId)}" data-dl-url="${deliverables.srt}" data-dl-name="${brandedDlName("Subtitles", "srt", title, jobId)}" class="btn secondary-btn adm-deliv-btn">${escapeHtml(t("adm_media_dl_srt"))}</a>`;
             }
             if (deliverables.script) {
-                buttons += `<a href="${signedAdminHref(deliverables.script)}" download="${brandedDlName("Script", "txt", title, jobId)}" data-dl-url="${deliverables.script}" data-dl-name="${brandedDlName("Script", "txt", title, jobId)}" class="mini-chip">${escapeHtml(t("adm_media_dl_script"))}</a>`;
+                buttons += `<a href="${signedAdminHref(deliverables.script)}" download="${brandedDlName("Script", "txt", title, jobId)}" data-dl-url="${deliverables.script}" data-dl-name="${brandedDlName("Script", "txt", title, jobId)}" class="btn secondary-btn adm-deliv-btn">${escapeHtml(t("adm_media_dl_script"))}</a>`;
             }
         } else {
             const dlUrl = deliverables.download || downloadUrl;
             if (dlUrl) {
-                buttons += `<a href="${signedAdminHref(dlUrl)}" download="${brandedDlName("Voice", "wav", null, jobId)}" data-dl-url="${dlUrl}" data-dl-name="${brandedDlName("Voice", "wav", null, jobId)}" class="mini-chip gold">${escapeHtml(t("adm_media_dl_voice"))}</a>`;
+                buttons += `<a href="${signedAdminHref(dlUrl)}" download="${brandedDlName("Voice", "wav", null, jobId)}" data-dl-url="${dlUrl}" data-dl-name="${brandedDlName("Voice", "wav", null, jobId)}" class="btn secondary-btn adm-deliv-btn">${escapeHtml(t("adm_media_dl_voice"))}</a>`;
             }
         }
         if (mediaAvailable && downloadUrl) {
-            buttons += `<a href="${signedAdminHref(downloadUrl)}" target="_blank" rel="noopener" data-open-url="${downloadUrl}" class="mini-chip" style="opacity: 0.85;">${t("dl_open_in_browser_tab")}</a>`;
+            buttons += `<a href="${signedAdminHref(downloadUrl)}" target="_blank" rel="noopener" data-open-url="${downloadUrl}" class="btn secondary-btn adm-deliv-btn">${escapeHtml(t("dl_open_in_browser_tab"))}</a>`;
         }
         delivEl.innerHTML = buttons;
         // Batch CK: wire these anchors DIRECTLY. The modal's content
@@ -2535,6 +2536,7 @@ async function adminSendBroadcast() {
 }
 window.adminSendBroadcast = adminSendBroadcast;
 function renderAdminFleetUI(data) {
+    data = data || _adminFleetData;
     if (!data) return;
     const vps = data.vps_worker || {};
     const badge = document.getElementById("adm-vps-status-badge");
@@ -2561,7 +2563,11 @@ function renderAdminFleetUI(data) {
         else if (sc === "STANDBY") badge.classList.add("text-cyan");
         else badge.classList.add("text-danger");
     }
-    if (hostLbl) hostLbl.textContent = `· ${vps.host || t("adm_fleet_vps_host_default")}`;
+    if (hostLbl) {
+        const rawHost = String(vps.host || t("adm_fleet_vps_host_default")).trim();
+        const shortHost = rawHost.length > 18 ? rawHost.slice(0, 16) + "…" : rawHost;
+        hostLbl.textContent = `· ${shortHost}`;
+    }
     if (engLbl) engLbl.textContent = vps.engine || "VoxCPM";
     if (seenLbl) seenLbl.textContent = vps.last_seen_ago || _admL("မရှိသေး", "Never");
 
@@ -2573,6 +2579,7 @@ function renderAdminFleetUI(data) {
     if (recapQueueIcon) recapQueueIcon.textContent = recapOn ? "🎬" : "⏸️";
     if (recapQueueLabel) recapQueueLabel.textContent = recapOn ? t("adm_recap_queue_enabled") : t("adm_recap_queue_disabled");
 }
+window.renderAdminFleetUI = renderAdminFleetUI;
 
 async function toggleVpsWorker() {
     haptic("medium");
@@ -2659,6 +2666,7 @@ async function adminCancelJob(jobId, btnEl) {
 window.adminCancelJob = adminCancelJob;
 // ── Merged Jobs (Worker + Active Queue + History + Purge) ─────────────
 let _adminFleetData = null;
+const _admJobsCounts = { active: 0, success: 0, failed: 0, total: 0 };
 const admJobsFilter = {
     status: "active",   // "active" | "SUCCESS" | "FAILED" | "all"
     timeframe: "24h",   // "24h" | "7d" | "all"
@@ -2666,17 +2674,47 @@ const admJobsFilter = {
     job_id: "",
 };
 
-function _syncAdminJobsFilterUi() {
-    document.querySelectorAll("#adm-jobs-status-filters .filter-pill").forEach(btn => {
-        btn.classList.toggle("active", btn.getAttribute("data-jstatus") === admJobsFilter.status);
-    });
-    const tfChips = document.getElementById("adm-hist-timeframe-chips");
-    if (tfChips) {
-        tfChips.classList.toggle("hidden", admJobsFilter.status === "active");
+function _paintAdminJobsStatusOptions(selStatus) {
+    if (!selStatus) return;
+    const spec = [
+        ["active", "adm_jobs_filter_active", _admJobsCounts.active],
+        ["SUCCESS", "adm_jobs_filter_success", _admJobsCounts.success],
+        ["FAILED", "adm_jobs_filter_failed", _admJobsCounts.failed],
+        ["all", "adm_jobs_filter_all", _admJobsCounts.total],
+    ];
+    const opts = selStatus.options || (typeof selStatus.querySelectorAll === "function" ? selStatus.querySelectorAll("option") : null);
+    if (!opts || !opts.length) return;
+    for (let i = 0; i < opts.length; i++) {
+        const opt = opts[i];
+        const m = spec.find(s => s[0] === opt.value);
+        if (m) {
+            const txt = `${t(m[1])} · ${m[2]}`;
+            opt.textContent = txt;
+            opt.innerText = txt;
+        }
     }
-    document.querySelectorAll('.filter-chip[data-filter-type="timeframe"]').forEach(c => {
-        c.classList.toggle("active", c.getAttribute("data-val") === admJobsFilter.timeframe);
-    });
+}
+
+function _syncAdminJobsFilterUi() {
+    const curStatus = admJobsFilter.status || "active";
+    const isActive = curStatus === "active";
+    const selStatus = document.getElementById("adm-jobs-status-sel");
+    if (selStatus) {
+        _paintAdminJobsStatusOptions(selStatus);
+        if (selStatus.value !== curStatus) selStatus.value = curStatus;
+    }
+    const selTf = document.getElementById("adm-hist-timeframe-sel");
+    if (selTf) {
+        const targetTf = isActive ? "all" : (admJobsFilter.timeframe || "24h");
+        if (selTf.value !== targetTf) selTf.value = targetTf;
+        selTf.disabled = isActive;
+        if (typeof selTf.setAttribute === "function") {
+            selTf.setAttribute("aria-disabled", isActive ? "true" : "false");
+        }
+        if (selTf.classList && typeof selTf.classList.toggle === "function") {
+            selTf.classList.toggle("is-disabled", isActive);
+        }
+    }
     const selType = document.getElementById("adm-hist-type-sel");
     if (selType && selType.value !== admJobsFilter.job_type) selType.value = admJobsFilter.job_type;
 }
@@ -2702,6 +2740,57 @@ function adminSearchJobId() {
 }
 window.adminSearchJobId = adminSearchJobId;
 
+function deriveAdminJobChips(j) {
+    const rawType = String((j && j.job_type) || "").toUpperCase();
+    const rawEng = String((j && (j.tts_engine || j.engine)) || "").trim().toLowerCase();
+    const isRecap = rawType === "RECAP" || rawEng === "recap" || String((j && j.id) || "").startsWith("rc_");
+    const isTts = !isRecap && (
+        rawType === "TTS" ||
+        rawEng === "gemini" ||
+        rawEng === "gemini_tts" ||
+        rawEng === "edge" ||
+        rawEng === "edge_tts" ||
+        rawEng === "tts"
+    );
+    if (isRecap) {
+        const voiceTag = (j && (j.voice_display || j.preset_voice || j.engine)) || "";
+        return {
+            kind: "recap",
+            chips: [
+                { cls: "badge-engine recap", label: t("adm_badge_recap") },
+                ...(voiceTag ? [{ cls: "mini-tag", label: String(voiceTag) }] : []),
+            ],
+        };
+    }
+    if (isTts) {
+        const dispEng = String((j && j.engine_display) || "").trim();
+        let ttsProvider = "";
+        if (/^gemini$/i.test(dispEng) || rawEng === "gemini" || rawEng === "gemini_tts") {
+            ttsProvider = "Gemini";
+        } else if (/^edge(\s*tts)?$/i.test(dispEng) || rawEng === "edge" || rawEng === "edge_tts") {
+            ttsProvider = "Edge";
+        }
+        const rawVoice = String((j && (j.voice_display || j.preset_voice)) || "").trim();
+        const chips = [{ cls: "history-item-badge badge-tts", label: t("job_badge_tts") }];
+        if (ttsProvider) {
+            chips.push({ cls: `badge-engine tts-${ttsProvider.toLowerCase()}`, label: ttsProvider });
+        }
+        if (rawVoice) {
+            chips.push({ cls: "mini-tag", label: rawVoice });
+        }
+        return { kind: "tts", chips };
+    }
+    const voiceTag = (j && (j.voice_display || j.preset_voice || j.engine)) || "";
+    return {
+        kind: "voice_clone",
+        chips: [
+            { cls: "badge-engine voxcpm", label: t("adm_opt_engine_voxcpm") },
+            ...(voiceTag ? [{ cls: "mini-tag", label: String(voiceTag) }] : []),
+        ],
+    };
+}
+window.deriveAdminJobChips = deriveAdminJobChips;
+
 function renderAdminJobsData(data) {
     if (!data) return;
     const isQueueShape = Array.isArray(data.jobs);
@@ -2714,13 +2803,23 @@ function renderAdminJobsData(data) {
     }
     const c = data.counts || {};
     const activeCnt = c.active != null ? Number(c.active) : (Number(c.queued || 0) + Number(c.running || 0) + Number(c.waiting_choice || 0));
+    const succCnt = Number(c.success ?? data.total_success ?? 0);
+    const failCnt = Number(c.failed ?? data.total_failed ?? 0);
+    const totCnt = Number(c.window_total ?? c.total_listed ?? data.total_count ?? list.length);
     _admQueueActiveCount = activeCnt;
+    if (typeof _admJobsCounts === "object" && _admJobsCounts) {
+        _admJobsCounts.active = activeCnt;
+        _admJobsCounts.success = succCnt;
+        _admJobsCounts.failed = failCnt;
+        _admJobsCounts.total = totCnt;
+    }
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
     set("cnt-active", activeCnt);
-    set("cnt-success", c.success ?? data.total_success ?? 0);
-    set("cnt-failed", c.failed ?? data.total_failed ?? 0);
-    set("cnt-total", c.window_total ?? c.total_listed ?? data.total_count ?? list.length);
+    set("cnt-success", succCnt);
+    set("cnt-failed", failCnt);
+    set("cnt-total", totCnt);
     set("adm-queued-jobs", c.queued ?? activeCnt);
+    if (typeof _syncAdminJobsFilterUi === "function") _syncAdminJobsFilterUi();
 
     const bannerEl = document.getElementById("admin-queue-status-banner");
     if (bannerEl) {
@@ -2744,9 +2843,30 @@ function renderAdminJobsData(data) {
 
     container.innerHTML = list.map(j => {
         const stLower = (j.status || "queued").toLowerCase();
-        const isRecap = (j.job_type === "RECAP" || j.engine === "recap");
-        const engineLower = isRecap ? "recap" : "voxcpm";
-        const engineLabel = isRecap ? t("adm_badge_recap") : t("adm_opt_engine_voxcpm");
+        const _chipRes = typeof deriveAdminJobChips === "function"
+            ? deriveAdminJobChips(j)
+            : (() => {
+                const isRecap = (j.job_type === "RECAP" || j.engine === "recap" || String(j.id || "").startsWith("rc_"));
+                const rawEng = String(j.tts_engine || j.engine || "").trim().toLowerCase();
+                const isTts = !isRecap && (j.job_type === "TTS" || ["gemini", "gemini_tts", "edge", "edge_tts", "tts"].includes(rawEng));
+                if (isTts) {
+                    const dispEng = String(j.engine_display || "").trim();
+                    const prov = (/^gemini$/i.test(dispEng) || rawEng === "gemini" || rawEng === "gemini_tts") ? "Gemini"
+                        : ((/^edge(\s*tts)?$/i.test(dispEng) || rawEng === "edge" || rawEng === "edge_tts") ? "Edge" : "");
+                    const vTag = String(j.voice_display || j.preset_voice || "").trim();
+                    const chips = [{ cls: "history-item-badge badge-tts", label: t("job_badge_tts") }];
+                    if (prov) chips.push({ cls: `badge-engine tts-${prov.toLowerCase()}`, label: prov });
+                    if (vTag) chips.push({ cls: "mini-tag", label: vTag });
+                    return { chips };
+                }
+                return {
+                    chips: [
+                        { cls: `badge-engine ${isRecap ? "recap" : "voxcpm"}`, label: isRecap ? t("adm_badge_recap") : t("adm_opt_engine_voxcpm") },
+                        ...((j.voice_display || j.preset_voice || j.engine) ? [{ cls: "mini-tag", html: escapeHtml(j.voice_display || j.preset_voice || j.engine) }] : []),
+                    ],
+                };
+            })();
+        const chipsHtml = _chipRes.chips.map(ch => `<span class="${ch.cls}">${ch.html != null ? ch.html : escapeHtml(ch.label)}</span>`).join("");
         const hasDur = j.duration_seconds != null && Number.isFinite(Number(j.duration_seconds)) && Number(j.duration_seconds) > 0;
         const durBit = hasDur ? `⏱️ ${admFmtSecs(j.duration_seconds)} • ` : "";
         const createdLabel = admFmtYangon(j.created_at) || j.created_ago || j.time_ago || "—";
@@ -2784,9 +2904,7 @@ function renderAdminJobsData(data) {
             <div class="queue-item-header vcp-job-badges">
                 <div class="queue-badges-left">
                     <span class="badge-status ${stLower}">${escapeHtml(jobStatusText(j.status))}</span>
-                    <span class="badge-engine ${engineLower}">${escapeHtml(engineLabel)}</span>
-                    <span class="mini-tag">${escapeHtml(j.voice_display || j.preset_voice || j.engine)}</span>
-                    ${j.job_type === "TTS" ? `<span class="history-item-badge badge-tts">${escapeHtml(t("job_badge_tts"))}</span>` : ""}
+                    ${chipsHtml}
                 </div>
                 <span class="queue-timing">${escapeHtml(durBit + createdLabel)}</span>
             </div>
@@ -4799,6 +4917,12 @@ function refreshAdminLanguageSurfaces() {
     }
     if (window._lastAdminGpuStatus && typeof renderAdminGpuStatus === "function") {
         renderAdminGpuStatus(window._lastAdminGpuStatus);
+    }
+    _syncAdminJobsFilterUi();
+    const mediaModal = document.getElementById("admin-media-modal");
+    if (mediaModal && !mediaModal.classList.contains("hidden") && window._lastAdminMediaModalState && typeof openAdminMediaModal === "function") {
+        const ms = window._lastAdminMediaModalState;
+        openAdminMediaModal(ms.jobId, ms.jobType, ms.downloadUrl, ms.deliverablesJson, ms.title);
     }
     _syncBroadcastSubtitle();
     mountSettingsAuxUi();

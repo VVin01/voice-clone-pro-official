@@ -171,6 +171,11 @@ async def test_migration_014_fresh_and_pre014_upgrade(tmp_path, monkeypatch):
     fresh_db = tmp_path / "fresh.db"
     eng_fresh = create_async_engine(f"sqlite+aiosqlite:///{fresh_db}", echo=False)
     monkeypatch.setattr(db_session_mod, "engine", eng_fresh)
+    monkeypatch.setattr(
+        db_session_mod,
+        "AsyncSessionLocal",
+        async_sessionmaker(eng_fresh, class_=AsyncSession, expire_on_commit=False),
+    )
     await db_session_mod.init_db()
     async with eng_fresh.connect() as conn:
         cols = [r[1] for r in (await conn.execute(text("PRAGMA table_info(jobs)"))).fetchall()]
@@ -195,6 +200,11 @@ async def test_migration_014_fresh_and_pre014_upgrade(tmp_path, monkeypatch):
     assert "gpu_route_state" not in cols_before
 
     monkeypatch.setattr(db_session_mod, "engine", eng_leg)
+    monkeypatch.setattr(
+        db_session_mod,
+        "AsyncSessionLocal",
+        async_sessionmaker(eng_leg, class_=AsyncSession, expire_on_commit=False),
+    )
     await db_session_mod.init_db()
     async with eng_leg.connect() as conn:
         cols_after = [r[1] for r in (await conn.execute(text("PRAGMA table_info(jobs)"))).fetchall()]

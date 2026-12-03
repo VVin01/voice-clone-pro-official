@@ -105,12 +105,10 @@
             function applyThemeDom(mode) {
                 var resolved = mode === "light" ? "light" : "dark";
                 document.documentElement.setAttribute("data-theme", resolved);
-                document.documentElement.classList.remove("lite");
                 if (document.body) {
                     document.body.setAttribute("data-theme", resolved);
                     document.body.classList.toggle("dark-theme", resolved === "dark");
                     document.body.classList.toggle("light-theme", resolved === "light");
-                    document.body.classList.remove("lite");
                 }
                 return resolved;
             }
@@ -422,7 +420,7 @@
                         </span>
                         <span class="header-more-label" data-i18n="header_more_theme">အလင်း / အမှောင်</span>
                     </button>
-                    <button type="button" class="header-more-item monolith-demo-only-hidden" id="btn-lite-toggle" role="menuitem" onclick="toggleLiteMode()" title="Lite Mode (ပေါ့ပါးသက်သာစနစ်)" data-i18n-title="lite_toggle_title" data-i18n-aria="btn_lite_aria" aria-label="Toggle Lite Mode" aria-pressed="false">
+                    <button type="button" class="header-more-item" id="btn-lite-toggle" role="menuitem" onclick="toggleLiteMode()" title="Lite Mode (ပေါ့ပါးသက်သာစနစ်)" data-i18n-title="lite_toggle_title" data-i18n-aria="btn_lite_aria" aria-label="Toggle Lite Mode" aria-pressed="false">
                         <span class="btn-icon" aria-hidden="true"><svg class="vcp-ico" viewBox="0 0 24 24" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
                         <span class="header-more-label" data-i18n="header_more_lite">Lite Mode</span>
                     </button>
@@ -2187,7 +2185,7 @@
 
                     <div class="payment-methods">
                         <div class="pay-method kpay vcp-pay-method">
-                            <div class="pay-title">KBZPay (KPay)</div>
+                            <div class="pay-title">💳 KBZPay (KPay)</div>
                             <div class="pay-account">
                                 <span class="acc-num" id="kpay-num">—</span>
                                 <button type="button" class="mini-copy-btn" onclick="copyAccount('')" data-i18n="copy_btn">📋 ကူးမည်</button>
@@ -2195,7 +2193,7 @@
                             <span class="acc-name" id="kpay-name">—</span>
                         </div>
                         <div class="pay-method wavepay vcp-pay-method">
-                            <div class="pay-title">WavePay</div>
+                            <div class="pay-title">💳 WavePay</div>
                             <div class="pay-account">
                                 <span class="acc-num" id="wave-num">—</span>
                                 <button type="button" class="mini-copy-btn" onclick="copyAccount('')" data-i18n="copy_btn">📋 ကူးမည်</button>
@@ -2870,19 +2868,19 @@
 
                 <!-- ── SCREEN: Merged Jobs ──────────────────────────── -->
                 <div class="adm-screen hidden" id="adm-screen-jobs">
-                    <div class="adm-worker-bar" id="adm-fleet-card">
+                    <div class="adm-worker-bar card glass" id="adm-fleet-card">
                         <div class="adm-worker-head">
-                            <div>
+                            <div class="adm-worker-title-row">
                                 <strong data-i18n="adm_worker_bar_title">⚡ အလုပ် ဆာဗာ</strong>
-                                <span class="text-xs text-muted" data-i18n="adm_fleet_vps_host_default" id="adm-vps-host-label">VPS Worker</span>
+                                <span class="text-xs text-muted adm-worker-host" data-i18n="adm_fleet_vps_host_default" id="adm-vps-host-label">VPS Worker</span>
                             </div>
                             <span class="badge-mini-gold" id="adm-vps-status-badge" data-i18n="adm_vps_status_checking">စစ်ဆေးနေသည်…</span>
                         </div>
-                        <div class="text-xs text-muted">
+                        <div class="text-xs text-muted adm-worker-meta">
                             <span><span data-i18n="adm_worker_engine_lbl">စနစ်</span>: <b id="adm-vps-engine">VoxCPM</b></span> ·
                             <span><span data-i18n="adm_worker_seen_lbl">ချိတ်ဆက်ချိန်</span>: <span id="adm-vps-last-seen">—</span></span>
                         </div>
-                        <div class="adm-worker-controls admp-stack mt-2">
+                        <div class="adm-worker-controls">
                             <button type="button" class="btn vcp-btn-secondary text-xs" id="adm-btn-toggle-vps" onclick="toggleVpsWorker()">
                                 <span id="adm-vps-toggle-icon">⏸️</span> <span id="adm-vps-toggle-label" data-i18n="adm_vps_pause">ခေတ္တရပ်မည်</span>
                             </button>
@@ -2891,24 +2889,22 @@
                     </div>
 
                     <div class="card glass mt-3" id="admin-queue-card">
-                        <div class="filter-scroll-strip" id="adm-jobs-status-filters">
-                            <button type="button" class="filter-pill active" data-jstatus="active" onclick="setAdminJobsStatus('active')">
-                                <span data-i18n="adm_jobs_filter_active">⚡ လုပ်ဆောင်ဆဲ</span> <span class="pill-badge text-cyan" id="cnt-active">0</span>
-                            </button>
-                            <button type="button" class="filter-pill" data-jstatus="SUCCESS" onclick="setAdminJobsStatus('SUCCESS')">
-                                <span data-i18n="adm_jobs_filter_success">✅ အောင်မြင်</span> <span class="pill-badge" id="cnt-success">0</span>
-                            </button>
-                            <button type="button" class="filter-pill" data-jstatus="FAILED" onclick="setAdminJobsStatus('FAILED')">
-                                <span data-i18n="adm_jobs_filter_failed">❌ မအောင်မြင်</span> <span class="pill-badge text-danger" id="cnt-failed">0</span>
-                            </button>
-                            <button type="button" class="filter-pill" data-jstatus="all" onclick="setAdminJobsStatus('all')">
-                                <span data-i18n="adm_jobs_filter_all">📋 အားလုံး</span> <span class="pill-badge" id="cnt-total">0</span>
-                            </button>
-                        </div>
-                        <div class="filter-chips-row mt-2 hidden" id="adm-hist-timeframe-chips">
-                            <button type="button" class="filter-chip active" data-filter-type="timeframe" data-val="24h" onclick="setAdminHistFilter('timeframe', '24h')"><span data-i18n="adm_tf_24h">၂၄ နာရီ</span></button>
-                            <button type="button" class="filter-chip" data-filter-type="timeframe" data-val="7d" onclick="setAdminHistFilter('timeframe', '7d')"><span data-i18n="adm_tf_7d">၇ ရက်</span></button>
-                            <button type="button" class="filter-chip" data-filter-type="timeframe" data-val="all" onclick="setAdminHistFilter('timeframe', 'all')"><span data-i18n="filter_all">အားလုံး</span></button>
+                        <div class="adm-jobs-filters-stack" id="adm-jobs-filters-stack">
+                            <div class="admp-field adm-jobs-filter-row">
+                                <select id="adm-jobs-status-sel" class="studio-select studio-input adm-jobs-select" onchange="setAdminJobsStatus(this.value)" data-i18n-aria="adm_filter_status" aria-label="အခြေအနေ">
+                                    <option value="active" data-jstatus="active" data-i18n="adm_jobs_filter_active">⚡ လုပ်ဆောင်ဆဲ · 0</option>
+                                    <option value="SUCCESS" data-jstatus="SUCCESS" data-i18n="adm_jobs_filter_success">✅ အောင်မြင် · 0</option>
+                                    <option value="FAILED" data-jstatus="FAILED" data-i18n="adm_jobs_filter_failed">❌ မအောင်မြင် · 0</option>
+                                    <option value="all" data-jstatus="all" data-i18n="adm_jobs_filter_all">📋 အားလုံး · 0</option>
+                                </select>
+                            </div>
+                            <div class="admp-field adm-jobs-filter-row">
+                                <select id="adm-hist-timeframe-sel" class="studio-select studio-input adm-jobs-select" onchange="setAdminHistFilter('timeframe', this.value)" aria-label="Timeframe">
+                                    <option value="24h" data-i18n="adm_tf_24h">၂၄ နာရီ</option>
+                                    <option value="7d" data-i18n="adm_tf_7d">၇ ရက်</option>
+                                    <option value="all" data-i18n="filter_all">အားလုံး</option>
+                                </select>
+                            </div>
                         </div>
                         <details class="adm-jobs-tools-fold mt-2" id="adm-jobs-filter-fold">
                             <summary class="adm-fold-sum">

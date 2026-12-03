@@ -133,8 +133,10 @@ def test_part2_and_part5_dom_progressive_disclosure_and_no_parens():
 
     # Part 5.2 & 5.6: Jobs filter fold collapsed, timeframe hidden on initial active view, purge outside #admin-queue-card
     jobs_html = tab_admin.split('id="adm-screen-jobs"', 1)[1].split('id="adm-screen-users"', 1)[0]
-    tf_tag = re.search(r'<div\b[^>]*id="adm-hist-timeframe-chips"[^>]*>', jobs_html)
-    assert tf_tag is not None and "hidden" in tf_tag.group(0)
+    st_sel = re.search(r'<select\b[^>]*id="adm-jobs-status-sel"[^>]*>', jobs_html)
+    tf_sel = re.search(r'<select\b[^>]*id="adm-hist-timeframe-sel"[^>]*>', jobs_html)
+    assert st_sel is not None and "hidden" not in st_sel.group(0)
+    assert tf_sel is not None and "hidden" not in tf_sel.group(0)
     jfold_tag = re.search(r'<details\b[^>]*id="adm-jobs-filter-fold"[^>]*>', jobs_html)
     assert jfold_tag is not None and " open" not in jfold_tag.group(0)
     # Verify #adm-purge-details is a sibling after #admin-queue-card, not nested inside it
@@ -315,7 +317,7 @@ function makeEl(id, tag = "div") {{
     "adm-analytics-card", "adm-analytics-body", "adm-refunds-details", "adm-refunds-list",
     "adm-bc-history-details", "admp-bc-history", "adm-broadcast-sub", "admp-bc-count",
     "adm-broadcast-text", "adm-broadcast-btn", "adm-broadcast-btn-text", "adm-broadcast-report",
-    "admin-queue-list", "adm-hist-timeframe-chips", "adm-hist-type-sel", "adm-hist-jobid",
+    "admin-queue-list", "adm-jobs-status-sel", "adm-hist-timeframe-sel", "adm-hist-type-sel", "adm-hist-jobid",
     "adm-detail-breakdown", "adm-cnt-detail-breakdown", "adm-user-jobs", "adm-cnt-detail-jobs",
     "adm-detail-payments", "adm-cnt-detail-payments", "adm-detail-payments-total",
     "adm-detail-ledger", "adm-cnt-detail-ledger", "adm-detail-ai-chats", "adm-cnt-detail-chats",
@@ -545,13 +547,13 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(STATIC / "js" / "admin.js"))}
     ctx.setAdminJobsStatus("active");
     await new Promise(r => setTimeout(r, 10));
     const activeJobUrl = (fetchCalls.find(c => c.url.startsWith("/api/admin/history?")) || {{}}).url || "";
-    const tfHiddenOnActive = els["adm-hist-timeframe-chips"].classList.contains("hidden");
+    const tfHiddenOnActive = !!els["adm-hist-timeframe-sel"].disabled && els["adm-hist-timeframe-sel"].value === "all";
 
     fetchCalls = [];
     ctx.setAdminJobsStatus("FAILED");
     await new Promise(r => setTimeout(r, 10));
     const failedJobUrl = (fetchCalls.find(c => c.url.startsWith("/api/admin/history?")) || {{}}).url || "";
-    const tfVisibleOnFailed = !els["adm-hist-timeframe-chips"].classList.contains("hidden");
+    const tfVisibleOnFailed = !els["adm-hist-timeframe-sel"].disabled && els["adm-hist-timeframe-sel"].value === "24h";
 
     const backFromJobsHandled = ctx.admHandleBackButton();
     const navOverviewSelected = navBtns[0].getAttribute("aria-selected");
