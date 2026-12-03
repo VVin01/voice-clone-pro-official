@@ -210,7 +210,7 @@ def recap_voice_display_name(
 # carry a persona slug, so the recap resolvers above do not apply.
 # ---------------------------------------------------------------------------
 
-_TTS_ENGINE_DISPLAY = {"gemini": "Gemini", "edge": "Edge", "edge_tts": "Edge"}
+_TTS_ENGINE_DISPLAY = {"gemini": "Gemini", "gemini_tts": "Gemini", "edge": "Edge", "edge_tts": "Edge"}
 
 
 def tts_voice_display_name(engine: Optional[str], preset_voice: Optional[str]) -> str:
@@ -223,7 +223,7 @@ def tts_voice_display_name(engine: Optional[str], preset_voice: Optional[str]) -
     """
     engine_norm = str(engine or "").strip().lower()
     raw = str(preset_voice or "").strip()
-    if engine_norm == "gemini":
+    if engine_norm in ("gemini", "gemini_tts"):
         display = gemini_voice_display_name(raw)
         if display:
             return display

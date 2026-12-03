@@ -604,7 +604,7 @@ async def test_a4_retention_and_orphan_sweeps_preserve_waiting_choice_artifacts(
 def test_a4_admin_ui_wires_waiting_choice_filter_banner_and_i18n():
     admin_js = (REPO / "app/webapp/static/js/admin.js").read_text(encoding="utf-8")
     assert 'data-jstatus="active"' in INDEX_HTML
-    assert 'id="cnt-active"' in INDEX_HTML
+    assert 'id="adm-jobs-status-sel"' in INDEX_HTML
     assert "waiting_choice" in admin_js
     assert "admin_queue_parked_title" in I18N_JS
     assert "badge_waiting_choice" in I18N_JS

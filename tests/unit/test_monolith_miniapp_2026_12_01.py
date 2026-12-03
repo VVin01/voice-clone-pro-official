@@ -119,7 +119,7 @@ async def test_monolith_nine_user_views_and_served_css_link():
         assert label in vip_html, f"Missing Buy category label: {label}"
 
     assert 'class="header-more-item" id="btn-theme-toggle"' in html
-    assert 'class="header-more-item monolith-demo-only-hidden" id="btn-lite-toggle"' in html
+    assert 'class="header-more-item" id="btn-lite-toggle"' in html
 
     for asset in (INDEX_HTML, APP_JS, ADMIN_JS, I18N_JS):
         assert "runpod" not in asset.lower()

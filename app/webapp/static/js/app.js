@@ -719,6 +719,7 @@ function initLitePerformanceMode() {
         if (forced === "0") {
             document.documentElement.classList.remove("lite");
             document.body?.classList.remove("lite");
+            syncLiteModeUiState(false);
             return false;
         }
         const cores = Number(navigator.hardwareConcurrency || 8);
@@ -806,8 +807,6 @@ window.setThemeMode = setThemeMode;
 function initThemeMode() {
     let saved = "dark";
     try {
-        document.documentElement.classList.remove("lite");
-        if (document.body) document.body.classList.remove("lite");
         if (typeof window !== "undefined" && typeof window.__vcpResolveInitialTheme === "function") {
             saved = window.__vcpResolveInitialTheme();
         } else {
@@ -1144,6 +1143,7 @@ window.addEventListener("beforeunload", (e) => {
 
 function initTelegram() {
     initThemeMode();
+    initLitePerformanceMode();
     if (state.tg) {
         state.tg.ready();
         state.tg.expand();
@@ -12079,6 +12079,7 @@ function paintPaymentAccountNames(accounts) {
     const prefix = t("pay_account_name_prefix");
     const extraBox = document.getElementById("extra-payment-accounts");
     if (list.length) {
+        window._lastPaymentAccounts = list;
         let seenK = false, seenW = false;
         const extras = [];
         const _setQr = (card, qr) => {

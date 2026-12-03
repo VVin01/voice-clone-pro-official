@@ -164,6 +164,9 @@ _RETIRED_VIP_STATIC_IDS = {
     "admin-income-card", "admin-ops-card", "admin-recent-actions", "admin-recent-card",
     # Admin Round 4B (A1, A3, A4: single Settings save bar, Adjust seconds removed, Users flag select)
     "adm-adj-seconds", "admp-users-extra-row", "btn-save-gemini-tts-chain", "btn-save-watermark-settings",
+    # Admin / UI Fix Round (2026-12-03 A1: status/timeframe pill rows replaced with dual selects)
+    "adm-hist-timeframe-chips", "adm-jobs-status-filters",
+    "cnt-active", "cnt-failed", "cnt-success", "cnt-total",
 }
 _RETIRED_VIP_STATIC_ONCLICKS = {
     "copyAccount('09790760003')",
@@ -209,6 +212,11 @@ _RETIRED_VIP_STATIC_ONCLICKS = {
     "toggleAdminUserFlag('BANNED', this)", "toggleAdminUserFlag('BOT_BLOCKED', this)",
     "toggleAdminUserFlag('BYOK', this)", "toggleAdminUserFlag('EXPIRING_7D', this)",
     "toggleAdminUserFlag('TEST', this)",
+    # Admin / UI Fix Round (2026-12-03 A1: status/timeframe pill onclicks replaced with select onchange)
+    "setAdminHistFilter('timeframe', '24h')", "setAdminHistFilter('timeframe', '7d')",
+    "setAdminHistFilter('timeframe', 'all')", "setAdminJobsStatus('FAILED')",
+    "setAdminJobsStatus('SUCCESS')", "setAdminJobsStatus('active')",
+    "setAdminJobsStatus('all')",
 }
 
 
