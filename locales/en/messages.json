@@ -414,6 +414,7 @@
     "worker_error_insufficient_balance": "Insufficient minute balance. Needed: {needed} seconds, available: {available} seconds. Please top up and try again.",
     "worker_error_engine_failure": "The voice generation system is temporarily unavailable. Please wait a moment and try again.",
     "worker_error_quota_exhausted": "⏸️ The free Clone GPU pool is temporarily full (estimated refill ~{eta}). Zero minutes deducted — your free balance of {bal} remains intact. Please try again shortly.",
+    "worker_error_free_park_cap": "⏸️ Voice servers are busy right now and the waiting queue is full. Zero minutes deducted — your free balance of {bal} remains intact. Please try again shortly.",
     "worker_error_clone_corrupt_ref": "Your reference audio sample could not be read — please upload a clean sample and try again. Refunded in full (0 deducted).",
     "worker_error_clone_server_5xx": "The Clone voice servers returned an error while processing this job. Refunded in full (0 deducted).",
     "recap_clone_high_demand_hint": "Clone voice demand is high right now — Gemini TTS is available immediately.",
