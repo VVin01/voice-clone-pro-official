@@ -4599,3 +4599,885 @@ html[lang="my"][data-theme] body #tab-admin .queue-item .vcp-badge {
   line-height: 1.78 !important;
   overflow: visible !important;
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   ADMIN / UI FIX ROUND — 2026-12-03 (A1–A8)
+   A1: Admin Jobs dual full-width dropdowns (status + timeframe)
+   A2: Universal selected-pill contrast guard (>= 17:1 in Noir & Alabaster)
+   A3: Chromium Padauk descender clearance (>= 12px bottom slack, no clip)
+   A4: Compact Monolith Jobs server card (<= ~110px)
+   A6: Consistent payment method cards & generous .acc-name bottom clearance
+   A7: Restored Lite Mode menu toggle + pure Monolith html.lite surfaces
+   A8: Uniform full-width deliverable action rows (admin modal + user result)
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── A2: UNIVERSAL SELECTED-PILL CONTRAST GUARD (BEATS V8 SECONDARY KEYCAP) ── */
+html[data-theme] body .seg-btn.active,
+html[data-theme] body .vcp-seg-btn.active,
+html[data-theme] body .capsule-seg.active,
+html[data-theme] body .filter-chip.active,
+html[data-theme] body .filter-pill.active,
+html[data-theme] body .mini-chip.active,
+html[data-theme] body .vcp-chip.active,
+html[data-theme] body .pill-btn.active,
+html[data-theme] body .ratio-btn.active,
+html[data-theme] body .style-select-pill.active,
+html[data-theme] body .source-tab-btn.active,
+html[data-theme] body .seek-pill-btn.active,
+html[data-theme] body .mini-toggle.active,
+html[data-theme] body .speed-seg.active,
+html[data-theme] body .voice-card.active,
+html[data-theme] body .vcp-dl-format-card.active,
+html[data-theme] body .plan-tab-btn.active,
+html[data-theme] body .adm-nav-btn.active,
+html[data-theme] body .adm-seg-btn.active,
+html[data-theme] body .admp-preset-chip.active,
+html[data-theme] body #tab-voice .seg-btn.active,
+html[data-theme] body #tab-voice #speed-selector .speed-seg.active,
+html[data-theme] body #tab-voice .persona-filter-row .filter-chip.active,
+html[data-theme] body #tab-tts #tts-engine-picker .seg-btn.active,
+html[data-theme] body #tab-tts #tts-speed-picker .speed-seg.active,
+html[data-theme] body #tab-tts .mini-chip.active,
+html[data-theme] body #tab-vip .plan-tab-btn.active,
+html[data-theme] body #tab-recap .speed-seg.active,
+html[data-theme] body #tab-recap .vcp-seg-btn.active,
+html[data-theme] body #tab-recap .source-tab-btn.active,
+html[data-theme] body #tab-recap .ratio-btn.active,
+html[data-theme] body #tab-recap .style-select-pill.active,
+html[data-theme] body #tab-recap .seek-pill-btn.active,
+html[data-theme] body #tab-recap .pill-btn.active,
+html[data-theme] body #tab-recap #recap-quality-picker .pill-btn.active,
+html[data-theme] body #tab-recap .mini-toggle.active,
+html[data-theme] body #tab-recap .voice-card.active,
+html[data-theme] body #tab-recap .recap-steps-nav-item.is-active,
+html[data-theme] body #tab-history .hub-filter-chip.active,
+html[data-theme] body #tab-profile .vcp-tx-filters .mini-chip.active,
+html[data-theme] body #tab-admin #monolith-adm-ops-rail button.is-active,
+html[data-theme] body #tab-admin #monolith-pricing-cat-btns .mini-chip.active,
+html[data-theme] body #tab-admin #adm-users-filter-chips .adm-users-filter-chip.active,
+html[data-theme] body #tab-admin .filter-chip.active,
+html[data-theme] body #tab-admin .vcp-tx-filters .mini-chip.active,
+html.lite[data-theme] body .seg-btn.active,
+html.lite[data-theme] body .vcp-seg-btn.active,
+html.lite[data-theme] body .capsule-seg.active,
+html.lite[data-theme] body .filter-chip.active,
+html.lite[data-theme] body .filter-pill.active,
+html.lite[data-theme] body .mini-chip.active,
+html.lite[data-theme] body .vcp-chip.active,
+html.lite[data-theme] body .pill-btn.active,
+html.lite[data-theme] body .ratio-btn.active,
+html.lite[data-theme] body .style-select-pill.active,
+html.lite[data-theme] body .source-tab-btn.active,
+html.lite[data-theme] body .seek-pill-btn.active,
+html.lite[data-theme] body .mini-toggle.active,
+html.lite[data-theme] body .speed-seg.active,
+html.lite[data-theme] body .voice-card.active,
+html.lite[data-theme] body .vcp-dl-format-card.active,
+html.lite[data-theme] body .plan-tab-btn.active,
+html.lite[data-theme] body .adm-nav-btn.active,
+html.lite[data-theme] body .adm-seg-btn.active,
+html.lite[data-theme] body .admp-preset-chip.active,
+html.lite[data-theme] body #tab-voice .seg-btn.active,
+html.lite[data-theme] body #tab-voice #speed-selector .speed-seg.active,
+html.lite[data-theme] body #tab-voice .persona-filter-row .filter-chip.active,
+html.lite[data-theme] body #tab-tts #tts-engine-picker .seg-btn.active,
+html.lite[data-theme] body #tab-tts #tts-speed-picker .speed-seg.active,
+html.lite[data-theme] body #tab-tts .mini-chip.active,
+html.lite[data-theme] body #tab-vip .plan-tab-btn.active,
+html.lite[data-theme] body #tab-recap .speed-seg.active,
+html.lite[data-theme] body #tab-recap .vcp-seg-btn.active,
+html.lite[data-theme] body #tab-recap .source-tab-btn.active,
+html.lite[data-theme] body #tab-recap .ratio-btn.active,
+html.lite[data-theme] body #tab-recap .style-select-pill.active,
+html.lite[data-theme] body #tab-recap .seek-pill-btn.active,
+html.lite[data-theme] body #tab-recap .pill-btn.active,
+html.lite[data-theme] body #tab-recap #recap-quality-picker .pill-btn.active,
+html.lite[data-theme] body #tab-recap .mini-toggle.active,
+html.lite[data-theme] body #tab-recap .voice-card.active,
+html.lite[data-theme] body #tab-recap .recap-steps-nav-item.is-active,
+html.lite[data-theme] body #tab-history .hub-filter-chip.active,
+html.lite[data-theme] body #tab-profile .vcp-tx-filters .mini-chip.active,
+html.lite[data-theme] body #tab-admin #monolith-adm-ops-rail button.is-active,
+html.lite[data-theme] body #tab-admin #monolith-pricing-cat-btns .mini-chip.active,
+html.lite[data-theme] body #tab-admin #adm-users-filter-chips .adm-users-filter-chip.active,
+html.lite[data-theme] body #tab-admin .filter-chip.active,
+html.lite[data-theme] body #tab-admin .vcp-tx-filters .mini-chip.active {
+  background: var(--k-pri-bg) !important;
+  background-image: var(--k-pri-bg) !important;
+  color: var(--k-pri-text) !important;
+  -webkit-text-fill-color: var(--k-pri-text) !important;
+  border: 1px solid var(--k-pri-bd) !important;
+  box-shadow: var(--k-pri-rim), 0 2px 0 var(--k-pri-lip) !important;
+}
+html[data-theme] body .seg-btn.active *:not(.t-val),
+html[data-theme] body .vcp-seg-btn.active *:not(.t-val),
+html[data-theme] body .capsule-seg.active *:not(.t-val),
+html[data-theme] body .filter-chip.active *:not(.t-val),
+html[data-theme] body .filter-pill.active *:not(.t-val),
+html[data-theme] body .mini-chip.active *:not(.t-val),
+html[data-theme] body .vcp-chip.active *:not(.t-val),
+html[data-theme] body .pill-btn.active *:not(.t-val),
+html[data-theme] body .ratio-btn.active *:not(.t-val),
+html[data-theme] body .style-select-pill.active *:not(.t-val),
+html[data-theme] body .source-tab-btn.active *:not(.t-val),
+html[data-theme] body .seek-pill-btn.active *:not(.t-val),
+html[data-theme] body .mini-toggle.active *:not(.t-val),
+html[data-theme] body .speed-seg.active *:not(.t-val),
+html[data-theme] body .voice-card.active *:not(.t-val),
+html[data-theme] body .vcp-dl-format-card.active *:not(.t-val),
+html[data-theme] body .plan-tab-btn.active *:not(.t-val),
+html[data-theme] body .adm-nav-btn.active *:not(.t-val),
+html[data-theme] body .adm-seg-btn.active *:not(.t-val),
+html[data-theme] body .admp-preset-chip.active *:not(.t-val),
+html[data-theme] body #tab-voice .seg-btn.active *,
+html[data-theme] body #tab-voice #speed-selector .speed-seg.active *,
+html[data-theme] body #tab-voice .persona-filter-row .filter-chip.active *,
+html[data-theme] body #tab-tts #tts-engine-picker .seg-btn.active *,
+html[data-theme] body #tab-tts #tts-speed-picker .speed-seg.active *,
+html[data-theme] body #tab-tts .mini-chip.active *,
+html[data-theme] body #tab-vip .plan-tab-btn.active *,
+html[data-theme] body #tab-recap .speed-seg.active *,
+html[data-theme] body #tab-recap .vcp-seg-btn.active *,
+html[data-theme] body #tab-recap .source-tab-btn.active *,
+html[data-theme] body #tab-recap .ratio-btn.active *,
+html[data-theme] body #tab-recap .style-select-pill.active *,
+html[data-theme] body #tab-recap .seek-pill-btn.active *,
+html[data-theme] body #tab-recap .pill-btn.active *,
+html[data-theme] body #tab-recap #recap-quality-picker .pill-btn.active *,
+html[data-theme] body #tab-recap .voice-card.active *,
+html[data-theme] body #tab-recap .recap-steps-nav-item.is-active *,
+html[data-theme] body #tab-history .hub-filter-chip.active *,
+html[data-theme] body #tab-profile .vcp-tx-filters .mini-chip.active *,
+html[data-theme] body #tab-admin #monolith-adm-ops-rail button.is-active *,
+html[data-theme] body #tab-admin #monolith-pricing-cat-btns .mini-chip.active *,
+html[data-theme] body #tab-admin #adm-users-filter-chips .adm-users-filter-chip.active *,
+html[data-theme] body #tab-admin .filter-chip.active *,
+html[data-theme] body #tab-admin .vcp-tx-filters .mini-chip.active *,
+html.lite[data-theme] body .seg-btn.active *:not(.t-val),
+html.lite[data-theme] body .vcp-seg-btn.active *:not(.t-val),
+html.lite[data-theme] body .capsule-seg.active *:not(.t-val),
+html.lite[data-theme] body .filter-chip.active *:not(.t-val),
+html.lite[data-theme] body .filter-pill.active *:not(.t-val),
+html.lite[data-theme] body .mini-chip.active *:not(.t-val),
+html.lite[data-theme] body .vcp-chip.active *:not(.t-val),
+html.lite[data-theme] body .pill-btn.active *:not(.t-val),
+html.lite[data-theme] body .ratio-btn.active *:not(.t-val),
+html.lite[data-theme] body .style-select-pill.active *:not(.t-val),
+html.lite[data-theme] body .source-tab-btn.active *:not(.t-val),
+html.lite[data-theme] body .seek-pill-btn.active *:not(.t-val),
+html.lite[data-theme] body .mini-toggle.active *:not(.t-val),
+html.lite[data-theme] body .speed-seg.active *:not(.t-val),
+html.lite[data-theme] body .voice-card.active *:not(.t-val),
+html.lite[data-theme] body .vcp-dl-format-card.active *:not(.t-val),
+html.lite[data-theme] body .plan-tab-btn.active *:not(.t-val),
+html.lite[data-theme] body .adm-nav-btn.active *:not(.t-val),
+html.lite[data-theme] body .adm-seg-btn.active *:not(.t-val),
+html.lite[data-theme] body .admp-preset-chip.active *:not(.t-val),
+html.lite[data-theme] body #tab-voice .seg-btn.active *,
+html.lite[data-theme] body #tab-voice #speed-selector .speed-seg.active *,
+html.lite[data-theme] body #tab-voice .persona-filter-row .filter-chip.active *,
+html.lite[data-theme] body #tab-tts #tts-engine-picker .seg-btn.active *,
+html.lite[data-theme] body #tab-tts #tts-speed-picker .speed-seg.active *,
+html.lite[data-theme] body #tab-tts .mini-chip.active *,
+html.lite[data-theme] body #tab-vip .plan-tab-btn.active *,
+html.lite[data-theme] body #tab-recap .speed-seg.active *,
+html.lite[data-theme] body #tab-recap .vcp-seg-btn.active *,
+html.lite[data-theme] body #tab-recap .source-tab-btn.active *,
+html.lite[data-theme] body #tab-recap .ratio-btn.active *,
+html.lite[data-theme] body #tab-recap .style-select-pill.active *,
+html.lite[data-theme] body #tab-recap .seek-pill-btn.active *,
+html.lite[data-theme] body #tab-recap .pill-btn.active *,
+html.lite[data-theme] body #tab-recap #recap-quality-picker .pill-btn.active *,
+html.lite[data-theme] body #tab-recap .voice-card.active *,
+html.lite[data-theme] body #tab-recap .recap-steps-nav-item.is-active *,
+html.lite[data-theme] body #tab-history .hub-filter-chip.active *,
+html.lite[data-theme] body #tab-profile .vcp-tx-filters .mini-chip.active *,
+html.lite[data-theme] body #tab-admin #monolith-adm-ops-rail button.is-active *,
+html.lite[data-theme] body #tab-admin #monolith-pricing-cat-btns .mini-chip.active *,
+html.lite[data-theme] body #tab-admin #adm-users-filter-chips .adm-users-filter-chip.active *,
+html.lite[data-theme] body #tab-admin .filter-chip.active *,
+html.lite[data-theme] body #tab-admin .vcp-tx-filters .mini-chip.active * {
+  color: var(--k-pri-text) !important;
+  -webkit-text-fill-color: var(--k-pri-text) !important;
+}
+html[data-theme] body .mini-toggle .t-val,
+html[data-theme] body .mini-toggle.active .t-val {
+  color: transparent !important;
+  -webkit-text-fill-color: transparent !important;
+}
+html[data-theme] body #tab-recap .btn.primary-btn,
+html[data-theme] body #tab-recap .btn.gold-gradient-btn,
+html[data-theme] body #tab-voice .btn.gold-gradient-btn,
+html[data-theme] body #tab-tts .btn.gold-gradient-btn,
+html[data-theme] body #tab-recap #btn-start-recap-sticky {
+  background: var(--k-pri-bg) !important;
+  background-image: var(--k-pri-bg) !important;
+  color: var(--k-pri-text) !important;
+  -webkit-text-fill-color: var(--k-pri-text) !important;
+  border: 1px solid var(--k-pri-bd) !important;
+  box-shadow: var(--k-pri-rim), var(--k-pri-shadow) !important;
+}
+html[data-theme] body #tab-recap .btn.primary-btn *,
+html[data-theme] body #tab-recap .btn.gold-gradient-btn *,
+html[data-theme] body #tab-voice .btn.gold-gradient-btn *,
+html[data-theme] body #tab-tts .btn.gold-gradient-btn *,
+html[data-theme] body #tab-recap #btn-start-recap-sticky * {
+  color: var(--k-pri-text) !important;
+  -webkit-text-fill-color: var(--k-pri-text) !important;
+}
+
+/* ── A1: ADMIN JOBS DUAL FULL-WIDTH DROPDOWNS ── */
+html[data-theme] body #tab-admin #admin-queue-card .adm-jobs-filters-stack {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 8px !important;
+  width: 100% !important;
+}
+html[data-theme] body #tab-admin #admin-queue-card .adm-jobs-filter-row {
+  width: 100% !important;
+  margin: 0 !important;
+}
+html[data-theme] body #tab-admin #adm-jobs-status-sel,
+html[data-theme] body #tab-admin #adm-hist-timeframe-sel,
+html[data-theme] body #tab-admin #adm-hist-type-sel,
+html[data-theme] body select.studio-select,
+html[data-theme] body select.studio-input {
+  width: 100% !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  font-size: 13.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.88 !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 48px !important;
+  padding: 10px 34px 14px 14px !important;
+  border-radius: 14px !important;
+  overflow: visible !important;
+  background-color: #141418 !important;
+  color: #fafafa !important;
+  -webkit-text-fill-color: #fafafa !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+}
+html[data-theme="light"] body #tab-admin #adm-jobs-status-sel,
+html[data-theme="light"] body #tab-admin #adm-hist-timeframe-sel,
+html[data-theme="light"] body #tab-admin #adm-hist-type-sel,
+html[data-theme="light"] body select.studio-select,
+html[data-theme="light"] body select.studio-input {
+  background-color: #ffffff !important;
+  color: #09090b !important;
+  -webkit-text-fill-color: #09090b !important;
+  border: 1px solid rgba(9, 9, 11, 0.18) !important;
+}
+html[data-theme="dark"] body select option {
+  background-color: #141418 !important;
+  color: #fafafa !important;
+}
+html[data-theme="light"] body select option {
+  background-color: #ffffff !important;
+  color: #09090b !important;
+}
+html[data-theme="dark"] body #tab-admin #adm-hist-timeframe-sel:disabled,
+html[data-theme="dark"] body #tab-admin #adm-hist-timeframe-sel.is-disabled {
+  opacity: 1 !important;
+  background-color: #101014 !important;
+  color: #b8b8c4 !important;
+  -webkit-text-fill-color: #b8b8c4 !important;
+  border-color: rgba(255, 255, 255, 0.11) !important;
+  cursor: not-allowed !important;
+}
+html[data-theme="light"] body #tab-admin #adm-hist-timeframe-sel:disabled,
+html[data-theme="light"] body #tab-admin #adm-hist-timeframe-sel.is-disabled {
+  opacity: 1 !important;
+  background-color: #f1f1f5 !important;
+  color: #52525b !important;
+  -webkit-text-fill-color: #52525b !important;
+  border-color: rgba(9, 9, 11, 0.12) !important;
+  cursor: not-allowed !important;
+}
+
+/* ── A4: COMPACT MONOLITH JOBS SERVER CARD (<= ~110px) ── */
+html[data-theme] body #tab-admin #adm-fleet-card.adm-worker-bar,
+html.lite[data-theme] body #tab-admin #adm-fleet-card.adm-worker-bar {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 2px !important;
+  padding: 6px 12px 6px !important;
+  border-radius: 18px !important;
+  background: var(--m-glass) !important;
+  border: 1px solid var(--m-bd) !important;
+  box-shadow: var(--m-rim), var(--m-shadow) !important;
+  height: auto !important;
+  max-height: none !important;
+  overflow: visible !important;
+  box-sizing: border-box !important;
+}
+html[data-theme] body #tab-admin #adm-fleet-card .adm-worker-head {
+  display: flex !important;
+  flex-direction: row !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  min-width: 0 !important;
+  margin: 0 !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-admin #adm-fleet-card .adm-worker-title-row {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 5px !important;
+  min-width: 0 !important;
+  flex: 1 1 auto !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, sans-serif !important;
+  font-size: 12.5px !important;
+  line-height: 1.72 !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-admin #adm-fleet-card .adm-worker-title-row strong {
+  flex: 0 0 auto !important;
+  white-space: nowrap !important;
+  color: var(--m-text) !important;
+}
+html[data-theme] body #tab-admin #adm-fleet-card #adm-vps-host-label {
+  min-width: 0 !important;
+  white-space: nowrap !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  font-size: 11.5px !important;
+  line-height: 1.72 !important;
+  color: var(--m-text-2) !important;
+}
+html[data-theme] body #tab-admin #adm-fleet-card #adm-vps-status-badge {
+  flex: 0 0 auto !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, sans-serif !important;
+  font-size: 11px !important;
+  font-weight: 700 !important;
+  line-height: 1.72 !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 27px !important;
+  padding: 2px 10px 9px !important;
+  border-radius: 999px !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-admin #adm-fleet-card .adm-worker-meta {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, sans-serif !important;
+  font-size: 11.5px !important;
+  line-height: 1.72 !important;
+  padding: 0 0 4px !important;
+  margin: 0 !important;
+  color: var(--m-text-2) !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-admin #adm-fleet-card .adm-worker-meta b {
+  color: var(--m-text) !important;
+  font-weight: 700 !important;
+}
+html[data-theme] body #tab-admin #adm-fleet-card .adm-worker-controls {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  align-items: stretch !important;
+  gap: 8px !important;
+  margin-top: 0 !important;
+  width: 100% !important;
+}
+html[data-theme] body #tab-admin #adm-fleet-card .adm-worker-controls > .btn,
+html[lang="my"][data-theme] body #tab-admin #adm-fleet-card .adm-worker-controls > .btn {
+  width: 100% !important;
+  min-width: 0 !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 33px !important;
+  padding: 3px 8px 9px !important;
+  border-radius: 11px !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, sans-serif !important;
+  font-size: 12px !important;
+  font-weight: 700 !important;
+  line-height: 1.68 !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  gap: 5px !important;
+}
+
+/* ── A3: CHROMIUM PADAUK DESCENDER CLEARANCE (>= 12px BOTTOM SLACK) ── */
+html[data-theme] body #tab-voice #speed-selector.speed-capsule,
+html[data-theme] body #tab-tts #tts-speed-picker.speed-capsule,
+html[lang="my"][data-theme] body #tab-voice #speed-selector.speed-capsule,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker.speed-capsule {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  align-items: stretch !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 58px !important;
+  padding: 5px !important;
+  gap: 2px !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-voice #speed-selector .speed-seg,
+html[data-theme] body #tab-tts #tts-speed-picker .speed-seg,
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg {
+  flex: 1 1 0 !important;
+  min-width: 0 !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 48px !important;
+  padding: 9px 3px 13px !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", sans-serif !important;
+  font-size: 12px !important;
+  line-height: 1.88 !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-voice #speed-selector .speed-seg.active,
+html[data-theme] body #tab-tts #tts-speed-picker .speed-seg.active,
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active {
+  flex: 0 0 auto !important;
+  flex-shrink: 0 !important;
+  min-width: max-content !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 48px !important;
+  padding: 9px 13px 14px !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", sans-serif !important;
+  font-size: 12.5px !important;
+  line-height: 1.92 !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-voice #speed-selector .speed-seg:not(.active) .seg-full,
+html[data-theme] body #tab-tts #tts-speed-picker .speed-seg:not(.active) .seg-full {
+  display: none !important;
+}
+html[data-theme] body #tab-voice #speed-selector .speed-seg.active .seg-full,
+html[data-theme] body #tab-tts #tts-speed-picker .speed-seg.active .seg-full,
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active .seg-full,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active .seg-full {
+  display: inline-block !important;
+  line-height: 1.92 !important;
+  padding-top: 1px !important;
+  padding-bottom: 2px !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+}
+
+html[data-theme] body .badge-status,
+html[data-theme] body .badge-engine,
+html[data-theme] body .mini-tag,
+html[data-theme] body .history-item-badge,
+html[data-theme] body .vcp-badge,
+html[data-theme] body .badge-studio,
+html[data-theme] body .badge-mini-gold,
+html[data-theme] body .queue-user-pill,
+html[data-theme] body .adm-status-tag,
+html[data-theme] body .pill-badge,
+html[data-theme] body #tab-history .hub-row-badges .vcp-badge,
+html[data-theme] body #tab-admin .queue-item .badge-status,
+html[data-theme] body #tab-admin .queue-item .badge-engine,
+html[data-theme] body #tab-admin .queue-item .mini-tag,
+html[data-theme] body #tab-admin .queue-item .history-item-badge,
+html[data-theme] body #tab-admin .queue-item .queue-user-pill {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 32px !important;
+  padding: 6px 10px 10px !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.85 !important;
+  border-radius: 999px !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+}
+html[data-theme] body #tab-admin .history-item-badge.badge-tts,
+html[data-theme] body #tab-admin .badge-engine.tts-gemini,
+html[data-theme] body #tab-admin .badge-engine.tts-edge,
+html[data-theme] body #tab-admin .mini-tag,
+html[data-theme] body #tab-admin .queue-user-pill {
+  background: var(--m-well) !important;
+  background-image: none !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  color: var(--m-text) !important;
+  -webkit-text-fill-color: var(--m-text) !important;
+}
+html[data-theme] body #tab-admin .queue-badges-left,
+html[data-theme] body #tab-admin .queue-item-header,
+html[data-theme] body #tab-admin .queue-item-meta,
+html[data-theme] body #tab-admin .queue-item {
+  overflow: visible !important;
+}
+
+html[data-theme] body #tab-voice #voice-input-card .sample-chips,
+html[data-theme] body #tab-tts .sample-chips,
+html[data-theme] body .sample-chips {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 8px 6px !important;
+  margin-top: 10px !important;
+  padding: 2px 0 6px !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-voice #voice-input-card .sample-chips .mini-chip,
+html[data-theme] body #tab-tts .sample-chips .mini-chip,
+html[data-theme] body .sample-chips .mini-chip,
+html[lang="my"][data-theme] body .mini-chip,
+html[lang="my"][data-theme] body .filter-chip,
+html[lang="my"][data-theme] body .vcp-chip,
+html[lang="my"][data-theme] body .pill-btn {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 42px !important;
+  padding: 8px 12px 12px !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, sans-serif !important;
+  font-size: 12px !important;
+  font-weight: 700 !important;
+  line-height: 1.88 !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+}
+html[data-theme] body .preview-recap-voice-btn,
+html[data-theme] body #tab-tts .preview-recap-voice-btn,
+html[data-theme] body #tab-voice .preview-recap-voice-btn {
+  height: auto !important;
+  max-height: none !important;
+  min-height: 46px !important;
+  padding: 9px 14px 13px !important;
+  line-height: 1.88 !important;
+  overflow: visible !important;
+}
+html[data-theme] body .preview-recap-voice-btn .preview-btn-label {
+  overflow: visible !important;
+  text-overflow: clip !important;
+  line-height: 1.88 !important;
+  padding-bottom: 2px !important;
+}
+html[data-theme] body #tab-tts .detail-toggle {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  height: auto !important;
+  min-height: 36px !important;
+  padding: 6px 4px 10px !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, sans-serif !important;
+  line-height: 1.88 !important;
+  overflow: visible !important;
+}
+
+/* ── A6 + A3: PAYMENT SHEET CONSISTENT HEADINGS & GENEROUS ACCOUNT-NAME SLACK ── */
+html[data-theme] body #tab-vip #payment-box,
+html.lite[data-theme] body #tab-vip #payment-box {
+  height: auto !important;
+  max-height: none !important;
+  overflow: visible !important;
+  padding: 18px 16px 20px !important;
+}
+html[data-theme] body #tab-vip #payment-box .payment-methods,
+html[data-theme] body #tab-vip #payment-box #extra-payment-accounts {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 10px !important;
+  width: 100% !important;
+  margin: 0 !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-vip #payment-box .pay-method,
+html[data-theme] body #tab-vip #payment-box .vcp-pay-method {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 4px !important;
+  margin: 0 !important;
+  padding: 13px 16px 15px !important;
+  height: auto !important;
+  max-height: none !important;
+  border-radius: 16px !important;
+  background: var(--m-well) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  box-shadow: none !important;
+  overflow: visible !important;
+  box-sizing: border-box !important;
+}
+html[data-theme] body #tab-vip #payment-box .pay-method .pay-title {
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, sans-serif !important;
+  font-size: 13.5px !important;
+  font-weight: 800 !important;
+  line-height: 1.75 !important;
+  color: var(--m-text) !important;
+  -webkit-text-fill-color: var(--m-text) !important;
+  margin: 0 0 2px !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-vip #payment-box .pay-method .pay-account {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 10px !important;
+  flex-wrap: wrap !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-vip #payment-box .pay-method .mini-copy-btn {
+  height: auto !important;
+  min-height: 38px !important;
+  padding: 6px 12px 10px !important;
+  line-height: 1.85 !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-vip #payment-box .pay-method .acc-name {
+  display: block !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, sans-serif !important;
+  font-size: 12.5px !important;
+  font-weight: 600 !important;
+  line-height: 1.92 !important;
+  margin: 4px 0 0 !important;
+  padding: 2px 0 9px !important;
+  color: var(--m-text-2) !important;
+  -webkit-text-fill-color: var(--m-text-2) !important;
+  overflow: visible !important;
+  word-break: break-word !important;
+}
+
+/* ── A7: RESTORED LITE MODE MENU TOGGLE & MONOLITH LITE SURFACES ── */
+html[data-theme] body header.top-nav #header-more-menu #btn-lite-toggle.is-active,
+html[data-theme] body header.top-nav #header-more-menu #btn-lite-toggle[aria-pressed="true"] {
+  background: var(--m-well) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  color: var(--m-text) !important;
+}
+html[data-theme] body header.top-nav #header-more-menu #btn-lite-toggle.is-active .btn-icon,
+html[data-theme] body header.top-nav #header-more-menu #btn-lite-toggle[aria-pressed="true"] .btn-icon {
+  color: var(--m-dot-ok) !important;
+}
+html[data-theme] body header.top-nav #header-more-menu #btn-lite-toggle.is-active::after,
+html[data-theme] body header.top-nav #header-more-menu #btn-lite-toggle[aria-pressed="true"]::after {
+  content: "" !important;
+  width: 8px !important;
+  height: 8px !important;
+  border-radius: 999px !important;
+  background: var(--m-dot-ok) !important;
+  margin-left: auto !important;
+  flex-shrink: 0 !important;
+}
+html.lite[data-theme="dark"] body .card,
+html.lite[data-theme="dark"] body .card.glass,
+html.lite[data-theme="dark"] body .vcp-card:not(.home-status-strip),
+html.lite[data-theme="dark"] body #tab-home #home-hero-card,
+html.lite[data-theme="dark"] body #tab-home #home-hero-card[data-tier="free"],
+html.lite[data-theme="dark"] body #tab-home #home-hero-card[data-tier="vip"],
+html.lite[data-theme="dark"] body #tab-home #home-hero-card[data-tier="admin"],
+html.lite[data-theme="dark"] body #tab-home #home-start-card,
+html.lite[data-theme="dark"] body #tab-home #home-tools-card,
+html.lite[data-theme="dark"] body #tab-voice .card,
+html.lite[data-theme="dark"] body #tab-tts .card,
+html.lite[data-theme="dark"] body #tab-recap .card,
+html.lite[data-theme="dark"] body #tab-history .card,
+html.lite[data-theme="dark"] body #tab-downloader .dl-search-card,
+html.lite[data-theme="dark"] body #tab-downloader #dl-result-card,
+html.lite[data-theme="dark"] body #tab-profile .card,
+html.lite[data-theme="dark"] body #tab-profile .stats-card,
+html.lite[data-theme="dark"] body #tab-vip .pricing-card,
+html.lite[data-theme="dark"] body #tab-vip #payment-box,
+html.lite[data-theme="dark"] body #tab-admin .card,
+html.lite[data-theme="dark"] body #tab-admin #monolith-adm-hero,
+html.lite[data-theme="dark"] body #tab-admin #adm-fleet-card,
+html.lite[data-theme="dark"] body #tab-admin #admin-queue-card,
+html.lite[data-theme="dark"] body #tab-admin #monolith-adm-pricing-vault,
+html.lite[data-theme="dark"] body #tab-admin #adm-nav,
+html.lite[data-theme="dark"] body #tab-admin .stat-mini-card,
+html.lite[data-theme="dark"] body #tab-admin details.adm-accordion,
+html.lite[data-theme="dark"] body .submit-confirm-card,
+html.lite[data-theme="dark"] body .live-jobs-sheet-card,
+html.lite[data-theme="dark"] body .modal-content {
+  background: #141417 !important;
+  background-color: #141417 !important;
+  background-image: none !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+html.lite[data-theme="light"] body .card,
+html.lite[data-theme="light"] body .card.glass,
+html.lite[data-theme="light"] body .vcp-card:not(.home-status-strip),
+html.lite[data-theme="light"] body #tab-home #home-hero-card,
+html.lite[data-theme="light"] body #tab-home #home-hero-card[data-tier="free"],
+html.lite[data-theme="light"] body #tab-home #home-hero-card[data-tier="vip"],
+html.lite[data-theme="light"] body #tab-home #home-hero-card[data-tier="admin"],
+html.lite[data-theme="light"] body #tab-home #home-start-card,
+html.lite[data-theme="light"] body #tab-home #home-tools-card,
+html.lite[data-theme="light"] body #tab-voice .card,
+html.lite[data-theme="light"] body #tab-tts .card,
+html.lite[data-theme="light"] body #tab-recap .card,
+html.lite[data-theme="light"] body #tab-history .card,
+html.lite[data-theme="light"] body #tab-downloader .dl-search-card,
+html.lite[data-theme="light"] body #tab-downloader #dl-result-card,
+html.lite[data-theme="light"] body #tab-profile .card,
+html.lite[data-theme="light"] body #tab-profile .stats-card,
+html.lite[data-theme="light"] body #tab-vip .pricing-card,
+html.lite[data-theme="light"] body #tab-vip #payment-box,
+html.lite[data-theme="light"] body #tab-admin .card,
+html.lite[data-theme="light"] body #tab-admin #monolith-adm-hero,
+html.lite[data-theme="light"] body #tab-admin #adm-fleet-card,
+html.lite[data-theme="light"] body #tab-admin #admin-queue-card,
+html.lite[data-theme="light"] body #tab-admin #monolith-adm-pricing-vault,
+html.lite[data-theme="light"] body #tab-admin #adm-nav,
+html.lite[data-theme="light"] body #tab-admin .stat-mini-card,
+html.lite[data-theme="light"] body #tab-admin details.adm-accordion,
+html.lite[data-theme="light"] body .submit-confirm-card,
+html.lite[data-theme="light"] body .live-jobs-sheet-card,
+html.lite[data-theme="light"] body .modal-content {
+  background: #ffffff !important;
+  background-color: #ffffff !important;
+  background-image: none !important;
+  border-color: rgba(9, 9, 11, 0.12) !important;
+  box-shadow: 0 1px 3px rgba(9, 9, 11, 0.06) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* ── A8: UNIFORM FULL-WIDTH DELIVERABLE ACTION ROWS (ADMIN MODAL + USER RESULT) ── */
+html[data-theme] body #admin-media-modal .modal-content.admin-media-content {
+  background: var(--m-glass-solid) !important;
+  background-image: var(--m-glass-elevated) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  border-radius: 24px !important;
+  color: var(--m-text) !important;
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+}
+html[data-theme] body #admin-media-deliverables.admin-media-deliverables {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 8px !important;
+  width: 100% !important;
+  margin-top: 14px !important;
+}
+html[data-theme] body #admin-media-deliverables .adm-deliv-btn,
+html[lang="my"][data-theme] body #admin-media-deliverables .adm-deliv-btn {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  text-align: left !important;
+  gap: 10px !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  flex: none !important;
+  box-sizing: border-box !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 48px !important;
+  padding: 10px 14px 13px !important;
+  border-radius: 14px !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  font-size: 13.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.85 !important;
+  text-decoration: none !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  background: var(--k-sec-bg) !important;
+  background-image: var(--k-sec-bg) !important;
+  color: var(--k-sec-text) !important;
+  -webkit-text-fill-color: var(--k-sec-text) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  box-shadow: var(--k-sec-rim), var(--k-sec-shadow) !important;
+}
+html[data-theme="light"] body #admin-media-deliverables .adm-deliv-btn {
+  border-color: rgba(9, 9, 11, 0.16) !important;
+}
+html[data-theme] body #recap-result-box .deliverables-grid {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 8px !important;
+  width: 100% !important;
+}
+html[data-theme] body #recap-result-box .dl-sub-buttons {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  gap: 8px !important;
+  width: 100% !important;
+  margin-top: 0 !important;
+}
+html[data-theme] body #tab-recap #recap-result-box .deliverables-grid > .btn,
+html[data-theme] body #tab-recap #recap-result-box .dl-sub-buttons > .btn,
+html[lang="my"][data-theme] body #tab-recap #recap-result-box .deliverables-grid > .btn,
+html[lang="my"][data-theme] body #tab-recap #recap-result-box .dl-sub-buttons > .btn {
+  display: flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  text-align: left !important;
+  gap: 10px !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  flex: none !important;
+  box-sizing: border-box !important;
+  height: auto !important;
+  max-height: none !important;
+  min-height: 48px !important;
+  padding: 10px 14px 13px !important;
+  margin-top: 0 !important;
+  border-radius: 14px !important;
+  font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+  font-size: 13.5px !important;
+  font-weight: 700 !important;
+  line-height: 1.85 !important;
+  text-decoration: none !important;
+  white-space: normal !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-recap #recap-result-box #btn-recap-send-telegram {
+  background: var(--k-pri-bg) !important;
+  background-image: var(--k-pri-bg) !important;
+  color: var(--k-pri-text) !important;
+  -webkit-text-fill-color: var(--k-pri-text) !important;
+  border: 1px solid var(--k-pri-bd) !important;
+  box-shadow: var(--k-pri-rim), var(--k-pri-shadow) !important;
+}
+html[data-theme] body #tab-recap #recap-result-box #btn-recap-send-telegram * {
+  color: var(--k-pri-text) !important;
+  -webkit-text-fill-color: var(--k-pri-text) !important;
+}
+html[data-theme] body #tab-recap #recap-result-box #btn-recap-dl-video,
+html[data-theme] body #tab-recap #recap-result-box #btn-recap-dl-audio,
+html[data-theme] body #tab-recap #recap-result-box #btn-recap-dl-srt,
+html[data-theme] body #tab-recap #recap-result-box #btn-recap-dl-script {
+  background: var(--k-sec-bg) !important;
+  background-image: var(--k-sec-bg) !important;
+  color: var(--k-sec-text) !important;
+  -webkit-text-fill-color: var(--k-sec-text) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  box-shadow: var(--k-sec-rim), var(--k-sec-shadow) !important;
+}
+html[data-theme] body #tab-recap #recap-result-box #btn-recap-dl-video *,
+html[data-theme] body #tab-recap #recap-result-box #btn-recap-dl-audio *,
+html[data-theme] body #tab-recap #recap-result-box #btn-recap-dl-srt *,
+html[data-theme] body #tab-recap #recap-result-box #btn-recap-dl-script * {
+  color: var(--k-sec-text) !important;
+  -webkit-text-fill-color: var(--k-sec-text) !important;
+}
+html[data-theme="light"] body #tab-recap #recap-result-box #btn-recap-dl-video,
+html[data-theme="light"] body #tab-recap #recap-result-box #btn-recap-dl-audio,
+html[data-theme="light"] body #tab-recap #recap-result-box #btn-recap-dl-srt,
+html[data-theme="light"] body #tab-recap #recap-result-box #btn-recap-dl-script {
+  border-color: rgba(9, 9, 11, 0.16) !important;
+}
+
