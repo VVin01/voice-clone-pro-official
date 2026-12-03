@@ -348,6 +348,16 @@ class VoxCPMQuotaExhaustedError(RuntimeError):
     """
 
 
+class VoxCPMSpacePopulationCongestionError(RuntimeError):
+    """Paid-tier Space-population-wide non-quota burst error (2026-12-03 §1.3).
+
+    Raised ONLY when ``tier == 'paid'`` and ``>= 2`` DISTINCT Spaces in a
+    single walk fail with the same normalized non-quota transport/app error
+    class (excluding single-Space failures and reproducible input-validation
+    errors). Free-tier walks NEVER raise this error.
+    """
+
+
 class _FailoverBudgetExhaustedError(TimeoutError):
     """Raised when `synth_deadline` (`total_budget`) cuts off an attempt before the
     per-attempt timeout cap expires, so congestion handling stays identical while
@@ -416,6 +426,120 @@ def _is_pair_transport_error(exc: BaseException, *, stage: Optional[str] = None)
     return any(marker in low for marker in _TRANSPORT_ERROR_MARKERS)
 
 
+_INPUT_VALIDATION_ERROR_MARKERS = (
+    "invalid input",
+    "validation error",
+    "pydantic",
+    "bad request",
+    "http 400",
+    "status 400",
+    "400 bad request",
+    "400 client error",
+    "http 422",
+    "422 unprocessable",
+    "unprocessable entity",
+    "missing required",
+    "invalid reference",
+    "corrupt reference",
+    "missing reference",
+    "audio too short",
+    "audio too long",
+    "text too long",
+    "text is empty",
+    "empty text",
+    "invalid format",
+    "corrupt audio",
+    "corrupted audio",
+    "duration exceeds",
+    "invalid argument",
+    "unsupported audio",
+    "unsupported format",
+    "reproducible validation",
+)
+
+_INNER_EXCEPTION_NAME_RE = re.compile(
+    r"\b([a-z][a-z0-9_]*error|[a-z][a-z0-9_]*exception)\b"
+)
+
+
+def _is_input_validation_error(
+    exc: BaseException, *, err_lower: Optional[str] = None
+) -> bool:
+    """True when ``exc`` reflects request-specific input validation rather than Space outage."""
+    if isinstance(exc, (FileNotFoundError, IsADirectoryError)):
+        return True
+    low = (
+        err_lower
+        if err_lower is not None
+        else f"{type(exc).__name__}: {exc}".lower()
+    )
+    if any(marker in low for marker in _INPUT_VALIDATION_ERROR_MARKERS):
+        return True
+    if (
+        isinstance(exc, ValueError)
+        and exc.__class__.__name__ != "AppError"
+        and "apperror" not in low
+        and "upstream gradio" not in low
+    ):
+        return True
+    return False
+
+
+def _classify_non_quota_burst_error(
+    exc: BaseException,
+    *,
+    err_lower: Optional[str] = None,
+    stage: Optional[str] = None,
+) -> Optional[str]:
+    """Return a normalized error-class key for paid-tier Space-wide burst detection,
+    or None when the failure looks like request-specific input validation."""
+    low = (
+        err_lower
+        if err_lower is not None
+        else f"{type(exc).__name__}: {exc}".lower()
+    )
+    if _is_input_validation_error(exc, err_lower=low):
+        return None
+    if _is_pair_space_timeout(exc):
+        return "transport:timeout"
+    if _is_pair_transport_error(exc, stage=stage):
+        if any(
+            m in low
+            for m in (
+                "http 500",
+                "http 502",
+                "http 503",
+                "http 504",
+                "502 bad gateway",
+                "503 service unavailable",
+                "504 gateway timeout",
+                "bad gateway",
+                "service unavailable",
+                "gateway timeout",
+            )
+        ):
+            return "transport:http_5xx"
+        if any(m in low for m in ("ssl:", "tlsv1")):
+            return "transport:tls"
+        if "name resolution" in low or "name or service not known" in low:
+            return "transport:dns"
+        return "transport:connection"
+    is_app_err = (
+        exc.__class__.__name__ == "AppError"
+        or "apperror" in low
+        or "upstream gradio" in low
+    )
+    if is_app_err:
+        for m in _INNER_EXCEPTION_NAME_RE.finditer(low):
+            tok = m.group(1)
+            if tok != "apperror":
+                return f"app:{tok}"
+        if "cuda oom" in low or "out of memory" in low:
+            return "app:cuda_oom"
+        return "app:apperror"
+    return f"exc:{type(exc).__name__.lower()}"
+
+
 def is_voxcpm_capacity_or_congestion_error(exc: BaseException | None) -> bool:
     """True when `exc` represents ZeroGPU quota exhaustion or queue/budget timeout
     congestion (Part 2 #4: Paid -> park; Free -> fail-fast with `worker_error_quota_exhausted`),
@@ -426,7 +550,14 @@ def is_voxcpm_capacity_or_congestion_error(exc: BaseException | None) -> bool:
     seen: set[int] = set()
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        if isinstance(cur, (VoxCPMQuotaExhaustedError, TimeoutError)):
+        if isinstance(
+            cur,
+            (
+                VoxCPMQuotaExhaustedError,
+                VoxCPMSpacePopulationCongestionError,
+                TimeoutError,
+            ),
+        ):
             return True
         low = str(cur).lower()
         if _quota_failure_kind(low) is not None:
@@ -2503,6 +2634,7 @@ class VoxCPMEngine:
         walk_refusal_wall_s = 0.0
         unpinned_max_fit_jumped = False
         free_refusal_sub_budget_cut = False
+        non_quota_error_spaces: dict[str, set[str]] = {}
         for attempt, (space_name, active_token) in enumerate(pairs, 1):
             only_if_pin_qd = (
                 pair_only_if_pin_quota_dead[attempt - 1]
@@ -3124,6 +3256,19 @@ class VoxCPMEngine:
                         if skipped_f is True and self.job_memory is not None:
                             self.job_memory.record_truth_skip_debit(1)
                         ledger_state = _hf_ledger.load_pool_state()
+                if (
+                    _tier_norm == "paid"
+                    and quota_kind is None
+                    and not (active_token and _is_hf_token_auth_failure(err_lower))
+                    and not isinstance(e_pair, _FailoverBudgetExhaustedError)
+                ):
+                    burst_cls = _classify_non_quota_burst_error(
+                        e_pair,
+                        err_lower=err_lower,
+                        stage=attempt_holder.get("stage"),
+                    )
+                    if burst_cls:
+                        non_quota_error_spaces.setdefault(burst_cls, set()).add(space_name)
                 self._log(f"⚠️ VoxCPM 2 Pair ({space_name}, {tok_masked}) failed: {_format_pair_error(e_pair)}")
                 time.sleep(0.5)
 
@@ -3149,6 +3294,24 @@ class VoxCPMEngine:
                 raise VoxCPMQuotaExhaustedError(
                     f"VoxCPM 2 quota exhausted on every space/token available to this job: {last_err}"
                 ) from last_err
+            if _tier_norm == "paid" and non_quota_error_spaces:
+                burst_hit = next(
+                    (
+                        (cls_key, sorted(sp_set))
+                        for cls_key, sp_set in non_quota_error_spaces.items()
+                        if len(sp_set) >= 2
+                    ),
+                    None,
+                )
+                if burst_hit is not None:
+                    cls_key, sp_list = burst_hit
+                    self._log(
+                        f"⛈️ VoxCPM paid walk Space-wide non-quota burst congestion "
+                        f"(class={cls_key}, spaces={sp_list}); classifying as congestion"
+                    )
+                    raise VoxCPMSpacePopulationCongestionError(
+                        f"VoxCPM 2 Space-wide non-quota burst congestion ({cls_key}) across {len(sp_list)} Spaces ({', '.join(sp_list)}): {last_err}"
+                    ) from last_err
             raise RuntimeError(
                 f"VoxCPM 2 speech synthesis failed after retrying all tokens and spaces: {last_err}"
             ) from last_err

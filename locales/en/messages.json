@@ -517,6 +517,7 @@
     "private_ai_deferral_sensitive": "This one is about your account, so I can't answer it right here. I've let the admin team know — they'll check it and get back to you.",
     "private_ai_deferral_unsure": "I've asked the admin team about this one so we can be sure. I'll let you know as soon as they reply.",
     "dp_park_prompt_recap": "⏸️ Clone voice is paused at segment {done}/{total} — GPU quota is full. Your Recap Credits and Voice minutes are safe (no loss). Estimated auto-resume time: ~{eta}.",
+    "dp_park_prompt_recap_busy": "⏸️ Voice servers are temporarily busy at segment {done}/{total} — your job is waiting and will resume automatically. Zero credits or voice minutes have been charged. Estimated resume time: ~{eta}.",
     "dp_park_prompt_clone": "⏸️ Voice Clone is paused at part {done}/{total} — GPU quota is full. Your purchased voice minutes are safe (no loss). Estimated auto-resume time: ~{eta}.",
     "dp_btn_wait": "⏳ Wait & Auto-Resume in My Clone Voice",
     "dp_btn_edge_all": "🎙️ Redo Whole Video in Gemini / Studio Voice (Refund Clone Minutes)",

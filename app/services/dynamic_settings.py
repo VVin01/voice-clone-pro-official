@@ -176,6 +176,10 @@ SETTING_TYPES: dict[str, type] = {
     "gpu_hybrid_escalate_s": int,
     "gpu_hybrid_min_solvent": int,
     "gpu_hybrid_min_total_s": int,
+    # Paid recap per-segment HF -> RunPod GPU escalation (DARK by default; 2026-12-03)
+    "recap_gpu_escalation_enabled": bool,
+    "recap_gpu_escalate_after_s": int,
+    "recap_gpu_daily_cap_s": int,
     # Free Clone GPU Batch Overflow (default OFF; 2026-12-02)
     "free_gpu_overflow_enabled": bool,
     "free_gpu_daily_budget_usd": float,

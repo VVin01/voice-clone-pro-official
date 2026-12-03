@@ -312,6 +312,198 @@ def hybrid_min_total_s() -> float:
     return max(0.0, _float_setting("gpu_hybrid_min_total_s", 6000.0))
 
 
+def recap_gpu_escalation_enabled() -> bool:
+    return _bool_setting("recap_gpu_escalation_enabled", False)
+
+
+def recap_gpu_escalate_after_s() -> float:
+    return max(0.0, _float_setting("recap_gpu_escalate_after_s", 75.0))
+
+
+def recap_gpu_daily_cap_s() -> int:
+    return max(0, _int_setting("recap_gpu_daily_cap_s", 7200))
+
+
+# ── Paid recap daily GPU budget + concurrency gate (2026-12-03) ──────
+
+RECAP_GPU_STATE_STORE_KEY = "aj_gpu:recap_state"
+_RECAP_STATE_LOCK = threading.Lock()
+_MEM_RECAP_STATE: dict[str, Any] = {}
+_RECAP_STATE_CACHE: tuple[float, dict[str, Any]] | None = None
+
+_RECAP_GPU_SLOT_COND = threading.Condition()
+_RECAP_GPU_ACTIVE_SLOTS = 0
+
+
+def _recap_yangon_day(ts: float | None = None) -> str:
+    now = time.time() if ts is None else float(ts)
+    return time.strftime("%Y-%m-%d", time.gmtime(now + 6.5 * 3600))
+
+
+def _default_recap_gpu_state(day: str | None = None) -> dict[str, Any]:
+    return {
+        "day": day or _recap_yangon_day(),
+        "gpu_s": 0.0,
+        "segments": 0,
+        "last_updated_ts": 0.0,
+    }
+
+
+def _normalize_recap_gpu_state(
+    raw: Mapping[str, Any] | None, *, now: float | None = None
+) -> dict[str, Any]:
+    cur_day = _recap_yangon_day(now)
+    base = _default_recap_gpu_state(cur_day)
+    if not isinstance(raw, Mapping):
+        return base
+    if str(raw.get("day") or "") != cur_day:
+        return base
+    try:
+        base["gpu_s"] = round(max(0.0, float(raw.get("gpu_s") or 0.0)), 3)
+    except (TypeError, ValueError):
+        base["gpu_s"] = 0.0
+    try:
+        base["segments"] = max(0, int(raw.get("segments") or 0))
+    except (TypeError, ValueError):
+        base["segments"] = 0
+    try:
+        base["last_updated_ts"] = max(0.0, float(raw.get("last_updated_ts") or 0.0))
+    except (TypeError, ValueError):
+        base["last_updated_ts"] = 0.0
+    return base
+
+
+def load_recap_gpu_state(*, force: bool = False, now: float | None = None) -> dict[str, Any]:
+    """Read ``aj_gpu:recap_state`` (5 s cache + Yangon-day rollover + in-memory fallback)."""
+    global _RECAP_STATE_CACHE
+    ts = time.time() if now is None else float(now)
+    cur_day = _recap_yangon_day(ts)
+    if not force:
+        with _RECAP_STATE_LOCK:
+            if (
+                _RECAP_STATE_CACHE is not None
+                and (ts - _RECAP_STATE_CACHE[0]) < STATE_CACHE_TTL_S
+                and str(_RECAP_STATE_CACHE[1].get("day") or "") == cur_day
+            ):
+                return dict(_RECAP_STATE_CACHE[1])
+    raw = None
+    try:
+        raw = botsetting_sync_read(RECAP_GPU_STATE_STORE_KEY)
+    except Exception:
+        raw = None
+    parsed: Any = None
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = None
+    with _RECAP_STATE_LOCK:
+        if parsed is None:
+            parsed = dict(_MEM_RECAP_STATE) if _MEM_RECAP_STATE else None
+        state = _normalize_recap_gpu_state(parsed, now=ts)
+        _RECAP_STATE_CACHE = (ts, dict(state))
+        return dict(state)
+
+
+def get_recap_gpu_daily_used_s(*, force: bool = False, now: float | None = None) -> float:
+    """Total paid-recap RunPod GPU seconds consumed today (Yangon UTC+06:30 day)."""
+    st = load_recap_gpu_state(force=force, now=now)
+    return max(0.0, float(st.get("gpu_s") or 0.0))
+
+
+def recap_gpu_daily_cap_remaining_s(
+    *, force: bool = False, now: float | None = None
+) -> float:
+    """Remaining daily GPU-second budget before ``recap_gpu_daily_cap_s`` trips."""
+    cap = float(recap_gpu_daily_cap_s())
+    used = get_recap_gpu_daily_used_s(force=force, now=now)
+    return max(0.0, cap - used)
+
+
+def record_recap_gpu_seconds(
+    seconds: float,
+    *,
+    segments: int = 1,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Accumulate metered RunPod GPU seconds for today's paid-recap daily cap."""
+    global _MEM_RECAP_STATE, _RECAP_STATE_CACHE
+    ts = time.time() if now is None else float(now)
+    add_s = max(0.0, float(seconds or 0.0))
+    add_segs = max(0, int(segments or 0))
+    with _RECAP_STATE_LOCK:
+        raw = None
+        try:
+            raw = botsetting_sync_read(RECAP_GPU_STATE_STORE_KEY)
+        except Exception:
+            raw = None
+        parsed: Any = None
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = None
+        if parsed is None:
+            parsed = dict(_MEM_RECAP_STATE) if _MEM_RECAP_STATE else None
+        st = _normalize_recap_gpu_state(parsed, now=ts)
+        st["gpu_s"] = round(float(st.get("gpu_s") or 0.0) + add_s, 3)
+        st["segments"] = int(st.get("segments") or 0) + add_segs
+        st["last_updated_ts"] = round(ts, 3)
+        payload = json.dumps(st, separators=(",", ":"))
+        _MEM_RECAP_STATE = dict(st)
+        _RECAP_STATE_CACHE = (ts, dict(st))
+    try:
+        botsetting_sync_write(RECAP_GPU_STATE_STORE_KEY, payload)
+    except Exception:
+        pass
+    return dict(st)
+
+
+def current_active_recap_gpu_slots() -> int:
+    with _RECAP_GPU_SLOT_COND:
+        return int(_RECAP_GPU_ACTIVE_SLOTS)
+
+
+class _RecapGpuSlotContext:
+    """Bounded concurrency slot reusing ``gpu_max_concurrent_jobs`` across recap threads."""
+
+    def __init__(self, timeout_s: float = 30.0) -> None:
+        self.timeout_s = max(0.0, float(timeout_s))
+        self._acquired = False
+
+    def __enter__(self) -> "_RecapGpuSlotContext":
+        global _RECAP_GPU_ACTIVE_SLOTS
+        deadline = time.monotonic() + self.timeout_s
+        with _RECAP_GPU_SLOT_COND:
+            while True:
+                cap = max_concurrent_gpu_jobs()
+                if cap <= 0:
+                    raise GpuUnavailableError("gpu_concurrency_cap_zero")
+                if _RECAP_GPU_ACTIVE_SLOTS < cap:
+                    _RECAP_GPU_ACTIVE_SLOTS += 1
+                    self._acquired = True
+                    return self
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise GpuUnavailableError("gpu_concurrency_slots_busy")
+                _RECAP_GPU_SLOT_COND.wait(timeout=remaining)
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        global _RECAP_GPU_ACTIVE_SLOTS
+        if not self._acquired:
+            return
+        with _RECAP_GPU_SLOT_COND:
+            _RECAP_GPU_ACTIVE_SLOTS = max(0, _RECAP_GPU_ACTIVE_SLOTS - 1)
+            _RECAP_GPU_SLOT_COND.notify_all()
+        self._acquired = False
+
+
+def recap_gpu_slot(timeout_s: float | None = None) -> _RecapGpuSlotContext:
+    """Acquire an in-flight RunPod concurrency slot bounded by ``max_concurrent_gpu_jobs()``."""
+    wait = slice_timeout_s() if timeout_s is None else float(timeout_s)
+    return _RecapGpuSlotContext(timeout_s=wait)
+
+
 def _parse_iso_epoch(val: Any) -> float | None:
     if val is None or val == "":
         return None
@@ -686,9 +878,16 @@ def dump_gpu_route_state(state: Mapping[str, Any]) -> str:
 
 def reset_gpu_state_for_tests() -> None:
     global _STATE_CACHE, _MEM_STATE, _RESERVE_FALLBACK_LOGGED
+    global _MEM_RECAP_STATE, _RECAP_STATE_CACHE, _RECAP_GPU_ACTIVE_SLOTS
     with _STATE_LOCK:
         _MEM_STATE = {}
         _STATE_CACHE = None
+    with _RECAP_STATE_LOCK:
+        _MEM_RECAP_STATE = {}
+        _RECAP_STATE_CACHE = None
+    with _RECAP_GPU_SLOT_COND:
+        _RECAP_GPU_ACTIVE_SLOTS = 0
+        _RECAP_GPU_SLOT_COND.notify_all()
     with _REROUTE_LOCK:
         _REROUTED_JOBS.clear()
     _RESERVE_FALLBACK_LOGGED = False
@@ -1767,6 +1966,16 @@ __all__ = [
     "hybrid_min_solvent",
     "hybrid_min_total_s",
     "hybrid_pool_healthy",
+    "RECAP_GPU_STATE_STORE_KEY",
+    "recap_gpu_escalation_enabled",
+    "recap_gpu_escalate_after_s",
+    "recap_gpu_daily_cap_s",
+    "load_recap_gpu_state",
+    "get_recap_gpu_daily_used_s",
+    "recap_gpu_daily_cap_remaining_s",
+    "record_recap_gpu_seconds",
+    "recap_gpu_slot",
+    "current_active_recap_gpu_slots",
     "guard_tick",
     "run_gpu_guard_tick",
 ]
