@@ -639,7 +639,11 @@ def test_b1_no_fallback_7_segment_clone_recap_quota_and_timeout(
         tts_workers=1,
         log=lambda _m: None,
     )
-    expected_exc = recap_exc.RecapParkRequested if paid_tier else recap_exc.RecapFreeQuotaExhaustedError
+    expected_exc = (
+        recap_exc.RecapParkRequested
+        if (paid_tier or err_kind == "timeout")
+        else recap_exc.RecapFreeQuotaExhaustedError
+    )
     with pytest.raises(expected_exc):
         sync.run()
 
