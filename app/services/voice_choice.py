@@ -475,6 +475,48 @@ def _probe_capacity_compat(needed_gpu_s: float) -> bool:
 
 # ── Choice application (bot callbacks & Mini App) ───────────────────
 
+async def _rollback_preserving_scalars(session) -> None:
+    """Roll back ``session`` while preserving committed scalar columns on attached ORM rows.
+
+    SQLAlchemy's ``rollback()`` unconditionally expires all identity-map instances
+    (even with ``expire_on_commit=False``); preserving committed column values via
+    ``set_committed_value`` prevents subsequent sync attribute reads from triggering
+    an un-greenlet-wrapped lazy reload (``MissingGreenlet``).
+    """
+    from sqlalchemy import inspect as sa_inspect
+    from sqlalchemy.orm.attributes import set_committed_value
+    from sqlalchemy.orm.base import NO_VALUE
+
+    sync_sess = getattr(session, "sync_session", None)
+    snapshots: list[tuple[Any, dict[str, Any]]] = []
+    if sync_sess is not None:
+        try:
+            for obj in list(sync_sess.identity_map.values()):
+                st = sa_inspect(obj)
+                if not getattr(st, "has_identity", False):
+                    continue
+                cols: dict[str, Any] = {}
+                for attr in st.mapper.column_attrs:
+                    key = attr.key
+                    if key in st.committed_state:
+                        val = st.committed_state[key]
+                        if val is not NO_VALUE:
+                            cols[key] = val
+                    elif key in st.dict:
+                        cols[key] = st.dict[key]
+                if cols:
+                    snapshots.append((obj, cols))
+        except Exception:
+            snapshots = []
+    await session.rollback()
+    for obj, cols in snapshots:
+        try:
+            for key, val in cols.items():
+                set_committed_value(obj, key, val)
+        except Exception:
+            pass
+
+
 async def _cancel_and_refund_parked_job(session, job: Job, state: dict) -> bool:
     """Flip `WAITING_CHOICE -> CANCELLED` and refund/release 100% immediately."""
     from app.models.schema import User, utc_now
@@ -499,7 +541,7 @@ async def _cancel_and_refund_parked_job(session, job: Job, state: dict) -> bool:
         .execution_options(synchronize_session=False)
     )
     if res.rowcount != 1:
-        await session.rollback()
+        await _rollback_preserving_scalars(session)
         return False
 
     _hf_ledger.release_in_flight_gpu(str(job.id))
@@ -657,7 +699,7 @@ async def promote_free_park_to_gpu_queue(
         .execution_options(synchronize_session=False)
     )
     if res.rowcount != 1:
-        await session.rollback()
+        await _rollback_preserving_scalars(session)
         return False
     await session.commit()
     job.voice_choice_state = dump_choice_state(new_state)
@@ -845,7 +887,7 @@ async def _expire_parked_job(session, job: Job, state: dict, bot, *, reason_tag:
         .execution_options(synchronize_session=False)
     )
     if res.rowcount != 1:
-        await session.rollback()
+        await _rollback_preserving_scalars(session)
         return
     if not settings.is_admin(job.user_id):
         from app.services.billing import refund_or_release_job
@@ -1207,20 +1249,23 @@ async def sweep_parked_jobs(bot=None) -> dict:
         }
 
         for job in rows:
+            row_job_id = getattr(job, "id", "?")
+            row_is_free = is_free_choice_state(
+                parse_choice_state(getattr(job, "voice_choice_state", None))
+            )
             try:
                 await _sweep_one(session, job, bot, counts, sweep_ctx=sweep_ctx)
             except Exception:
                 try:
-                    await session.rollback()
+                    await _rollback_preserving_scalars(session)
                 except Exception:
                     pass
                 logger.warning(
                     "DP resumer: sweep failed for parked job %s; leaving it parked",
-                    getattr(job, "id", "?"), exc_info=True,
+                    row_job_id, exc_info=True,
                 )
                 counts["still_parked"] += 1
-                st_err = parse_choice_state(getattr(job, "voice_choice_state", None))
-                if is_free_choice_state(st_err):
+                if row_is_free:
                     sweep_ctx["still_parked_free"] += 1
                 else:
                     sweep_ctx["still_parked_paid"] += 1

@@ -5247,14 +5247,16 @@ async def post_job_voice_choice(
     db: AsyncSession = Depends(get_db_session),
 ):
     """Mini App action buttons for `WAITING_CHOICE` jobs (`wait` / `edge_all` / `cancel`)."""
+    lang = user.language_code or "my"
+    actor_id = user.id
     job = await db.get(Job, str(job_id))
-    outcome = await _voice_choice.apply_user_choice(db, job, req.choice, user.id)
+    outcome = await _voice_choice.apply_user_choice(db, job, req.choice, actor_id)
     if outcome == "not_found" or outcome == "not_owner":
         raise HTTPException(status_code=404, detail="Job not found")
     if outcome == "bad_choice":
         raise HTTPException(status_code=400, detail="Unsupported choice for this job")
     if outcome == "not_parked":
-        raise HTTPException(status_code=409, detail=t("dp_choice_not_parked", user.language_code or "my"))
+        raise HTTPException(status_code=409, detail=t("dp_choice_not_parked", lang))
 
     await db.refresh(job)
     if outcome in ("ok_resume", "ok_cancel") and settings.bot_token:
@@ -5303,7 +5305,7 @@ async def post_job_voice_choice(
         "success": True,
         "outcome": outcome,
         "status": job.status,
-        "message": t(msg_key, user.language_code or "my"),
+        "message": t(msg_key, lang),
     }
 
 
@@ -5593,21 +5595,38 @@ async def put_user_preferences(
     defaults), so a client may send only the fields that changed.
     """
     clean = _sanitize_user_prefs(payload.preferences)
-    row = await db.get(UserPreference, user.id)
+    now_ts = utc_now()
+    bind = db.get_bind()
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", "") if bind is not None else ""
+    if dialect_name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as _dialect_insert
+    else:
+        from sqlalchemy.dialects.postgresql import insert as _dialect_insert
+
+    await db.execute(
+        _dialect_insert(UserPreference)
+        .values(user_id=user.id, prefs_json=None, updated_at=now_ts)
+        .on_conflict_do_nothing(index_elements=[UserPreference.user_id])
+    )
+    row = (
+        await db.execute(
+            select(UserPreference)
+            .where(UserPreference.user_id == user.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+
     stored = None
-    if row is not None and row.prefs_json:
+    if row.prefs_json:
         try:
             stored = json.loads(row.prefs_json)
         except (TypeError, ValueError):
             stored = None
     merged_stored = _sanitize_user_prefs(stored)
     merged_stored.update(clean)
-    if row is None:
-        row = UserPreference(user_id=user.id, prefs_json=json.dumps(merged_stored))
-        db.add(row)
-    else:
-        row.prefs_json = json.dumps(merged_stored)
-        row.updated_at = utc_now()
+    row.prefs_json = json.dumps(merged_stored)
+    row.updated_at = now_ts
     await db.commit()
     return {
         "success": True,
