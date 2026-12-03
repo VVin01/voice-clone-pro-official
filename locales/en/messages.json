@@ -528,6 +528,7 @@
     "dp_choice_not_parked": "This job is no longer waiting for a choice",
     "dp_park_expired_error": "The job was stopped because voice quota did not return within 24 hours. Your payment has been refunded in full (0 deducted).",
     "dp_park_prompt_clone_free": "⏸️ Your free voice generation is paused at part {done}/{total} because the voice servers are busy right now. Zero free minutes have been deducted. It will resume automatically as soon as a slot opens (estimated ~{eta}).",
+    "dp_park_prompt_recap_free": "⏸️ Your recap voice generation is paused at segment {done}/{total} because the voice servers are busy right now. Your Recap Credits and free Voice minutes are safe (0 deducted). It will resume automatically as soon as a slot opens (estimated ~{eta}).",
     "dp_park_prompt_clone_free_overflow": "⏳ Servers are busy right now, so your voice job has been moved to our backup queue — it will start automatically when its turn arrives. Zero free minutes have been deducted.",
     "dp_btn_cancel_free": "❌ Cancel Job (0 Minutes Used)",
     "dp_choice_cancel_answer_free": "Job cancelled (0 free minutes deducted)",

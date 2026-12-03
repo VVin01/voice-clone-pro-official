@@ -20,9 +20,10 @@ if __name__ != _CANON_MOD_NAME and _CANON_MOD_NAME in _sys.modules:
 else:
 
     class RecapParkRequested(Exception):
-        """Raised by `EdgeSmartSync` when a PAID recap job hits VoxCPM quota or
-        queue-congestion exhaustion so the webapp driver parks it (`WAITING_CHOICE`)
-        with its completed segments and held reservation intact."""
+        """Raised by `EdgeSmartSync` when a recap job hits VoxCPM quota or
+        congestion exhaustion (Paid tier, or Free tier on Space/queue/healthy-pool
+        congestion) so the driver parks it (`WAITING_CHOICE`) with its completed
+        segments and held reservation intact."""
 
         def __init__(
             self,
@@ -31,11 +32,21 @@ else:
             completed_units: int = 0,
             total_units: int = 0,
             pinned_space: str | None = None,
+            tier: str | None = None,
+            next_door_s: float | None = None,
+            reason_tag: str | None = None,
+            space_timeouts: dict[str, int] | None = None,
+            quota_refusals: int = 0,
         ) -> None:
             super().__init__(message)
             self.completed_units = int(max(0, completed_units))
             self.total_units = int(max(0, total_units))
             self.pinned_space = str(pinned_space) if pinned_space else None
+            self.tier = str(tier) if tier else None
+            self.next_door_s = float(next_door_s) if next_door_s is not None else None
+            self.reason_tag = str(reason_tag) if reason_tag else None
+            self.space_timeouts = dict(space_timeouts) if space_timeouts else {}
+            self.quota_refusals = int(max(0, quota_refusals))
 
 
     class RecapFreeQuotaExhaustedError(RuntimeError):

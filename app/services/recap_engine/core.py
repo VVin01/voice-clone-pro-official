@@ -65,8 +65,11 @@ try:
         SEGMENT_BUDGET_PAID_SECONDS as _VOX_SEG_CAP_PAID_S,
         TRANSIENT_RETRY_BACKOFF_SECONDS as _VOX_TRANSIENT_BACKOFF_S,
         VoxCPMQuotaExhaustedError as _VoxCPMQuotaExhaustedError,
+        _ledger_proves_solvent_capacity as _ledger_proves_solvent_capacity,
+        _quota_failure_kind as _vx_quota_failure_kind,
         has_solvent_voxcpm_tokens as _has_solvent_voxcpm_tokens,
         is_voxcpm_capacity_or_congestion_error as _is_voxcpm_capacity_or_congestion_error,
+        is_voxcpm_free_congestion_error as _is_voxcpm_free_congestion_error,
     )
 except Exception:  # pragma: no cover - standalone load without the app package
     _DEFAULT_CLONE_FIDELITY_CONTROL = ""  # type: ignore[assignment]
@@ -76,8 +79,11 @@ except Exception:  # pragma: no cover - standalone load without the app package
     _VOX_SEG_CAP_PAID_S = 240.0
     _VOX_TRANSIENT_BACKOFF_S = 5.0
     _VoxCPMQuotaExhaustedError = None  # type: ignore[assignment]
+    _ledger_proves_solvent_capacity = lambda *_a, **_kw: False  # noqa: E731
+    _vx_quota_failure_kind = lambda _s: None  # noqa: E731
     _has_solvent_voxcpm_tokens = lambda _eng: True  # noqa: E731
     _is_voxcpm_capacity_or_congestion_error = lambda _exc: False  # noqa: E731
+    _is_voxcpm_free_congestion_error = lambda *_a, **_kw: False  # noqa: E731
 
 try:
     from app.services.recap_engine.exceptions import (
@@ -8585,6 +8591,31 @@ class EdgeSmartSync:
                 if vox_err is not None:
                     _done_units = len(checkpoint.get("audio") or {})
                     _pinned_sp = getattr(vox_engine, "pinned_space", None)
+                    _jm_seg = getattr(vox_engine, "job_memory", None)
+                    if (
+                        _pinned_sp
+                        and _jm_seg is not None
+                        and hasattr(_jm_seg, "space_quota_dead")
+                        and _jm_seg.space_quota_dead(_pinned_sp)
+                    ):
+                        try:
+                            vox_engine.pinned_space = None
+                        except Exception:
+                            pass
+                        _pinned_sp = None
+                    _req_gate_s = 45.0
+                    try:
+                        from app.services import hf_pool_ledger as _hf_ledger_seg
+
+                        _req_gate_s = max(
+                            45.0,
+                            float(
+                                _hf_ledger_seg.get_space_gate(_pinned_sp)
+                                or _hf_ledger_seg.DEFAULT_SPACE_GATE_S
+                            ),
+                        )
+                    except Exception:
+                        _req_gate_s = 45.0
                     _is_cap_err = (
                         (_VoxCPMQuotaExhaustedError is not None and isinstance(vox_err, _VoxCPMQuotaExhaustedError))
                         or _is_voxcpm_capacity_or_congestion_error(vox_err)
@@ -8598,6 +8629,37 @@ class EdgeSmartSync:
                             pinned_space=_pinned_sp,
                         )
                     if (not self.paid_tier) and _is_cap_err:
+                        if _is_voxcpm_free_congestion_error(
+                            vox_err, vox_engine, req_gate_s=_req_gate_s
+                        ):
+                            _sp_tos_dict = dict(_job_sp_tos) if isinstance(_job_sp_tos, dict) else {}
+                            _q_ref_cnt = int(getattr(vox_engine, "quota_refusals", 0) or 0)
+                            _saw_quota_err = (
+                                _q_ref_cnt > 0
+                                or (
+                                    _VoxCPMQuotaExhaustedError is not None
+                                    and isinstance(vox_err, _VoxCPMQuotaExhaustedError)
+                                )
+                                or (_vx_quota_failure_kind(str(vox_err).lower()) is not None)
+                            )
+                            if _saw_quota_err and _sp_tos_dict:
+                                _free_reason_tag = "mixed_congestion"
+                            elif _saw_quota_err:
+                                _free_reason_tag = "space_quota_congestion"
+                            else:
+                                _free_reason_tag = "space_timeout"
+                            raise RecapParkRequested(
+                                f"VoxCPM free congestion at segment {idx} ({_free_reason_tag}); "
+                                "parking the free recap job until Space capacity opens",
+                                completed_units=_done_units,
+                                total_units=total_segments,
+                                pinned_space=_pinned_sp,
+                                tier="free",
+                                next_door_s=_req_gate_s,
+                                reason_tag=_free_reason_tag,
+                                space_timeouts=_sp_tos_dict,
+                                quota_refusals=_q_ref_cnt,
+                            ) from vox_err
                         raise RecapFreeQuotaExhaustedError(
                             f"VoxCPM free quota/congestion exhausted at segment {idx}: {vox_err}"
                         ) from vox_err
@@ -8820,15 +8882,39 @@ class EdgeSmartSync:
                     _VoxCPMQuotaExhaustedError is not None
                     and isinstance(exc, _VoxCPMQuotaExhaustedError)
                 ):
+                    if not _ledger_proves_solvent_capacity(vox_engine):
+                        self.log(
+                            "🚫 VoxCPM 2 quota exhausted for this job — 0 extra walks"
+                        )
+                        break
+                    _jm_retry = getattr(vox_engine, "job_memory", None)
+                    _cur_p_retry = getattr(vox_engine, "pinned_space", None)
+                    if (
+                        _jm_retry is not None
+                        and _cur_p_retry
+                        and hasattr(_jm_retry, "space_quota_dead")
+                        and _jm_retry.space_quota_dead(_cur_p_retry)
+                    ):
+                        try:
+                            vox_engine.pinned_space = None
+                            if getattr(vox_engine, "space_pin", None) is not None:
+                                vox_engine.space_pin.repin_used = False
+                        except Exception:
+                            pass
                     self.log(
-                        "🚫 VoxCPM 2 quota exhausted for this job — 0 extra walks"
+                        f"🔀 VoxCPM 2 walk {attempt + 1}/{attempts} hit Space/account quota refusal "
+                        f"while pool ledger is solvent — retrying segment on healthy Spaces"
                     )
-                    break
-                self.log(f"⚠️ VoxCPM 2 segment attempt {attempt + 1}/{attempts} failed ({exc})")
-                # Part 2 (#3c): at most 1 retry after 5 s backoff only on transient
-                # transport/5xx errors while solvent tokens remain and budget allows.
+                else:
+                    self.log(f"⚠️ VoxCPM 2 segment attempt {attempt + 1}/{attempts} failed ({exc})")
+                # Part 2 (#3c): at most 1 retry after 5 s backoff on transient
+                # transport/5xx errors (or Space quota refusal with solvent ledger)
+                # while solvent tokens remain and budget allows.
                 if attempt + 1 < attempts:
-                    if not _has_solvent_voxcpm_tokens(vox_engine):
+                    if not (
+                        _has_solvent_voxcpm_tokens(vox_engine)
+                        or _ledger_proves_solvent_capacity(vox_engine)
+                    ):
                         self.log("🚫 No solvent VoxCPM tokens remain — skipping segment retry")
                         break
                     if budget_seconds is not None and (seg_deadline - time.monotonic()) <= _VOX_TRANSIENT_BACKOFF_S:
@@ -9663,7 +9749,15 @@ class EdgeSmartSync:
                         with _checkpoint_lock:
                             checkpoint["audio"][segment_basename(_seg)] = _record
                             if vox_space_pin is not None and vox_space_pin.pinned_space:
-                                checkpoint["pinned_space"] = vox_space_pin.pinned_space
+                                _cp_pin = vox_space_pin.pinned_space
+                                if not (
+                                    vox_job_memory is not None
+                                    and hasattr(vox_job_memory, "space_quota_dead")
+                                    and vox_job_memory.space_quota_dead(_cp_pin)
+                                ):
+                                    checkpoint["pinned_space"] = _cp_pin
+                                else:
+                                    checkpoint.pop("pinned_space", None)
                             atomic_write_json(paths.checkpoint, checkpoint)
                     if _res.get("fell_back"):
                         fallback_segments.append(_idx)
@@ -9736,6 +9830,22 @@ class EdgeSmartSync:
                     _first_err.total_units = max(1, len(segments))
                     if vox_space_pin is not None and vox_space_pin.pinned_space:
                         _first_err.pinned_space = vox_space_pin.pinned_space
+                    if (
+                        _first_err.pinned_space
+                        and vox_job_memory is not None
+                        and hasattr(vox_job_memory, "space_quota_dead")
+                        and vox_job_memory.space_quota_dead(_first_err.pinned_space)
+                    ):
+                        _first_err.pinned_space = None
+                    if (
+                        "pinned_space" in checkpoint
+                        and vox_job_memory is not None
+                        and hasattr(vox_job_memory, "space_quota_dead")
+                        and vox_job_memory.space_quota_dead(checkpoint.get("pinned_space"))
+                    ):
+                        with _checkpoint_lock:
+                            checkpoint.pop("pinned_space", None)
+                            atomic_write_json(paths.checkpoint, checkpoint)
                 raise _first_err
 
             if (
