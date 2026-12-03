@@ -317,6 +317,21 @@ def choice_prompt_text(
             total=max(1, int(total)),
             eta=eta_str,
         )
+    if kind == KIND_RECAP and isinstance(state, dict):
+        try:
+            from app.services.voxcpm_engine import _ledger_proves_solvent_capacity
+
+            if _ledger_proves_solvent_capacity():
+                eta_str = eta or _hf_ledger.congestion_resume_eta_label()
+                return t(
+                    "dp_park_prompt_recap_busy",
+                    lang,
+                    done=max(0, int(done)),
+                    total=max(1, int(total)),
+                    eta=eta_str,
+                )
+        except Exception:
+            pass
     eta_str = eta or quota_reset_estimate_label(needed_gpu_s=needed_gpu_s)
     key = "dp_park_prompt_recap" if kind == KIND_RECAP else "dp_park_prompt_clone"
     return t(key, lang, done=max(0, int(done)), total=max(1, int(total)), eta=eta_str)
