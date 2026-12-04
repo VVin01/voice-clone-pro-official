@@ -3383,6 +3383,226 @@ def _compress_overbudget_rows(
     return working
 
 
+def _audit_job_label(ai: Any) -> str:
+    tel = getattr(ai, "_recap_telemetry", None) if ai is not None else None
+    if isinstance(tel, _PlannerTelemetry) and str(tel.job_dir_name or "").strip():
+        return str(tel.job_dir_name).strip()
+    return "workspace"
+
+
+def _safe_audit_payload_summary(payload: Any, *, max_chars: int = 360) -> str:
+    """Compact single-line representation of an audit payload for observability logs."""
+    if payload is None:
+        return "<absent>"
+    try:
+        raw = json.dumps(payload, ensure_ascii=False, default=str)
+    except Exception:
+        raw = repr(payload)
+    one_line = " ".join(str(raw).split())
+    if len(one_line) > max_chars:
+        return one_line[: max_chars - 3] + "..."
+    return one_line
+
+
+def _parse_audit_checks_response(
+    payload: Any,
+    current_rows: list[dict[str, Any]],
+    *,
+    style: str,
+    is_female: bool,
+) -> tuple[dict[int, dict[str, Any]], list[int], int, bool, list[int]]:
+    """Validate an audit payload and separate complete vs missing-repair IDs.
+
+    Returns ``(by_id, missing_ids, repaired_count, exact_id_match, got_ids)``.
+    Raises ``ValueError`` for malformed payloads, unknown/invalid statuses,
+    or non-recoverable ID mismatches (e.g. renumbered or reordered IDs).
+    """
+    checks = payload.get("checks") if isinstance(payload, dict) else None
+    if not isinstance(checks, list):
+        raise ValueError("audit response must contain a checks array")
+    expected_ids = [int(item["id"]) for item in current_rows]
+    by_id = {int(item["id"]): dict(item) for item in current_rows}
+    got_ids: list[int] = []
+    missing_repair_ids: list[int] = []
+    repaired = 0
+    for check in checks:
+        if not isinstance(check, dict):
+            raise ValueError("every audit check must be an object")
+        uid = int(check.get("id"))
+        got_ids.append(uid)
+        status = _clean(check.get("status")).lower()
+        if status == "pass":
+            if uid in by_id:
+                by_id[uid]["translation"] = _enforce_style_and_gender_particles(
+                    by_id[uid].get("translation", ""), style=style, is_female=is_female
+                )
+            continue
+        if status != "repair":
+            raise ValueError(f"invalid audit status for ID {uid}: {status}")
+        replacement = _enforce_style_and_gender_particles(
+            _clean(check.get("translation")), style=style, is_female=is_female
+        )
+        if uid not in by_id:
+            raise ValueError(f"missing repair translation for ID {uid}")
+        if not replacement:
+            missing_repair_ids.append(uid)
+            continue
+        by_id[uid]["translation"] = replacement
+        repaired += 1
+
+    if got_ids == expected_ids:
+        return by_id, list(dict.fromkeys(missing_repair_ids)), repaired, True, got_ids
+
+    # Recoverable incomplete/empty subset:
+    # - 1-sentence plan with an empty checks list ([]), or
+    # - unique in-order strict subset of expected IDs (an ID omitted from checks).
+    got_set = set(got_ids)
+    is_in_order_subset = (
+        len(got_ids) == len(got_set)
+        and all(uid in by_id for uid in got_ids)
+        and got_ids == [uid for uid in expected_ids if uid in got_set]
+    )
+    if (len(expected_ids) == 1 and not got_ids) or (is_in_order_subset and len(got_ids) >= 1):
+        omitted = [uid for uid in expected_ids if uid not in got_set]
+        combined_missing = list(dict.fromkeys(omitted + missing_repair_ids))
+        return by_id, combined_missing, repaired, False, got_ids
+
+    raise ValueError(f"audit ID mismatch expected={expected_ids} got={got_ids}")
+
+
+def _scoped_audit_repair_missing_ids(
+    ai: Any,
+    *,
+    partial_by_id: dict[int, dict[str, Any]],
+    orig_by_id: dict[int, dict[str, Any]],
+    missing_ids: list[int],
+    current_rows: list[dict[str, Any]],
+    prev_rows: list[dict[str, Any]],
+    next_rows: list[dict[str, Any]],
+    story_context: dict[str, Any],
+    style: str,
+    is_female: bool,
+    audit_style_rule: str,
+    dialogue_audit_note: str,
+    v2_audit: bool,
+    last_payload: Any,
+    expected_ids: list[int],
+    repaired: int,
+    depth: int,
+    log: LogFn,
+) -> tuple[dict[int, dict[str, Any]], int, list[int]]:
+    """Run one focused repair attempt for missing IDs only, then fall back to originals."""
+    target_ids = list(dict.fromkeys(int(uid) for uid in missing_ids))
+    target_set = set(target_ids)
+    target_rows = [orig_by_id[uid] for uid in target_ids]
+    target_ids_json = json.dumps(target_ids, ensure_ascii=False)
+    sample_repair = json.dumps(
+        {
+            "checks": [
+                {
+                    "id": target_ids[0],
+                    "status": "repair",
+                    "translation": f"complete non-empty spoken Burmese translation for ID {target_ids[0]}",
+                }
+            ]
+        },
+        ensure_ascii=False,
+    )
+    first_pos = next((i for i, r in enumerate(current_rows) if int(r["id"]) in target_set), 0)
+    last_pos = max((i for i, r in enumerate(current_rows) if int(r["id"]) in target_set), default=0)
+    local_prev = (prev_rows + current_rows[:first_pos])[-3:]
+    local_next = (current_rows[last_pos + 1 :] + next_rows)[:3]
+    audit_story_ctx = _compact_story_context(story_context) if v2_audit else story_context
+    scoped_prompt = f"""
+You are an EXPERT BURMESE MOVIE RECAP NARRATION AUDITOR performing a SCOPED REPAIR FOR MISSING AUDIT ITEM(S).
+The previous audit pass omitted a repair translation for the TARGET ID(s) below.
+Review ONLY the TARGET ID(s) and return a complete check for every TARGET ID.
+
+CRITICAL SCOPED PROTOCOL:
+- Return JSON ONLY with "checks" containing exactly {len(target_ids)} item(s) for IDs {target_ids_json}.
+- If an item needs revision, use status="repair" WITH a non-empty spoken Burmese "translation" field (standard Myanmar Unicode, no bookish 'သည်'/'သဖြင့်', no English words, no ASCII digits, {dialogue_audit_note}).
+- If the existing translation is already accurate and natural, use status="pass".
+- Style rules:
+{audit_style_rule}
+
+Example shape:
+{sample_repair}
+
+STORY CONTEXT:
+{json.dumps(audit_story_ctx, ensure_ascii=False)}
+
+PREVIOUS CONTEXT (READ-ONLY):
+{_translation_lines(local_prev) if local_prev else '(none)'}
+
+TARGET ITEMS TO AUDIT/REPAIR:
+{_translation_lines(target_rows)}
+
+NEXT SOURCE CONTEXT (READ-ONLY):
+{_source_lines(local_next) if local_next else '(none)'}
+"""
+    scoped_payload: Any = None
+    scoped_error = ""
+    resolved_ids: set[int] = set()
+    try:
+        with _planner_stage(ai, "audit"):
+            scoped_payload = _gemini_json(ai, scoped_prompt, retries=1, log=log, rotation_tier="full")
+        scoped_checks = scoped_payload.get("checks") if isinstance(scoped_payload, dict) else None
+        if isinstance(scoped_checks, list):
+            for chk in scoped_checks:
+                if not isinstance(chk, dict):
+                    continue
+                try:
+                    uid = int(chk.get("id"))
+                except (TypeError, ValueError):
+                    continue
+                if uid not in target_set or uid in resolved_ids:
+                    continue
+                st = _clean(chk.get("status")).lower()
+                if st == "pass":
+                    partial_by_id[uid]["translation"] = _enforce_style_and_gender_particles(
+                        orig_by_id[uid].get("translation", ""), style=style, is_female=is_female
+                    )
+                    resolved_ids.add(uid)
+                elif st == "repair":
+                    cand = _enforce_style_and_gender_particles(
+                        _clean(chk.get("translation")), style=style, is_female=is_female
+                    )
+                    if cand and (
+                        _has_speakable_content(cand)
+                        or not _has_speakable_content(orig_by_id[uid].get("source_text"))
+                    ):
+                        partial_by_id[uid]["translation"] = cand
+                        resolved_ids.add(uid)
+                        repaired += 1
+    except GeminiKeyPoolExhaustedError:
+        raise
+    except Exception as exc:
+        scoped_error = str(exc)[:160]
+
+    still_missing = [uid for uid in target_ids if uid not in resolved_ids]
+    if still_missing:
+        for uid in still_missing:
+            partial_by_id[uid]["translation"] = _enforce_style_and_gender_particles(
+                orig_by_id[uid].get("translation", ""), style=style, is_female=is_female
+            )
+        job_label = _audit_job_label(ai)
+        audit_summary = _safe_audit_payload_summary(last_payload)
+        scoped_summary = (
+            f"<error: {scoped_error}>"
+            if scoped_error
+            else _safe_audit_payload_summary(scoped_payload)
+        )
+        prefix = "   " * depth
+        fallback_msg = (
+            f"Sentence-lock audit repair fallback — keeping original pre-repair translation "
+            f"job_id={job_label} segment_ids={still_missing} batch_ids={expected_ids} "
+            f"audit_payload={audit_summary} scoped_payload={scoped_summary}"
+        )
+        _planner_logger.warning(fallback_msg)
+        log(f"{prefix}⚠️ {fallback_msg}")
+    return partial_by_id, repaired, still_missing
+
+
 def audit_and_repair_batch(
     ai: Any,
     translated: list[dict[str, Any]],
@@ -3453,6 +3673,49 @@ def audit_and_repair_batch(
     )
     AUDIT_MAX_SPLIT_DEPTH = 3
 
+    def _finalize_audited_rows(
+        audited: list[dict[str, Any]],
+        prev_rows: list[dict[str, Any]],
+        next_rows: list[dict[str, Any]],
+        *,
+        repaired: int,
+        depth: int,
+        fallback_ids: list[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        _assert_no_adjacent_translation_duplicates(audited, prev_rows)
+        _assert_speakable_translation_items(audited)
+        audited = _compress_overbudget_rows(
+            ai,
+            audited,
+            story_context=story_context,
+            previous_context=prev_rows,
+            next_context=next_rows,
+            log=log,
+            narrative_style=style,
+            is_female=is_female,
+            voice_speed=eff_speed,
+            max_video_slow=eff_slow,
+        )
+        prefix = "   " * depth
+        if fallback_ids:
+            if repaired:
+                log(
+                    f"{prefix}🛠️ Sentence-lock audit repaired {repaired} item(s) "
+                    f"(pre-repair fallback for ID(s) {fallback_ids})"
+                )
+            else:
+                log(
+                    f"{prefix}⚠️ Sentence-lock audit completed with pre-repair fallback "
+                    f"for ID(s) {fallback_ids}"
+                )
+        else:
+            log(
+                f"{prefix}🛠️ Sentence-lock audit repaired {repaired} item(s)"
+                if repaired else
+                f"{prefix}✅ Sentence-lock audit: every ID passed"
+            )
+        return audited
+
     def _audit_window(
         current_rows: list[dict[str, Any]],
         prev_rows: list[dict[str, Any]],
@@ -3463,6 +3726,7 @@ def audit_and_repair_batch(
         expected_ids = [int(item["id"]) for item in current_rows]
         if not expected_ids:
             return []
+        orig_by_id = {int(item["id"]): dict(item) for item in current_rows}
         exact_ids_json = json.dumps(expected_ids, ensure_ascii=False)
         sample_checks = [{"id": expected_ids[0], "status": "pass"}]
         if len(expected_ids) > 1:
@@ -3515,7 +3779,7 @@ For EVERY CURRENT ID check:
 Return JSON ONLY with every CURRENT ID once and in the exact sequence above.
 Example shape using ACTUAL IDs from this batch:
 {sample_json}
-Use status=pass to preserve a good translation byte-for-byte. Use repair only when necessary.
+Use status=pass to preserve a good translation byte-for-byte. Use status=repair only when necessary, and ALWAYS include a non-empty Burmese "translation" field when status=repair.
 
 STORY CONTEXT:
 {json.dumps(audit_story_ctx, ensure_ascii=False)}
@@ -3534,62 +3798,24 @@ Your checks[].id list MUST equal exactly: {exact_ids_json}
 """
         prompt = base_prompt
         last_error: Exception | None = None
+        last_incomplete_state: tuple[dict[int, dict[str, Any]], list[int], int, bool, Any] | None = None
         _ensure_planner_telemetry(ai)
         for attempt in range(1, 3):
             try:
                 with _planner_stage(ai, "audit"):
                     payload = _gemini_json(ai, prompt, retries=2, log=log, rotation_tier="full")
-                checks = payload.get("checks") if isinstance(payload, dict) else None
-                if not isinstance(checks, list):
-                    raise ValueError("audit response must contain a checks array")
-                got_ids: list[int] = []
-                by_id = {int(item["id"]): dict(item) for item in current_rows}
-                repaired = 0
-                for check in checks:
-                    if not isinstance(check, dict):
-                        raise ValueError("every audit check must be an object")
-                    uid = int(check.get("id"))
-                    got_ids.append(uid)
-                    status = _clean(check.get("status")).lower()
-                    if status == "pass":
-                        if uid in by_id:
-                            by_id[uid]["translation"] = _enforce_style_and_gender_particles(
-                                by_id[uid].get("translation", ""), style=style, is_female=is_female
-                            )
-                        continue
-                    if status != "repair":
-                        raise ValueError(f"invalid audit status for ID {uid}: {status}")
-                    replacement = _enforce_style_and_gender_particles(
-                        _clean(check.get("translation")), style=style, is_female=is_female
-                    )
-                    if uid not in by_id or not replacement:
-                        raise ValueError(f"missing repair translation for ID {uid}")
-                    by_id[uid]["translation"] = replacement
-                    repaired += 1
-                if got_ids != expected_ids:
+                by_id, missing_ids, repaired, exact_id_match, got_ids = _parse_audit_checks_response(
+                    payload, current_rows, style=style, is_female=is_female
+                )
+                if missing_ids:
+                    last_incomplete_state = (by_id, missing_ids, repaired, exact_id_match, payload)
+                    if exact_id_match:
+                        raise ValueError(f"missing repair translation for ID {missing_ids[0]}")
                     raise ValueError(f"audit ID mismatch expected={expected_ids} got={got_ids}")
                 audited = [by_id[uid] for uid in expected_ids]
-                _assert_no_adjacent_translation_duplicates(audited, prev_rows)
-                _assert_speakable_translation_items(audited)
-                audited = _compress_overbudget_rows(
-                    ai,
-                    audited,
-                    story_context=story_context,
-                    previous_context=prev_rows,
-                    next_context=next_rows,
-                    log=log,
-                    narrative_style=style,
-                    is_female=is_female,
-                    voice_speed=eff_speed,
-                    max_video_slow=eff_slow,
+                return _finalize_audited_rows(
+                    audited, prev_rows, next_rows, repaired=repaired, depth=depth
                 )
-                prefix = "   " * depth
-                log(
-                    f"{prefix}🛠️ Sentence-lock audit repaired {repaired} item(s)"
-                    if repaired else
-                    f"{prefix}✅ Sentence-lock audit: every ID passed"
-                )
-                return audited
             except GeminiKeyPoolExhaustedError:
                 raise
             except Exception as exc:
@@ -3601,6 +3827,44 @@ Your checks[].id list MUST equal exactly: {exact_ids_json}
                     + f"\n\nCORRECTION REQUIRED: {exc}. "
                       f"Return the full checks array for every CURRENT ID. "
                       f"The exact ID list is {exact_ids_json}; do not renumber it."
+                )
+
+        # Missing repair translation recovery (2026-12-04): when IDs aligned cleanly
+        # (or on a small/leaf window with an empty/incomplete repair set) and only
+        # missing repair translation(s) remain, attempt one focused repair scoped
+        # strictly to the missing ID(s), then fall back to keeping pre-repair
+        # translations rather than aborting the whole recap.
+        if last_incomplete_state is not None:
+            partial_by_id, missing_ids, repaired, exact_id_match, last_payload = last_incomplete_state
+            if exact_id_match or len(current_rows) <= 6 or depth >= AUDIT_MAX_SPLIT_DEPTH:
+                resolved_by_id, repaired, still_missing = _scoped_audit_repair_missing_ids(
+                    ai,
+                    partial_by_id=partial_by_id,
+                    orig_by_id=orig_by_id,
+                    missing_ids=missing_ids,
+                    current_rows=current_rows,
+                    prev_rows=prev_rows,
+                    next_rows=next_rows,
+                    story_context=story_context,
+                    style=style,
+                    is_female=is_female,
+                    audit_style_rule=audit_style_rule,
+                    dialogue_audit_note=dialogue_audit_note,
+                    v2_audit=v2_audit,
+                    last_payload=last_payload,
+                    expected_ids=expected_ids,
+                    repaired=repaired,
+                    depth=depth,
+                    log=log,
+                )
+                audited = [resolved_by_id[uid] for uid in expected_ids]
+                return _finalize_audited_rows(
+                    audited,
+                    prev_rows,
+                    next_rows,
+                    repaired=repaired,
+                    depth=depth,
+                    fallback_ids=still_missing or None,
                 )
 
         # V23 creates roughly twice as many short local-sync IDs as the older planner.
