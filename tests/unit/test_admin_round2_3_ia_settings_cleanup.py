@@ -65,7 +65,7 @@ def test_part_b1_settings_7_accordions_single_column_no_legacy_kpay_wave_or_pare
     tab_admin = _tab_admin_html()
     settings_html = tab_admin.split('id="adm-screen-settings"', 1)[1]
 
-    # Exact 7 top-level details.adm-accordion accordions
+    # Exact 8 top-level details.adm-accordion accordions (including GPU Tier & Free Overflow)
     top_accs = re.findall(
         r'<details\b[^>]*class="[^"]*adm-accordion[^"]*"[^>]*id="([^"]+)"',
         settings_html,
@@ -76,6 +76,7 @@ def test_part_b1_settings_7_accordions_single_column_no_legacy_kpay_wave_or_pare
         "adm-acc-pricing",
         "adm-acc-ai-bots",
         "adm-acc-quotas-gates",
+        "adm-acc-gpu",
         "adm-acc-tutorials",
         "adm-acc-diagnostics",
     ]

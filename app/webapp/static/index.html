@@ -1348,6 +1348,14 @@
                         <span class="recap-fine-chevron" id="recap-fine-chevron">▼</span>
                     </button>
                     <div class="recap-fine-body" id="recap-fine-body">
+                    <div class="recap-detail-group vcp-compact-panel" id="recap-mirror-group">
+                        <label class="script-review-row vcp-switch-row vcp-compact-row" id="recap-mirror-row" for="recap-mirror-toggle">
+                            <input type="checkbox" id="recap-mirror-toggle" checked>
+                            <span class="script-review-main-text">
+                                <span class="t-lbl" data-i18n="recap_mirror_choice_lbl">ဗီဒီယို ဘယ်ညာ ပြောင်းရန်</span>
+                            </span>
+                        </label>
+                    </div>
                     <div class="recap-detail-group dd-acc-group vcp-compact-panel" id="recap-subtitle-group" data-acc-title-key="recap_subtitle_group_title">
                         <div class="recap-detail-group-title" data-i18n="recap_subtitle_group_title">စာတန်း ဆက်တင်များ</div>
                         <!-- Row 1: Burn toggle (switch row, full width) -->
@@ -2602,9 +2610,9 @@
                             <span class="adm-acc-meta"><span class="adm-acc-chev" aria-hidden="true">▾</span></span>
                         </summary>
                         <div class="adm-acc-body">
-                            <div class="card-header-row">
-                                <span class="text-xs text-muted" id="adm-gpu-subhead" data-i18n="adm_gpu_subhead">အသံပွား အခပေး လမ်းကြောင်း အခြေအနေ</span>
-                                <button type="button" class="mini-chip" onclick="loadAdminGpuStatus(true)">🔄 <span data-i18n="btn_refresh">ပြန်စစ်မည်</span></button>
+                            <div class="card-header-row adm-gpu-subhead-row">
+                                <span class="text-xs text-muted adm-gpu-subhead" id="adm-gpu-subhead" data-i18n="adm_gpu_subhead">အသံပွား အခပေး လမ်းကြောင်း အခြေအနေ</span>
+                                <button type="button" class="mini-chip adm-gpu-refresh-btn" onclick="loadAdminGpuStatus(true)">🔄 <span data-i18n="btn_refresh">ပြန်စစ်မည်</span></button>
                             </div>
                             <div class="adm-gpu-tiles-grid mt-2" id="adm-gpu-tiles-grid">
                                 <div class="adm-gpu-tile">
@@ -2627,25 +2635,6 @@
                                     <span class="adm-gpu-tile-num" id="adm-gpu-breaker-val">—</span>
                                     <span class="adm-gpu-tile-sub" id="adm-gpu-breaker-sub">—</span>
                                 </div>
-                            </div>
-                            <div class="admp-stack mt-3" id="adm-gpu-controls-stack">
-                                <div class="admp-field">
-                                    <label class="text-xs font-bold" for="adm-gpu-mode-sel" data-i18n="adm_gpu_mode_lbl">လမ်းကြောင်း ရွေးချယ်မှု</label>
-                                    <select id="adm-gpu-mode-sel" class="studio-input text-xs">
-                                        <option value="off" data-i18n="adm_gpu_mode_off">ပိတ်ထားမည်</option>
-                                        <option value="admin" data-i18n="adm_gpu_mode_admin">ပိုင်ရှင် စမ်းသပ်မှုသာ</option>
-                                        <option value="canary" data-i18n="adm_gpu_mode_canary">စမ်းသပ် အသုံးပြုသူများသာ</option>
-                                        <option value="paid" data-i18n="adm_gpu_mode_paid">ဝယ်ယူထားသူ အားလုံး</option>
-                                    </select>
-                                </div>
-                                <div class="admp-field">
-                                    <label class="text-xs font-bold" for="adm-gpu-account-sel" data-i18n="adm_gpu_account_lbl">အသုံးပြုမည့် အကောင့်</label>
-                                    <select id="adm-gpu-account-sel" class="studio-input text-xs">
-                                        <option value="primary" data-i18n="adm_gpu_acc_primary">ပင်မ အကောင့်</option>
-                                        <option value="reserve" data-i18n="adm_gpu_acc_reserve">အရန် အကောင့်</option>
-                                    </select>
-                                </div>
-                                <button type="button" class="btn-primary full-width" id="btn-adm-gpu-save" onclick="saveAdminGpuQuickSettings(this)" data-i18n="adm_gpu_save_btn">💾 လမ်းကြောင်း ဆက်တင် သိမ်းမည်</button>
                             </div>
                             <div class="mt-3">
                                 <div class="text-xs font-bold" data-i18n="adm_gpu_jobs_title">ယနေ့ အလုပ်များနှင့် ကုန်ကျစရိတ်</div>
@@ -2695,96 +2684,7 @@
                                     </div>
                                 </div>
 
-                                <div class="admp-stack mt-3" id="adm-fg-controls-stack">
-                                    <div class="admp-toggle-row adm-fg-master-row">
-                                        <label class="text-xs font-bold" for="adm-fg-enabled-toggle" data-i18n="adm_fg_master_lbl">အခမဲ့ အရန်တန်းစီ ဖွင့်/ပိတ်</label>
-                                        <label class="switch-luxury">
-                                            <input type="checkbox" id="adm-fg-enabled-toggle">
-                                            <span class="slider round"></span>
-                                        </label>
-                                    </div>
-                                    <p class="adm-fg-param-hint" data-i18n="adm_fg_master_hint">အခမဲ့ အသံပွား ကျပ်နေချိန် အရန်လမ်းကြောင်းသို့ စုပေါင်းလွှတ်ပေးမည် · မူလ ပိတ်</p>
-
-                                    <div class="adm-fg-actions-row">
-                                        <button type="button" class="btn secondary-btn adm-fg-action-btn" id="btn-adm-fg-flush" onclick="flushAdminFreeGpuQueue(this)" data-i18n="adm_fg_flush_btn">⚡ ယခုချက်ချင်း လွှတ်မည်</button>
-                                        <button type="button" class="btn secondary-btn adm-fg-action-btn" id="btn-adm-fg-pause" onclick="toggleAdminFreeGpuPause(this)" data-i18n="adm_fg_pause_btn">⏸️ တန်းစီ ခေတ္တရပ်မည်</button>
-                                    </div>
-
-                                    <details open class="adm-accordion adm-sub-fold mt-1" id="adm-fg-params-fold">
-                                        <summary class="adm-fold-sum">
-                                            <span data-i18n="adm_fg_params_title">⚙️ စည်းကမ်းနှင့် ကန့်သတ်ချက်များ</span>
-                                            <span class="adm-acc-chev" aria-hidden="true">▾</span>
-                                        </summary>
-                                        <div class="admp-stack mt-2" id="adm-fg-params-body">
-                                            <div class="admp-field adm-fg-param">
-                                                <div class="adm-fg-param-head">
-                                                    <label class="text-xs font-bold" for="adm-fg-budget" data-i18n="adm_fg_p_budget_lbl">နေ့စဉ် ဘတ်ဂျက် · USD</label>
-                                                    <span class="adm-fg-def-badge" id="adm-fg-budget-def">$0.50</span>
-                                                </div>
-                                                <input type="number" id="adm-fg-budget" class="studio-input text-xs" min="0" max="100" step="0.05" value="0.50">
-                                                <p class="adm-fg-param-hint" data-i18n="adm_fg_p_budget_hint">တစ်နေ့လျှင် အခမဲ့ အရန်တန်းစီအတွက် အများဆုံး သုံးစွဲမည့် ပမာဏ</p>
-                                            </div>
-                                            <div class="admp-field adm-fg-param">
-                                                <div class="adm-fg-param-head">
-                                                    <label class="text-xs font-bold" for="adm-fg-max-batches" data-i18n="adm_fg_p_batches_lbl">နေ့စဉ် အများဆုံး အသုတ်ရေ</label>
-                                                    <span class="adm-fg-def-badge" id="adm-fg-max-batches-def">6</span>
-                                                </div>
-                                                <input type="number" id="adm-fg-max-batches" class="studio-input text-xs" min="0" max="100" step="1" value="6">
-                                                <p class="adm-fg-param-hint" data-i18n="adm_fg_p_batches_hint">တစ်နေ့လျှင် အများဆုံး စတင်ခွင့်ပြုမည့် အသုတ် အရေအတွက်</p>
-                                            </div>
-                                            <div class="admp-field adm-fg-param">
-                                                <div class="adm-fg-param-head">
-                                                    <label class="text-xs font-bold" for="adm-fg-batch-size" data-i18n="adm_fg_p_batch_size_lbl">တစ်သုတ် အလုပ်ရေ</label>
-                                                    <span class="adm-fg-def-badge" id="adm-fg-batch-size-def">10</span>
-                                                </div>
-                                                <input type="number" id="adm-fg-batch-size" class="studio-input text-xs" min="1" max="50" step="1" value="10">
-                                                <p class="adm-fg-param-hint" data-i18n="adm_fg_p_batch_size_hint">တန်းစီထဲ ဤအရေအတွက် ပြည့်သည်နှင့် ချက်ချင်း စတင်မည်</p>
-                                            </div>
-                                            <div class="admp-field adm-fg-param">
-                                                <div class="adm-fg-param-head">
-                                                    <label class="text-xs font-bold" for="adm-fg-backstop-wait" data-i18n="adm_fg_p_backstop_wait_lbl">အကြာဆုံး စောင့်ချိန် · စက္ကန့်</label>
-                                                    <span class="adm-fg-def-badge" id="adm-fg-backstop-wait-def">7200</span>
-                                                </div>
-                                                <input type="number" id="adm-fg-backstop-wait" class="studio-input text-xs" min="0" max="86400" step="60" value="7200">
-                                                <p class="adm-fg-param-hint" data-i18n="adm_fg_p_backstop_wait_hint">အစောဆုံးအလုပ် ဤစက္ကန့်ကျော်လျှင် အနည်းဆုံးအရေအတွက်ဖြင့် လွှတ်မည် · 7200s = ၂ နာရီ</p>
-                                            </div>
-                                            <div class="admp-field adm-fg-param">
-                                                <div class="adm-fg-param-head">
-                                                    <label class="text-xs font-bold" for="adm-fg-backstop-min" data-i18n="adm_fg_p_backstop_min_lbl">Backstop အနည်းဆုံး အလုပ်ရေ</label>
-                                                    <span class="adm-fg-def-badge" id="adm-fg-backstop-min-def">5</span>
-                                                </div>
-                                                <input type="number" id="adm-fg-backstop-min" class="studio-input text-xs" min="1" max="50" step="1" value="5">
-                                                <p class="adm-fg-param-hint" data-i18n="adm_fg_p_backstop_min_hint">စောင့်ချိန်ပြည့်ချိန် လွှတ်ရန် အနည်းဆုံး အလုပ်ရေ · လျော့ပါက ဆက်စောင့်မည်</p>
-                                            </div>
-                                            <div class="admp-field adm-fg-param">
-                                                <div class="adm-fg-param-head">
-                                                    <label class="text-xs font-bold" for="adm-fg-min-balance" data-i18n="adm_fg_p_floor_lbl">အနည်းဆုံး လက်ကျန်ကြမ်းခင်း · USD</label>
-                                                    <span class="adm-fg-def-badge" id="adm-fg-min-balance-def">$3.00</span>
-                                                </div>
-                                                <input type="number" id="adm-fg-min-balance" class="studio-input text-xs" min="0" max="500" step="0.50" value="3.00">
-                                                <p class="adm-fg-param-hint" data-i18n="adm_fg_p_floor_hint">လက်ကျန်ငွေ ဤပမာဏအောက် ရောက်လျှင် အခပေးအတွက် ချန်ထားပြီး ရပ်ထားမည်</p>
-                                            </div>
-                                            <div class="admp-field adm-fg-param">
-                                                <div class="adm-fg-param-head">
-                                                    <label class="text-xs font-bold" for="adm-fg-per-user" data-i18n="adm_fg_p_per_user_lbl">တစ်ဦး တစ်နေ့ ကန့်သတ်ချက်</label>
-                                                    <span class="adm-fg-def-badge" id="adm-fg-per-user-def">1</span>
-                                                </div>
-                                                <input type="number" id="adm-fg-per-user" class="studio-input text-xs" min="0" max="20" step="1" value="1">
-                                                <p class="adm-fg-param-hint" data-i18n="adm_fg_p_per_user_hint">အခမဲ့ အသုံးပြုသူ တစ်ဦးလျှင် တစ်နေ့ အရန်တန်းစီ သုံးခွင့် အကြိမ်ရေ</p>
-                                            </div>
-                                            <div class="admp-field adm-fg-param">
-                                                <div class="adm-fg-param-head">
-                                                    <label class="text-xs font-bold" for="adm-fg-promote-resumes" data-i18n="adm_fg_p_resumes_lbl">အရန်ပြောင်းမည့် စောင့်ကြိမ်</label>
-                                                    <span class="adm-fg-def-badge" id="adm-fg-promote-resumes-def">6</span>
-                                                </div>
-                                                <input type="number" id="adm-fg-promote-resumes" class="studio-input text-xs" min="1" max="6" step="1" value="6">
-                                                <p class="adm-fg-param-hint" data-i18n="adm_fg_p_resumes_hint">ပုံမှန်တန်းစီတွင် အကြိမ်ပြည့်ပြီးနောက် အရန်တန်းစီ ပြောင်းမည် · 1–6 ကြိမ်</p>
-                                            </div>
-                                        </div>
-                                    </details>
-
-                                    <button type="button" class="btn-primary full-width" id="btn-adm-fg-save" onclick="saveAdminFreeGpuSettings(this)" data-i18n="adm_fg_save_btn">💾 အရန်တန်းစီ ဆက်တင် သိမ်းမည်</button>
-                                </div>
+                                <button type="button" class="btn secondary-btn full-width mt-3" id="btn-adm-gpu-open-settings" onclick="openAdminGpuSettingsShortcut()" data-i18n="adm_gpu_open_settings_btn">⚙️ GPU နှင့် အရန်တန်းစီ ဆက်တင် ပြင်မည် ›</button>
                             </div>
                         </div>
                     </details>
@@ -2796,6 +2696,7 @@
                         <div class="card-header-row">
                             <div class="card-label" data-i18n="admin_slips_header">📋 စစ်ဆေးရန် စောင့်ဆိုင်းနေသော ပြေစာများ</div>
                             <div class="vcp-tx-filters">
+                                <button type="button" class="mini-chip" id="btn-adm-payments-income-detail" onclick="openIncomeDetail('all')" data-i18n="adm_payments_income_btn">💰 ဝင်ငွေ အသေးစိတ်</button>
                                 <button type="button" class="mini-chip" id="btn-adm-pricing-shortcut" onclick="openAdminPricingShortcut()" data-i18n="adm_pricing_shortcut_btn">💰 ဈေးနှုန်း/သက်တမ်း</button>
                                 <button type="button" class="mini-chip" onclick="loadAdminPendingSlips()">🔄 <span data-i18n="btn_refresh">ပြန်စစ်မည်</span></button>
                             </div>
@@ -3191,6 +3092,7 @@
                 <!-- ── SCREEN: Settings ─────────────────────────────── -->
                 <div class="adm-screen hidden" id="adm-screen-settings">
                     <div class="card-label adm-settings-master-title mb-2" data-i18n="admin_settings_header">⚙️ စနစ် ဆက်တင်များ</div>
+                    <!-- Mode-exclusive with #adm-acc-pricing: shown only when body.monolith-admin-mode is active -->
                     <div class="card glass vcp-card mb-3" id="monolith-adm-pricing-vault" data-vault-open="0">
                         <button type="button" class="monolith-vault-toggle" id="btn-monolith-vault-toggle" aria-expanded="false" aria-controls="monolith-adm-pricing-body" onclick="toggleMonolithPricingVault()">
                             <span class="card-label monolith-vault-title" data-i18n="monolith_pricing_vault_title">ဈေးနှုန်း အမြန်ပြင်ဆင်ရန်</span>
@@ -3227,28 +3129,38 @@
                                     <span class="slider round"></span>
                                 </label>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-maintenance-note" data-i18n="settings_maintenance_note">ပြုပြင်ထိန်းသိမ်းမှု ကြေညာချက် မှတ်စု</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-maintenance-note" data-i18n="settings_maintenance_note">ပြုပြင်ထိန်းသိမ်းမှု ကြေညာချက် မှတ်စု</label>
+                                </div>
                                 <input type="text" id="adm-set-maintenance-note" class="studio-input" maxlength="200" data-i18n-ph="settings_maintenance_note_ph" placeholder="ဥပမာ: ည ၉:၃၀ ပြန်ဖွင့်ပါမယ်">
-                                <p class="text-xs text-muted" data-i18n="settings_maintenance_note_hint">ပြုပြင်ထိန်းသိမ်းမှု ပွင့်နေစဉ် အုပ်စု AI က အဖွဲ့ဝင်တွေကို ဒီ စာသားအတိုင်း ပြောပြပါမယ် — အလွတ် ထားရင် ပြန်ဖွင့်ချိန် မကြေညာပါ</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_maintenance_note_hint">ပြုပြင်ထိန်းသိမ်းမှု ပွင့်နေစဉ် အုပ်စု AI က အဖွဲ့ဝင်တွေကို ဒီ စာသားအတိုင်း ပြောပြပါမယ် — အလွတ် ထားရင် ပြန်ဖွင့်ချိန် မကြေညာပါ</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-required-channel-id" data-i18n="settings_required_channel_id">မဖြစ်မနေ ဝင်ရမည့် Channel ID</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-required-channel-id" data-i18n="settings_required_channel_id">မဖြစ်မနေ ဝင်ရမည့် Channel ID</label>
+                                </div>
                                 <input type="text" id="adm-set-required-channel-id" class="studio-input vcp-input" placeholder="-100xxxxxxxxxx">
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-required-group-id" data-i18n="settings_required_group_id">မဖြစ်မနေ ဝင်ရမည့် Group ID</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-required-group-id" data-i18n="settings_required_group_id">မဖြစ်မနေ ဝင်ရမည့် Group ID</label>
+                                </div>
                                 <input type="text" id="adm-set-required-group-id" class="studio-input" placeholder="-100xxxxxxxxxx">
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-channel-invite-link" data-i18n="settings_channel_invite_link">Channel ဖိတ်ခေါ် လင့်ခ်</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-channel-invite-link" data-i18n="settings_channel_invite_link">Channel ဖိတ်ခေါ် လင့်ခ်</label>
+                                </div>
                                 <input type="text" id="adm-set-channel-invite-link" class="studio-input" placeholder="https://t.me/VoiceClonePro">
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-group-invite-link" data-i18n="settings_group_invite_link">Group ဖိတ်ခေါ် လင့်ခ်</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-group-invite-link" data-i18n="settings_group_invite_link">Group ဖိတ်ခေါ် လင့်ခ်</label>
+                                </div>
                                 <input type="text" id="adm-set-group-invite-link" class="studio-input" placeholder="https://t.me/+xxxxxxxxxxxx">
                             </div>
-                            <p class="text-xs text-muted" data-i18n="settings_gates_hint">သတိ — Channel/Group ID များ ပြောင်းလဲလိုက်ပါက အဖွဲ့ဝင် ဖြစ်မှု စစ်ဆေးသည့် တံခါးစနစ်လည်း ပြောင်းလဲသွားပါမည်။ ID အမှား ထည့်သွင်းမိပါက အသုံးပြုသူများ ဝင်ရောက်၍ မရ ဖြစ်နိုင်ပါသည်။</p>
+                            <p class="adm-set-hint text-xs text-muted" data-i18n="settings_gates_hint">သတိ — Channel/Group ID များ ပြောင်းလဲလိုက်ပါက အဖွဲ့ဝင် ဖြစ်မှု စစ်ဆေးသည့် တံခါးစနစ်လည်း ပြောင်းလဲသွားပါမည်။ ID အမှား ထည့်သွင်းမိပါက အသုံးပြုသူများ ဝင်ရောက်၍ မရ ဖြစ်နိုင်ပါသည်။</p>
                         </div>
                     </details>
 
@@ -3262,6 +3174,7 @@
                     </details>
 
                     <!-- 3. ဈေးနှုန်း အစီအစဉ်များ -->
+                    <!-- Mode-exclusive with #monolith-adm-pricing-vault: hidden via body.monolith-admin-mode CSS -->
                     <details class="card glass vcp-card adm-accordion mt-3" id="adm-acc-pricing" ontoggle="if(this.open&&!window._adminPricingLoaded&&typeof loadAdminPricing==='function')loadAdminPricing()">
                         <summary class="adm-acc-head">
                             <span class="adm-acc-title" data-i18n="admin_pricing_title">💰 ဈေးနှုန်း အစီအစဉ်များ</span>
@@ -3297,7 +3210,7 @@
                                         <span class="slider round"></span>
                                     </label>
                                 </div>
-                                <p class="text-xs text-muted" data-i18n="adm_group_ai_master_toggle_hint">အုပ်စုအတွက် AI အလိုအလျောက် ဖြေကြားမှု အားလုံးကို ဖွင့်/ပိတ် ထိန်းချုပ်သည်</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="adm_group_ai_master_toggle_hint">အုပ်စုအတွက် AI အလိုအလျောက် ဖြေကြားမှု အားလုံးကို ဖွင့်/ပိတ် ထိန်းချုပ်သည်</p>
 
                                 <hr class="border-glass my-2">
 
@@ -3305,7 +3218,7 @@
                                     <span class="font-semibold" data-i18n="adm_group_ai_sheet_title">📘 အသိပညာ စာရွက်</span>
                                     <span class="text-xs text-muted" id="adm-group-ai-sheet-meta" data-i18n="adm_group_ai_sheet_default">စနစ်မူလ အသိပညာ စာရွက်</span>
                                 </div>
-                                <p class="text-xs text-muted" data-i18n="adm_group_ai_sheet_desc">အုပ်စု AI အသုံးပြုသည့် အချက်အလက်များကို တိုက်ရိုက် ပြင်ဆင်နိုင်ပါသည်။ အသစ် သိမ်းဆည်းလိုက်သည်နှင့် နောက်လာမည့် မက်ဆေ့ခ်ျများတွင် ချက်ချင်း အကျိုးသက်ရောက်မည် ဖြစ်ပါသည်။</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="adm_group_ai_sheet_desc">အုပ်စု AI အသုံးပြုသည့် အချက်အလက်များကို တိုက်ရိုက် ပြင်ဆင်နိုင်ပါသည်။ အသစ် သိမ်းဆည်းလိုက်သည်နှင့် နောက်လာမည့် မက်ဆေ့ခ်ျများတွင် ချက်ချင်း အကျိုးသက်ရောက်မည် ဖြစ်ပါသည်။</p>
                                 <textarea id="adm-group-ai-sheet" class="studio-input w-full font-mono text-xs" rows="8" maxlength="20000" data-i18n-ph="adm_group_ai_sheet_ph" placeholder="အသိပညာ စာရွက် စာသား…" oninput="document.getElementById('adm-group-ai-sheet-chars').textContent = this.value.length"></textarea>
                                 <div class="text-xs text-muted"><span id="adm-group-ai-sheet-chars">0</span> / 20000</div>
                                 <button type="button" id="adm-group-ai-sheet-save" class="btn gold-gradient-btn w-100" onclick="saveGroupAiKnowledgeSheet()" data-i18n="adm_group_ai_save_sheet">စာရွက် သိမ်းဆည်းမည်</button>
@@ -3325,22 +3238,33 @@
                                                 <span class="slider round"></span>
                                             </label>
                                         </div>
-                                        <p class="text-xs text-muted" data-i18n="adm_group_ai_mod_toggle_hint">အရောင်းအဝယ်၊ တိုက်ခိုက်မှုနှင့် ထိခိုက်စေသော စာများကို ပထမအကြိမ် သတိပေး · ဒုတိယအကြိမ် ၁ နာရီ စာပိတ် · တတိယအကြိမ် ၂၄ နာရီ စာပိတ် အဆင့်လိုက် ထိန်းသိမ်းသည်</p>
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-group-ai-mod-threshold" data-i18n="adm_group_ai_mod_threshold">AI စည်းကမ်းစစ် ယုံကြည်မှု သတ်မှတ်ချက်</label>
+                                        <p class="adm-set-hint text-xs text-muted" data-i18n="adm_group_ai_mod_toggle_hint">အရောင်းအဝယ်၊ တိုက်ခိုက်မှုနှင့် ထိခိုက်စေသော စာများကို ပထမအကြိမ် သတိပေး · ဒုတိယအကြိမ် ၁ နာရီ စာပိတ် · တတိယအကြိမ် ၂၄ နာရီ စာပိတ် အဆင့်လိုက် ထိန်းသိမ်းသည်</p>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-group-ai-mod-threshold" data-i18n="adm_group_ai_mod_threshold">AI စည်းကမ်းစစ် ယုံကြည်မှု သတ်မှတ်ချက်</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 0.8</span>
+                                            </div>
                                             <input type="number" id="adm-group-ai-mod-threshold" class="studio-input" min="0.1" max="1.0" step="0.05" value="0.8">
-                                            <p class="text-xs text-muted" data-i18n="adm_group_ai_mod_threshold_hint">သတ်မှတ်ချက်ထက် လျော့နည်းသော သံသယဖြစ်ဖွယ် စာများကို အရေးမယူဘဲ ကျော်သွားပါမည် · မူလ 0.8</p>
+                                            <p class="adm-set-hint text-xs text-muted" data-i18n="adm_group_ai_mod_threshold_hint">သတ်မှတ်ချက်ထက် လျော့နည်းသော သံသယဖြစ်ဖွယ် စာများကို အရေးမယူဘဲ ကျော်သွားပါမည် · မူလ 0.8</p>
                                         </div>
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-group-ai-mute-s2" data-i18n="adm_group_ai_mute_s2">ဒုတိယအကြိမ် စာပိတ်ချိန် · စက္ကန့် · ၃၆၀၀ = ၁ နာရီ</label>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-group-ai-mute-s2" data-i18n="adm_group_ai_mute_s2">ဒုတိယအကြိမ် စာပိတ်ချိန် · စက္ကန့် · ၃၆၀၀ = ၁ နာရီ</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 3600</span>
+                                            </div>
                                             <input type="number" id="adm-group-ai-mute-s2" class="studio-input" min="60" max="604800" step="60" value="3600">
                                         </div>
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-group-ai-mute-s3" data-i18n="adm_group_ai_mute_s3">တတိယအကြိမ် စာပိတ်ချိန် · စက္ကန့် · ၈၆၄၀၀ = ၂၄ နာရီ</label>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-group-ai-mute-s3" data-i18n="adm_group_ai_mute_s3">တတိယအကြိမ် စာပိတ်ချိန် · စက္ကန့် · ၈၆၄၀၀ = ၂၄ နာရီ</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 86400</span>
+                                            </div>
                                             <input type="number" id="adm-group-ai-mute-s3" class="studio-input" min="3600" max="2592000" step="3600" value="86400">
                                         </div>
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-group-ai-whitelist" data-i18n="adm_group_ai_whitelist">ကင်းလွတ်ခွင့်စာရင်း · တစ်ကြောင်းလျှင် အကောင့်နံပါတ် တစ်ခု</label>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-group-ai-whitelist" data-i18n="adm_group_ai_whitelist">ကင်းလွတ်ခွင့်စာရင်း · တစ်ကြောင်းလျှင် အကောင့်နံပါတ် တစ်ခု</label>
+                                            </div>
                                             <textarea id="adm-group-ai-whitelist" class="studio-input w-full font-mono text-xs" rows="2" placeholder="123456789&#10;987654321"></textarea>
                                         </div>
                                         <div class="admp-toggle-row">
@@ -3350,40 +3274,61 @@
                                                 <span class="slider round"></span>
                                             </label>
                                         </div>
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-group-ai-voice-cap" data-i18n="adm_group_ai_voice_cap">တစ်နေ့တာ အသံမက်ဆေ့ခ်ျ အကြိမ်ရေ ကန့်သတ်ချက်</label>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-group-ai-voice-cap" data-i18n="adm_group_ai_voice_cap">တစ်နေ့တာ အသံမက်ဆေ့ခ်ျ အကြိမ်ရေ ကန့်သတ်ချက်</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 60</span>
+                                            </div>
                                             <input type="number" id="adm-group-ai-voice-cap" class="studio-input" min="1" max="1000" step="5" value="60">
                                         </div>
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-set-group-ai-cooldown" data-i18n="settings_group_ai_cooldown">အုပ်စု AI စောင့်ဆိုင်းချိန် · စက္ကန့် · ၆၀ = ၁ မိနစ်</label>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-set-group-ai-cooldown" data-i18n="settings_group_ai_cooldown">အုပ်စု AI စောင့်ဆိုင်းချိန် · စက္ကန့် · ၆၀ = ၁ မိနစ်</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 60</span>
+                                            </div>
                                             <input type="number" id="adm-set-group-ai-cooldown" class="studio-input" min="0" max="86400" step="10" inputmode="numeric">
-                                            <p class="text-xs text-muted" data-i18n="settings_group_ai_cooldown_hint">အသုံးပြုသူ တစ်ဦးချင်း AI အဖြေ နှစ်ခုကြား စောင့်ရမည့် အချိန် · 0 = စောင့်စရာ မလို</p>
+                                            <p class="adm-set-hint text-xs text-muted" data-i18n="settings_group_ai_cooldown_hint">အသုံးပြုသူ တစ်ဦးချင်း AI အဖြေ နှစ်ခုကြား စောင့်ရမည့် အချိန် · 0 = စောင့်စရာ မလို</p>
                                         </div>
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-set-group-ai-hourly" data-i18n="settings_group_ai_hourly_budget">အုပ်စု AI နာရီအလိုက် အကြိမ်ရေ</label>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-set-group-ai-hourly" data-i18n="settings_group_ai_hourly_budget">အုပ်စု AI နာရီအလိုက် အကြိမ်ရေ</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 40</span>
+                                            </div>
                                             <input type="number" id="adm-set-group-ai-hourly" class="studio-input" min="1" max="100000" step="1" inputmode="numeric">
-                                            <p class="text-xs text-muted" data-i18n="settings_group_ai_hourly_budget_hint">တစ်နာရီအတွင်း AI ဖြေဆိုနိုင်သော အများဆုံး အကြိမ်ရေ</p>
+                                            <p class="adm-set-hint text-xs text-muted" data-i18n="settings_group_ai_hourly_budget_hint">တစ်နာရီအတွင်း AI ဖြေဆိုနိုင်သော အများဆုံး အကြိမ်ရေ</p>
                                         </div>
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-set-group-ai-daily" data-i18n="settings_group_ai_daily_budget">အုပ်စု AI နေ့အလိုက် အကြိမ်ရေ</label>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-set-group-ai-daily" data-i18n="settings_group_ai_daily_budget">အုပ်စု AI နေ့အလိုက် အကြိမ်ရေ</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 300</span>
+                                            </div>
                                             <input type="number" id="adm-set-group-ai-daily" class="studio-input" min="1" max="100000" step="1" inputmode="numeric">
-                                            <p class="text-xs text-muted" data-i18n="settings_group_ai_daily_budget_hint">တစ်နေ့အတွင်း AI ဖြေဆိုနိုင်သော အများဆုံး အကြိမ်ရေ</p>
+                                            <p class="adm-set-hint text-xs text-muted" data-i18n="settings_group_ai_daily_budget_hint">တစ်နေ့အတွင်း AI ဖြေဆိုနိုင်သော အများဆုံး အကြိမ်ရေ</p>
                                         </div>
                                         <hr class="border-glass my-2">
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-set-private-ai-cooldown" data-i18n="settings_private_ai_cooldown">တစ်ဦးချင်း AI စောင့်ဆိုင်းချိန် · စက္ကန့် · ၆၀ = ၁ မိနစ်</label>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-set-private-ai-cooldown" data-i18n="settings_private_ai_cooldown">တစ်ဦးချင်း AI စောင့်ဆိုင်းချိန် · စက္ကန့် · ၆၀ = ၁ မိနစ်</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 60</span>
+                                            </div>
                                             <input type="number" id="adm-set-private-ai-cooldown" class="studio-input" min="0" max="86400" step="10" inputmode="numeric">
-                                            <p class="text-xs text-muted" data-i18n="settings_private_ai_cooldown_hint">အသုံးပြုသူ တစ်ဦးချင်း AI အဖြေ နှစ်ခုကြား စောင့်ရမည့် အချိန် · 0 = စောင့်စရာ မလို</p>
+                                            <p class="adm-set-hint text-xs text-muted" data-i18n="settings_private_ai_cooldown_hint">အသုံးပြုသူ တစ်ဦးချင်း AI အဖြေ နှစ်ခုကြား စောင့်ရမည့် အချိန် · 0 = စောင့်စရာ မလို</p>
                                         </div>
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-set-private-ai-hourly" data-i18n="settings_private_ai_hourly_budget">တစ်ဦးချင်း AI နာရီအလိုက် အကြိမ်ရေ</label>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-set-private-ai-hourly" data-i18n="settings_private_ai_hourly_budget">တစ်ဦးချင်း AI နာရီအလိုက် အကြိမ်ရေ</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 40</span>
+                                            </div>
                                             <input type="number" id="adm-set-private-ai-hourly" class="studio-input" min="1" max="100000" step="1" inputmode="numeric">
-                                            <p class="text-xs text-muted" data-i18n="settings_private_ai_hourly_budget_hint">တစ်နာရီအတွင်း AI ဖြေဆိုနိုင်သော အများဆုံး အကြိမ်ရေ</p>
+                                            <p class="adm-set-hint text-xs text-muted" data-i18n="settings_private_ai_hourly_budget_hint">တစ်နာရီအတွင်း AI ဖြေဆိုနိုင်သော အများဆုံး အကြိမ်ရေ</p>
                                         </div>
-                                        <div class="admp-field">
-                                            <label class="input-label" for="adm-set-private-ai-daily" data-i18n="settings_private_ai_daily_budget">တစ်ဦးချင်း AI နေ့အလိုက် အကြိမ်ရေ</label>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="adm-set-private-ai-daily" data-i18n="settings_private_ai_daily_budget">တစ်ဦးချင်း AI နေ့အလိုက် အကြိမ်ရေ</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 300</span>
+                                            </div>
                                             <input type="number" id="adm-set-private-ai-daily" class="studio-input" min="1" max="100000" step="1" inputmode="numeric">
-                                            <p class="text-xs text-muted" data-i18n="settings_private_ai_daily_budget_hint">တစ်နေ့အတွင်း AI ဖြေဆိုနိုင်သော အများဆုံး အကြိမ်ရေ</p>
+                                            <p class="adm-set-hint text-xs text-muted" data-i18n="settings_private_ai_daily_budget_hint">တစ်နေ့အတွင်း AI ဖြေဆိုနိုင်သော အများဆုံး အကြိမ်ရေ</p>
                                         </div>
                                     </div>
                                 </details>
@@ -3427,7 +3372,7 @@
                                         <span class="slider round"></span>
                                     </label>
                                 </div>
-                                <p class="text-xs text-muted" data-i18n="settings_private_ai_hint">တစ်ဦးချင်း စာပို့သူများ၏ မေးခွန်းများကို AI က ဖြေပေးပြီး ငွေကြေး/အကောင့် ကိစ္စများကို စီမံသူထံ လွှဲပေးမည်</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_private_ai_hint">တစ်ဦးချင်း စာပို့သူများ၏ မေးခွန်းများကို AI က ဖြေပေးပြီး ငွေကြေး/အကောင့် ကိစ္စများကို စီမံသူထံ လွှဲပေးမည်</p>
                             </div>
                         </div>
                     </details>
@@ -3439,67 +3384,100 @@
                             <span class="adm-acc-meta"><span class="adm-acc-pill" data-i18n="adm_set_pill_quotas">ကန့်သတ်ချက် · အမှတ်အသား</span><span class="adm-acc-chev" aria-hidden="true">▾</span></span>
                         </summary>
                         <div class="adm-acc-body admin-settings-form admp-stack">
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-char-limit-free" data-i18n="settings_char_limit_free">အခမဲ့ စာလုံးရေ ကန့်သတ်ချက်</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-char-limit-free" data-i18n="settings_char_limit_free">အခမဲ့ စာလုံးရေ ကန့်သတ်ချက်</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 3000</span>
+                                </div>
                                 <input type="number" id="adm-set-char-limit-free" class="studio-input" min="100" max="50000" step="50" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_char_limit_free_hint">အခမဲ့ အသုံးပြုသူများ တစ်ကြိမ်လျှင် ထုတ်လုပ်နိုင်သော စာလုံးရေ အများဆုံး</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_char_limit_free_hint">အခမဲ့ အသုံးပြုသူများ တစ်ကြိမ်လျှင် ထုတ်လုပ်နိုင်သော စာလုံးရေ အများဆုံး</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-char-limit-purchased" data-i18n="settings_char_limit_purchased">VIP စာလုံးရေ ကန့်သတ်ချက်</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-char-limit-purchased" data-i18n="settings_char_limit_purchased">VIP စာလုံးရေ ကန့်သတ်ချက်</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 15000</span>
+                                </div>
                                 <input type="number" id="adm-set-char-limit-purchased" class="studio-input" min="100" max="50000" step="50" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_char_limit_purchased_hint">ဝယ်ယူထားသော အသုံးပြုသူများ တစ်ကြိမ်လျှင် ထုတ်လုပ်နိုင်သော စာလုံးရေ အများဆုံး</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_char_limit_purchased_hint">ဝယ်ယူထားသော အသုံးပြုသူများ တစ်ကြိမ်လျှင် ထုတ်လုပ်နိုင်သော စာလုံးရေ အများဆုံး</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-free-allowance" data-i18n="settings_free_allowance">အခမဲ့ နေ့စဉ် အသံချိန် · စက္ကန့် · ၁၈၀ = ၃ မိနစ်</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-free-allowance" data-i18n="settings_free_allowance">အခမဲ့ နေ့စဉ် အသံချိန် · စက္ကန့် · ၁၈၀ = ၃ မိနစ်</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 180</span>
+                                </div>
                                 <input type="number" id="adm-set-free-allowance" class="studio-input" min="0" max="86400" step="60" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_free_allowance_hint">အခမဲ့ အသုံးပြုသူများ တစ်နေ့လျှင် ရသော အသံ ထုတ်လုပ်ချိန် — မပေါင်းပါ · စက္ကန့်</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_free_allowance_hint">အခမဲ့ အသုံးပြုသူများ တစ်နေ့လျှင် ရသော အသံ ထုတ်လုပ်ချိန် — မပေါင်းပါ · စက္ကန့်</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-free-gemini-taste" data-i18n="settings_free_gemini_taste_minutes">အခမဲ့ Gemini စမ်းသုံးခွင့် · မိနစ်/နေ့</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-free-gemini-taste" data-i18n="settings_free_gemini_taste_minutes">အခမဲ့ Gemini စမ်းသုံးခွင့် · မိနစ်/နေ့</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 2</span>
+                                </div>
                                 <input type="number" id="adm-set-free-gemini-taste" class="studio-input" min="0" max="1440" step="1" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_free_gemini_taste_minutes_hint">အခမဲ့ အကောင့် တစ်ခု Gemini စနစ်ကို တစ်နေ့ စမ်းသုံးနိုင်သော မိနစ် · ကိုယ်ပိုင် API သော့ ရှိသူများ မပါ</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_free_gemini_taste_minutes_hint">အခမဲ့ အကောင့် တစ်ခု Gemini စနစ်ကို တစ်နေ့ စမ်းသုံးနိုင်သော မိနစ် · ကိုယ်ပိုင် API သော့ ရှိသူများ မပါ</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-paid-gemini-taste" data-i18n="settings_paid_gemini_taste_minutes">VIP Gemini စမ်းသုံးခွင့် · မိနစ်/နေ့</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-paid-gemini-taste" data-i18n="settings_paid_gemini_taste_minutes">VIP Gemini စမ်းသုံးခွင့် · မိနစ်/နေ့</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 10</span>
+                                </div>
                                 <input type="number" id="adm-set-paid-gemini-taste" class="studio-input" min="0" max="1440" step="1" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_paid_gemini_taste_minutes_hint">VIP အကောင့် တစ်ခု Gemini စနစ်ကို တစ်နေ့ စမ်းသုံးနိုင်သော မိနစ် · ကိုယ်ပိုင် API သော့ ရှိသူများ မပါ</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_paid_gemini_taste_minutes_hint">VIP အကောင့် တစ်ခု Gemini စနစ်ကို တစ်နေ့ စမ်းသုံးနိုင်သော မိနစ် · ကိုယ်ပိုင် API သော့ ရှိသူများ မပါ</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-free-gemini-budget" data-i18n="settings_free_gemini_budget_requests">အခမဲ့ Gemini နေ့စဉ် အကြိမ်ရေ</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-free-gemini-budget" data-i18n="settings_free_gemini_budget_requests">အခမဲ့ Gemini နေ့စဉ် အကြိမ်ရေ</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 100</span>
+                                </div>
                                 <input type="number" id="adm-set-free-gemini-budget" class="studio-input" min="0" max="100000" step="10" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_free_gemini_budget_requests_hint">အခမဲ့ အကောင့် အားလုံးပေါင်း Gemini စနစ်ကို တစ်နေ့ တောင်းဆိုနိုင်သော အများဆုံး အကြိမ်ရေ</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_free_gemini_budget_requests_hint">အခမဲ့ အကောင့် အားလုံးပေါင်း Gemini စနစ်ကို တစ်နေ့ တောင်းဆိုနိုင်သော အများဆုံး အကြိမ်ရေ</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-recap-free-max" data-i18n="settings_recap_free_max">အခမဲ့ ဗီဒီယို အရှည်ဆုံး · စက္ကန့် · ၁၂၀ = ၂ မိနစ်</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-recap-free-max" data-i18n="settings_recap_free_max">အခမဲ့ ဗီဒီယို အရှည်ဆုံး · စက္ကန့် · ၁၂၀ = ၂ မိနစ်</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 120</span>
+                                </div>
                                 <input type="number" id="adm-set-recap-free-max" class="studio-input" min="30" max="1800" step="30" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_recap_free_max_hint">အခမဲ့ အသုံးပြုသူများ ဖန်တီးနိုင်သော ဗီဒီယို အရှည် အများဆုံး · စက္ကန့်</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_recap_free_max_hint">အခမဲ့ အသုံးပြုသူများ ဖန်တီးနိုင်သော ဗီဒီယို အရှည် အများဆုံး · စက္ကန့်</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-recap-max" data-i18n="settings_recap_max">VIP ဗီဒီယို အရှည်ဆုံး · စက္ကန့် · ၆၀၀ = ၁၀ မိနစ်</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-recap-max" data-i18n="settings_recap_max">VIP ဗီဒီယို အရှည်ဆုံး · စက္ကန့် · ၆၀၀ = ၁၀ မိနစ်</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 600</span>
+                                </div>
                                 <input type="number" id="adm-set-recap-max" class="studio-input vcp-input" min="60" max="3600" step="30" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_recap_max_hint">ဝယ်ယူထားသော အသုံးပြုသူများ ဖန်တီးနိုင်သော ဗီဒီယို အရှည် အများဆုံး · စက္ကန့်</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_recap_max_hint">ဝယ်ယူထားသော အသုံးပြုသူများ ဖန်တီးနိုင်သော ဗီဒီယို အရှည် အများဆုံး · စက္ကန့်</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-tts-daily-free" data-i18n="settings_tts_daily_free">AI အသံ နေ့စဉ် အခမဲ့ ကန့်သတ်ချက် · မိနစ်/နေ့</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-tts-daily-free" data-i18n="settings_tts_daily_free">AI အသံ နေ့စဉ် အခမဲ့ ကန့်သတ်ချက် · မိနစ်/နေ့</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 15</span>
+                                </div>
                                 <input type="number" id="adm-set-tts-daily-free" class="studio-input vcp-input" min="0" max="1440" step="1" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_tts_daily_free_hint">အခမဲ့ အသုံးပြုသူ တစ်နေ့ AI အသံ သုံးနိုင်သော မိနစ် · 0 = အကန့်အသတ် မရှိ</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_tts_daily_free_hint">အခမဲ့ အသုံးပြုသူ တစ်နေ့ AI အသံ သုံးနိုင်သော မိနစ် · 0 = အကန့်အသတ် မရှိ</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-tts-daily-paid" data-i18n="settings_tts_daily_paid">AI အသံ နေ့စဉ် VIP ကန့်သတ်ချက် · မိနစ်/နေ့</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-tts-daily-paid" data-i18n="settings_tts_daily_paid">AI အသံ နေ့စဉ် VIP ကန့်သတ်ချက် · မိနစ်/နေ့</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 60</span>
+                                </div>
                                 <input type="number" id="adm-set-tts-daily-paid" class="studio-input vcp-input" min="0" max="1440" step="1" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_tts_daily_paid_hint">ဝယ်ယူထားသူ တစ်နေ့ AI အသံ သုံးနိုင်သော မိနစ် · 0 = အကန့်အသတ် မရှိ</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_tts_daily_paid_hint">ဝယ်ယူထားသူ တစ်နေ့ AI အသံ သုံးနိုင်သော မိနစ် · 0 = အကန့်အသတ် မရှိ</p>
                             </div>
-                            <div class="admp-field">
-                                <label class="input-label" for="adm-set-voxcpm-timeout" data-i18n="settings_voxcpm_timeout">VoxCPM စောင့်ဆိုင်းချိန် · စက္ကန့် · ၆၀ = ၁ မိနစ်</label>
+                            <div class="admp-field adm-set-row">
+                                <div class="adm-set-head">
+                                    <label class="input-label" for="adm-set-voxcpm-timeout" data-i18n="settings_voxcpm_timeout">VoxCPM စောင့်ဆိုင်းချိန် · စက္ကန့် · ၆၀ = ၁ မိနစ်</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 60</span>
+                                </div>
                                 <input type="number" id="adm-set-voxcpm-timeout" class="studio-input vcp-input" min="10" max="600" step="5" inputmode="numeric">
-                                <p class="text-xs text-muted" data-i18n="settings_voxcpm_timeout_hint">VoxCPM တစ်ကြိမ် စောင့်ဆိုင်းချိန် အများဆုံး · 10–600 စက္ကန့်</p>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="settings_voxcpm_timeout_hint">VoxCPM တစ်ကြိမ် စောင့်ဆိုင်းချိန် အများဆုံး · 10–600 စက္ကန့်</p>
                             </div>
 
                             <hr class="border-glass my-2">
 
                             <div id="adm-watermark-card" class="admp-stack">
                                 <div class="card-label" data-i18n="adm_wm_title">🏷️ အမှတ်အသား ထိန်းချုပ်မှု</div>
-                                <p class="text-muted text-xs" data-i18n="adm_wm_note">အခမဲ့ နှင့် VIP အကောင့်များအတွက် ဗီဒီယို အမှတ်အသားကို ထိန်းချုပ်ပါသည်။ မူလ — အခမဲ့ ဖွင့် · VIP ပိတ် · စောင်းတန်း 20% 16%။</p>
+                                <p class="adm-set-hint text-muted text-xs" data-i18n="adm_wm_note">အခမဲ့ နှင့် VIP အကောင့်များအတွက် ဗီဒီယို အမှတ်အသားကို ထိန်းချုပ်ပါသည်။ မူလ — အခမဲ့ ဖွင့် · VIP ပိတ် · စောင်းတန်း 20% 16%။</p>
                                 <div class="admp-toggle-row">
                                     <label class="input-label" for="adm-wm-free-enabled" data-i18n="adm_wm_free_enabled">အခမဲ့ အကောင့်များတွင် အမှတ်အသား ထည့်မည်</label>
                                     <label class="switch-luxury">
@@ -3514,17 +3492,23 @@
                                         <span class="slider round"></span>
                                     </label>
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label" for="adm-wm-style" data-i18n="adm_wm_style_label">အမှတ်အသား ပုံစံ</label>
-                                    <select id="adm-wm-style" class="studio-input vcp-input mt-1">
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-wm-style" data-i18n="adm_wm_style_label">အမှတ်အသား ပုံစံ</label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> tiled</span>
+                                    </div>
+                                    <select id="adm-wm-style" class="studio-input vcp-input">
                                         <option value="tiled" data-i18n="adm_wm_style_tiled">စောင်းတန်း · @voiceclonepro_bot</option>
                                         <option value="logo" data-i18n="adm_wm_style_logo">တံဆိပ်ပုံ</option>
                                         <option value="text" data-i18n="adm_wm_style_text">စာသား အမှတ်အသား</option>
                                     </select>
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label" for="adm-wm-position" data-i18n="adm_wm_position_label">တည်နေရာ · တံဆိပ်နှင့် စာသား</label>
-                                    <select id="adm-wm-position" class="studio-input vcp-input mt-1">
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-wm-position" data-i18n="adm_wm_position_label">တည်နေရာ · တံဆိပ်နှင့် စာသား</label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> bottom-right</span>
+                                    </div>
+                                    <select id="adm-wm-position" class="studio-input vcp-input">
                                         <option value="bottom-right" data-i18n="adm_wm_pos_br">ညာဘက်အောက်</option>
                                         <option value="bottom-left" data-i18n="adm_wm_pos_bl">ဘယ်ဘက်အောက်</option>
                                         <option value="top-right" data-i18n="adm_wm_pos_tr">ညာဘက်အပေါ်</option>
@@ -3532,58 +3516,206 @@
                                         <option value="centre" data-i18n="adm_wm_pos_centre">အလယ်</option>
                                     </select>
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label" for="adm-wm-opacity"><span data-i18n="adm_wm_opacity_label">အကြည်နှုန်း · %</span>: <strong id="adm-wm-opacity-val">20%</strong></label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-wm-opacity"><span data-i18n="adm_wm_opacity_label">အကြည်နှုန်း · %</span>: <strong id="adm-wm-opacity-val">20%</strong></label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 20%</span>
+                                    </div>
                                     <input type="range" id="adm-wm-opacity" class="studio-slider mt-1" min="20" max="100" step="1" value="20" oninput="const el=document.getElementById('adm-wm-opacity-val');if(el)el.textContent=this.value+'%';">
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label" for="adm-wm-size"><span data-i18n="adm_wm_size_label">အရွယ်အစား · % ဘောင်အကျယ်</span>: <strong id="adm-wm-size-val">16%</strong></label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-wm-size"><span data-i18n="adm_wm_size_label">အရွယ်အစား · % ဘောင်အကျယ်</span>: <strong id="adm-wm-size-val">16%</strong></label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 16%</span>
+                                    </div>
                                     <input type="range" id="adm-wm-size" class="studio-slider mt-1" min="5" max="40" step="1" value="16" oninput="const el=document.getElementById('adm-wm-size-val');if(el)el.textContent=this.value+'%';">
                                 </div>
                             </div>
                         </div>
                     </details>
 
-                    <!-- 6. လမ်းညွှန် ဗီဒီယိုများ -->
+                    <!-- 6. အမြန် GPU နှင့် အခမဲ့ အရန်တန်းစီ -->
+                    <details class="card glass vcp-card adm-accordion mt-3" id="adm-acc-gpu" ontoggle="if(this.open&&typeof loadAdminGpuStatus==='function')loadAdminGpuStatus(false)">
+                        <summary class="adm-acc-head">
+                            <span class="adm-acc-title" data-i18n="adm_set_grp_gpu">⚡ အမြန် GPU နှင့် အခမဲ့ အရန်တန်းစီ</span>
+                            <span class="adm-acc-meta"><span class="adm-acc-pill" data-i18n="adm_set_pill_gpu">လမ်းကြောင်း · အရန်တန်းစီ</span><span class="adm-acc-chev" aria-hidden="true">▾</span></span>
+                        </summary>
+                        <div class="adm-acc-body admin-settings-form admp-stack">
+                            <div class="adm-section-subhead">
+                                <span class="font-semibold" data-i18n="adm_gpu_route_cfg_title">⚡ အခပေး အသံပွား GPU လမ်းကြောင်း</span>
+                            </div>
+                            <div class="admp-stack" id="adm-gpu-controls-stack">
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-gpu-mode-sel" data-i18n="adm_gpu_mode_lbl">လမ်းကြောင်း ရွေးချယ်မှု</label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> <span data-i18n="adm_gpu_mode_off">ပိတ်ထားမည်</span></span>
+                                    </div>
+                                    <select id="adm-gpu-mode-sel" class="studio-input">
+                                        <option value="off" data-i18n="adm_gpu_mode_off">ပိတ်ထားမည်</option>
+                                        <option value="admin" data-i18n="adm_gpu_mode_admin">ပိုင်ရှင် စမ်းသပ်မှုသာ</option>
+                                        <option value="canary" data-i18n="adm_gpu_mode_canary">စမ်းသပ် အသုံးပြုသူများသာ</option>
+                                        <option value="paid" data-i18n="adm_gpu_mode_paid">ဝယ်ယူထားသူ အားလုံး</option>
+                                    </select>
+                                </div>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-gpu-account-sel" data-i18n="adm_gpu_account_lbl">အသုံးပြုမည့် အကောင့်</label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> <span data-i18n="adm_gpu_acc_primary">ပင်မ အကောင့်</span></span>
+                                    </div>
+                                    <select id="adm-gpu-account-sel" class="studio-input">
+                                        <option value="primary" data-i18n="adm_gpu_acc_primary">ပင်မ အကောင့်</option>
+                                        <option value="reserve" data-i18n="adm_gpu_acc_reserve">အရန် အကောင့်</option>
+                                    </select>
+                                </div>
+                                <button type="button" class="btn-primary full-width" id="btn-adm-gpu-save" onclick="saveAdminGpuQuickSettings(this)" data-i18n="adm_gpu_save_btn">💾 လမ်းကြောင်း ဆက်တင် သိမ်းမည်</button>
+                            </div>
+
+                            <hr class="border-glass my-2">
+
+                            <div class="adm-section-subhead">
+                                <span class="font-semibold" data-i18n="adm_fg_cfg_title">♻️ အခမဲ့ အရန်တန်းစီ ထိန်းချုပ်မှု</span>
+                            </div>
+                            <div class="admp-stack" id="adm-fg-controls-stack">
+                                <div class="admp-toggle-row adm-fg-master-row">
+                                    <label class="input-label" for="adm-fg-enabled-toggle" data-i18n="adm_fg_master_lbl">အခမဲ့ အရန်တန်းစီ ဖွင့်/ပိတ်</label>
+                                    <label class="switch-luxury">
+                                        <input type="checkbox" id="adm-fg-enabled-toggle">
+                                        <span class="slider round"></span>
+                                    </label>
+                                </div>
+                                <p class="adm-set-hint adm-fg-param-hint" data-i18n="adm_fg_master_hint">အခမဲ့ အသံပွား ကျပ်နေချိန် အရန်လမ်းကြောင်းသို့ စုပေါင်းလွှတ်ပေးမည် · မူလ ပိတ်</p>
+
+                                <div class="adm-fg-actions-row">
+                                    <button type="button" class="btn secondary-btn adm-fg-action-btn" id="btn-adm-fg-flush" onclick="flushAdminFreeGpuQueue(this)" data-i18n="adm_fg_flush_btn">⚡ ယခုချက်ချင်း လွှတ်မည်</button>
+                                    <button type="button" class="btn secondary-btn adm-fg-action-btn" id="btn-adm-fg-pause" onclick="toggleAdminFreeGpuPause(this)" data-i18n="adm_fg_pause_btn">⏸️ တန်းစီ ခေတ္တရပ်မည်</button>
+                                </div>
+
+                                <details id="adm-fg-params-fold" class="adm-accordion adm-sub-fold mt-1">
+                                    <summary class="adm-fold-sum">
+                                        <span data-i18n="adm_fg_params_title">⚙️ စည်းကမ်းနှင့် ကန့်သတ်ချက်များ</span>
+                                        <span class="adm-acc-chev" aria-hidden="true">▾</span>
+                                    </summary>
+                                    <div class="admp-stack mt-2" id="adm-fg-params-body">
+                                        <div class="admp-field adm-set-row adm-fg-param">
+                                            <div class="adm-set-head adm-fg-param-head">
+                                                <label class="input-label" for="adm-fg-budget" data-i18n="adm_fg_p_budget_lbl">နေ့စဉ် ဘတ်ဂျက် · USD</label>
+                                                <span class="adm-def-badge adm-fg-def-badge" id="adm-fg-budget-def">$0.50</span>
+                                            </div>
+                                            <input type="number" id="adm-fg-budget" class="studio-input" min="0" max="100" step="0.05" value="0.50">
+                                            <p class="adm-set-hint adm-fg-param-hint" data-i18n="adm_fg_p_budget_hint">တစ်နေ့လျှင် အခမဲ့ အရန်တန်းစီအတွက် အများဆုံး သုံးစွဲမည့် ပမာဏ</p>
+                                        </div>
+                                        <div class="admp-field adm-set-row adm-fg-param">
+                                            <div class="adm-set-head adm-fg-param-head">
+                                                <label class="input-label" for="adm-fg-max-batches" data-i18n="adm_fg_p_batches_lbl">နေ့စဉ် အများဆုံး အသုတ်ရေ</label>
+                                                <span class="adm-def-badge adm-fg-def-badge" id="adm-fg-max-batches-def">6</span>
+                                            </div>
+                                            <input type="number" id="adm-fg-max-batches" class="studio-input" min="0" max="100" step="1" value="6">
+                                            <p class="adm-set-hint adm-fg-param-hint" data-i18n="adm_fg_p_batches_hint">တစ်နေ့လျှင် အများဆုံး စတင်ခွင့်ပြုမည့် အသုတ် အရေအတွက်</p>
+                                        </div>
+                                        <div class="admp-field adm-set-row adm-fg-param">
+                                            <div class="adm-set-head adm-fg-param-head">
+                                                <label class="input-label" for="adm-fg-batch-size" data-i18n="adm_fg_p_batch_size_lbl">တစ်သုတ် အလုပ်ရေ</label>
+                                                <span class="adm-def-badge adm-fg-def-badge" id="adm-fg-batch-size-def">10</span>
+                                            </div>
+                                            <input type="number" id="adm-fg-batch-size" class="studio-input" min="1" max="50" step="1" value="10">
+                                            <p class="adm-set-hint adm-fg-param-hint" data-i18n="adm_fg_p_batch_size_hint">တန်းစီထဲ ဤအရေအတွက် ပြည့်သည်နှင့် ချက်ချင်း စတင်မည်</p>
+                                        </div>
+                                        <div class="admp-field adm-set-row adm-fg-param">
+                                            <div class="adm-set-head adm-fg-param-head">
+                                                <label class="input-label" for="adm-fg-backstop-wait" data-i18n="adm_fg_p_backstop_wait_lbl">အကြာဆုံး စောင့်ချိန် · စက္ကန့်</label>
+                                                <span class="adm-def-badge adm-fg-def-badge" id="adm-fg-backstop-wait-def">7200</span>
+                                            </div>
+                                            <input type="number" id="adm-fg-backstop-wait" class="studio-input" min="0" max="86400" step="60" value="7200">
+                                            <p class="adm-set-hint adm-fg-param-hint" data-i18n="adm_fg_p_backstop_wait_hint">အစောဆုံးအလုပ် ဤစက္ကန့်ကျော်လျှင် အနည်းဆုံးအရေအတွက်ဖြင့် လွှတ်မည် · 7200s = ၂ နာရီ</p>
+                                        </div>
+                                        <div class="admp-field adm-set-row adm-fg-param">
+                                            <div class="adm-set-head adm-fg-param-head">
+                                                <label class="input-label" for="adm-fg-backstop-min" data-i18n="adm_fg_p_backstop_min_lbl">Backstop အနည်းဆုံး အလုပ်ရေ</label>
+                                                <span class="adm-def-badge adm-fg-def-badge" id="adm-fg-backstop-min-def">5</span>
+                                            </div>
+                                            <input type="number" id="adm-fg-backstop-min" class="studio-input" min="1" max="50" step="1" value="5">
+                                            <p class="adm-set-hint adm-fg-param-hint" data-i18n="adm_fg_p_backstop_min_hint">စောင့်ချိန်ပြည့်ချိန် လွှတ်ရန် အနည်းဆုံး အလုပ်ရေ · လျော့ပါက ဆက်စောင့်မည်</p>
+                                        </div>
+                                        <div class="admp-field adm-set-row adm-fg-param">
+                                            <div class="adm-set-head adm-fg-param-head">
+                                                <label class="input-label" for="adm-fg-min-balance" data-i18n="adm_fg_p_floor_lbl">အနည်းဆုံး လက်ကျန်ကြမ်းခင်း · USD</label>
+                                                <span class="adm-def-badge adm-fg-def-badge" id="adm-fg-min-balance-def">$3.00</span>
+                                            </div>
+                                            <input type="number" id="adm-fg-min-balance" class="studio-input" min="0" max="500" step="0.50" value="3.00">
+                                            <p class="adm-set-hint adm-fg-param-hint" data-i18n="adm_fg_p_floor_hint">လက်ကျန်ငွေ ဤပမာဏအောက် ရောက်လျှင် အခပေးအတွက် ချန်ထားပြီး ရပ်ထားမည်</p>
+                                        </div>
+                                        <div class="admp-field adm-set-row adm-fg-param">
+                                            <div class="adm-set-head adm-fg-param-head">
+                                                <label class="input-label" for="adm-fg-per-user" data-i18n="adm_fg_p_per_user_lbl">တစ်ဦး တစ်နေ့ ကန့်သတ်ချက်</label>
+                                                <span class="adm-def-badge adm-fg-def-badge" id="adm-fg-per-user-def">1</span>
+                                            </div>
+                                            <input type="number" id="adm-fg-per-user" class="studio-input" min="0" max="20" step="1" value="1">
+                                            <p class="adm-set-hint adm-fg-param-hint" data-i18n="adm_fg_p_per_user_hint">အခမဲ့ အသုံးပြုသူ တစ်ဦးလျှင် တစ်နေ့ အရန်တန်းစီ သုံးခွင့် အကြိမ်ရေ</p>
+                                        </div>
+                                        <div class="admp-field adm-set-row adm-fg-param">
+                                            <div class="adm-set-head adm-fg-param-head">
+                                                <label class="input-label" for="adm-fg-promote-resumes" data-i18n="adm_fg_p_resumes_lbl">အရန်ပြောင်းမည့် စောင့်ကြိမ်</label>
+                                                <span class="adm-def-badge adm-fg-def-badge" id="adm-fg-promote-resumes-def">6</span>
+                                            </div>
+                                            <input type="number" id="adm-fg-promote-resumes" class="studio-input" min="1" max="6" step="1" value="6">
+                                            <p class="adm-set-hint adm-fg-param-hint" data-i18n="adm_fg_p_resumes_hint">ပုံမှန်တန်းစီတွင် အကြိမ်ပြည့်ပြီးနောက် အရန်တန်းစီ ပြောင်းမည် · 1–6 ကြိမ်</p>
+                                        </div>
+                                    </div>
+                                </details>
+
+                                <button type="button" class="btn-primary full-width" id="btn-adm-fg-save" onclick="saveAdminFreeGpuSettings(this)" data-i18n="adm_fg_save_btn">💾 အရန်တန်းစီ ဆက်တင် သိမ်းမည်</button>
+                            </div>
+                        </div>
+                    </details>
+
+                    <!-- 7. လမ်းညွှန် ဗီဒီယိုများ -->
                     <details class="card glass vcp-card adm-accordion mt-3" id="adm-acc-tutorials">
                         <summary class="adm-acc-head">
                             <span class="adm-acc-title" data-i18n="adm_tutorials_title">📚 လမ်းညွှန် ဗီဒီယိုများ</span>
                             <span class="adm-acc-meta"><span class="badge-mini-gold" data-i18n="adm_tut_all_10">၁၀ ခုလုံး</span><span class="adm-acc-chev" aria-hidden="true">▾</span></span>
                         </summary>
-                        <div class="adm-acc-body admp-stack">
+                        <div class="adm-acc-body admin-settings-form admp-stack">
                             <div class="admin-tut-box glass-inset admp-stack">
                                 <div class="admp-toggle-row">
-                                    <label class="tut-box-title" for="adm-tut-voice-enabled" data-i18n="adm_tut_grp_voice">🎙️ အသံပွား လမ်းညွှန်</label>
+                                    <label class="input-label tut-box-title" for="adm-tut-voice-enabled" data-i18n="adm_tut_grp_voice">🎙️ အသံပွား လမ်းညွှန်</label>
                                     <label class="switch-luxury">
                                         <input type="checkbox" id="adm-tut-voice-enabled" checked>
                                         <span class="slider round"></span>
                                     </label>
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-voice-title" data-i18n="adm_tut_field_label">ခေါင်းစဉ်</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-voice-title" data-i18n="adm_tut_field_label">ခေါင်းစဉ်</label>
+                                    </div>
                                     <input type="text" id="adm-tut-voice-title" class="studio-input" data-i18n-ph="tutorial_default_voice_title" placeholder="Voice Clone ပြုလုပ်နည်း လမ်းညွှန်">
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-voice-link" data-i18n="adm_tut_field_url">ဗီဒီယို လင့်ခ်</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-voice-link" data-i18n="adm_tut_field_url">ဗီဒီယို လင့်ခ်</label>
+                                    </div>
                                     <input type="text" id="adm-tut-voice-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/29">
                                 </div>
                             </div>
                             <div class="admin-tut-box glass-inset admp-stack">
                                 <div class="admp-toggle-row">
-                                    <label class="tut-box-title" for="adm-tut-recap-enabled" data-i18n="adm_tut_grp_recap">🎬 ဗီဒီယို လမ်းညွှန်</label>
+                                    <label class="input-label tut-box-title" for="adm-tut-recap-enabled" data-i18n="adm_tut_grp_recap">🎬 ဗီဒီယို လမ်းညွှန်</label>
                                     <label class="switch-luxury">
                                         <input type="checkbox" id="adm-tut-recap-enabled" checked>
                                         <span class="slider round"></span>
                                     </label>
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-recap-link" data-i18n="adm_tut_field_url">ဗီဒီယို လင့်ခ်</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-recap-link" data-i18n="adm_tut_field_url">ဗီဒီယို လင့်ခ်</label>
+                                    </div>
                                     <input type="text" id="adm-tut-recap-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/30">
                                 </div>
                             </div>
                             <div class="admin-tut-box glass-inset admp-stack">
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-set-tutorial-link" data-i18n="settings_tutorial_link">အရန် လမ်းညွှန် လင့်ခ်</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-set-tutorial-link" data-i18n="settings_tutorial_link">အရန် လမ်းညွှန် လင့်ခ်</label>
+                                    </div>
                                     <input type="text" id="adm-set-tutorial-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/28">
                                 </div>
                             </div>
@@ -3591,8 +3723,10 @@
                                 <div class="tut-box-header">
                                     <span class="tut-box-title" data-i18n="adm_tut_grp_demo">🎬 နမူနာ ဗီဒီယို</span>
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-recap-demo-asset" data-i18n="adm_recap_demo_asset_label">နမူနာ ဗီဒီယို လင့်ခ် သို့မဟုတ် Telegram ဖိုင်ကုဒ် · အလွတ် = ဖျောက်မည်</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-recap-demo-asset" data-i18n="adm_recap_demo_asset_label">နမူနာ ဗီဒီယို လင့်ခ် သို့မဟုတ် Telegram ဖိုင်ကုဒ် · အလွတ် = ဖျောက်မည်</label>
+                                    </div>
                                     <input type="text" id="adm-recap-demo-asset" class="studio-input" data-i18n-ph="adm_recap_demo_asset_ph" placeholder="Telegram ဖိုင်ကုဒ် သို့မဟုတ် https://…">
                                 </div>
                             </div>
@@ -3600,43 +3734,59 @@
                                 <div class="tut-box-header">
                                     <span class="tut-box-title" data-i18n="adm_tut_grp_other">🔗 အခြား လမ်းညွှန်လင့်ခ်များ</span>
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-index-link" data-i18n="adm_tut_lbl_index">📚 မာတိကာ ပို့စ်</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-index-link" data-i18n="adm_tut_lbl_index">📚 မာတိကာ ပို့စ်</label>
+                                    </div>
                                     <input type="text" id="adm-tut-index-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/38">
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-plans-link" data-i18n="adm_tut_lbl_plans">💎 ပက်ကေ့ချ်များ</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-plans-link" data-i18n="adm_tut_lbl_plans">💎 ပက်ကေ့ချ်များ</label>
+                                    </div>
                                     <input type="text" id="adm-tut-plans-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/31">
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-customvoice-link" data-i18n="adm_tut_lbl_customvoice">🎙️ ကိုယ်ပိုင်အသံ ပွားနည်း</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-customvoice-link" data-i18n="adm_tut_lbl_customvoice">🎙️ ကိုယ်ပိုင်အသံ ပွားနည်း</label>
+                                    </div>
                                     <input type="text" id="adm-tut-customvoice-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/32">
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-downloader-link" data-i18n="adm_tut_lbl_downloader">📥 ဗီဒီယို ဒေါင်းလုဒ်</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-downloader-link" data-i18n="adm_tut_lbl_downloader">📥 ဗီဒီယို ဒေါင်းလုဒ်</label>
+                                    </div>
                                     <input type="text" id="adm-tut-downloader-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/33">
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-scriptedit-link" data-i18n="adm_tut_lbl_scriptedit">📝 စာသား ပြင်ဆင်ခြင်း</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-scriptedit-link" data-i18n="adm_tut_lbl_scriptedit">📝 စာသား ပြင်ဆင်ခြင်း</label>
+                                    </div>
                                     <input type="text" id="adm-tut-scriptedit-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/34">
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-recapadvanced-link" data-i18n="adm_tut_lbl_recapadv">⚙️ အဆင့်မြင့် ဆက်တင်</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-recapadvanced-link" data-i18n="adm_tut_lbl_recapadv">⚙️ အဆင့်မြင့် ဆက်တင်</label>
+                                    </div>
                                     <input type="text" id="adm-tut-recapadvanced-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/35">
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-refer-link" data-i18n="adm_tut_lbl_refer">🎁 ဖိတ်ခေါ်ဆုရယူ</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-refer-link" data-i18n="adm_tut_lbl_refer">🎁 ဖိတ်ခေါ်ဆုရယူ</label>
+                                    </div>
                                     <input type="text" id="adm-tut-refer-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/36">
                                 </div>
-                                <div class="admp-field">
-                                    <label class="input-label text-xs" for="adm-tut-support-link" data-i18n="adm_tut_lbl_support">🛟 အကူအညီ</label>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-tut-support-link" data-i18n="adm_tut_lbl_support">🛟 အကူအညီ</label>
+                                    </div>
                                     <input type="text" id="adm-tut-support-link" class="studio-input" placeholder="https://t.me/VoiceClonePro/37">
                                 </div>
                             </div>
                         </div>
                     </details>
 
-                    <!-- 7. စနစ် စစ်ဆေးမှုနှင့် အဆင့်မြင့် ဆက်တင် -->
+                    <!-- 8. စနစ် စစ်ဆေးမှုနှင့် အဆင့်မြင့် ဆက်တင် -->
                     <details class="card glass vcp-card adm-accordion mt-3" id="adm-acc-diagnostics">
                         <summary class="adm-acc-head">
                             <span class="adm-acc-title" data-i18n="adm_set_diagnostics_title">🛠️ စနစ် စစ်ဆေးမှုနှင့် အဆင့်မြင့် ဆက်တင်</span>
@@ -3708,7 +3858,13 @@
                                 <div class="adm-diag-body admp-stack">
                                     <div id="admp-runtime-card" class="admp-stack">
                                         <div class="card-label" id="admp-rt-acc-title" data-i18n="adm_rt_title">⚡ စနစ် အခြေအနေ နှင့် ငွေလဲနှုန်း</div>
-                                        <div class="admp-field"><label class="input-label text-xs" for="admp-rt-fx" data-i18n="adm_rt_fx">ဒေါ်လာ / MMK ငွေလဲနှုန်း</label><input type="number" id="admp-rt-fx" class="studio-input text-xs" min="500" max="50000" step="50" value="4500"></div>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="admp-rt-fx" data-i18n="adm_rt_fx">ဒေါ်လာ / MMK ငွေလဲနှုန်း</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 4500</span>
+                                            </div>
+                                            <input type="number" id="admp-rt-fx" class="studio-input" min="500" max="50000" step="50" value="4500">
+                                        </div>
                                     </div>
 
                                     <details id="adm-dev-advanced-fold" class="adm-accordion adm-dev-fold mt-2">
@@ -3717,18 +3873,38 @@
                                             <span class="adm-acc-chev" aria-hidden="true">▾</span>
                                         </summary>
                                         <div class="admp-stack mt-2">
-                                            <p class="adm-dev-warn text-xs" data-i18n="adm_dev_fold_warn">⚠️ စနစ်အဆင့် ဆက်တင်များ ဖြစ်ပါသည် — မလိုအပ်ပါက မပြင်ပါနှင့်။</p>
-                                            <div class="admp-field"><label class="input-label text-xs" for="admp-rt-conc" data-i18n="adm_rt_conc">တစ်ပြိုင်နက် အလုပ် အရေအတွက် · ၁–၁၀</label><input type="number" id="admp-rt-conc" class="studio-input text-xs" min="1" max="10" value="1"></div>
-                                            <div class="admp-field"><label class="input-label text-xs" for="admp-rt-timeout" data-i18n="adm_rt_timeout">ရပ်တန့်နေသော အလုပ် စောင့်ချိန် · စက္ကန့် · ၂၇၀၀ = ၄၅ မိနစ်</label><input type="number" id="admp-rt-timeout" class="studio-input text-xs" min="60" max="86400" value="2700"></div>
-                                            <div class="admp-field"><label class="input-label text-xs" for="admp-rt-profile" data-i18n="adm_rt_profile">AI ညွှန်ကြားချက် ပုံစံ</label><select id="admp-rt-profile" class="studio-input text-xs"><option value="v2">v2</option><option value="v1">v1</option></select></div>
+                                            <p class="adm-dev-warn adm-set-hint text-xs" data-i18n="adm_dev_fold_warn">⚠️ စနစ်အဆင့် ဆက်တင်များ ဖြစ်ပါသည် — မလိုအပ်ပါက မပြင်ပါနှင့်။</p>
+                                            <div class="admp-field adm-set-row">
+                                                <div class="adm-set-head">
+                                                    <label class="input-label" for="admp-rt-conc" data-i18n="adm_rt_conc">တစ်ပြိုင်နက် အလုပ် အရေအတွက် · ၁–၁၀</label>
+                                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 1</span>
+                                                </div>
+                                                <input type="number" id="admp-rt-conc" class="studio-input" min="1" max="10" value="1">
+                                            </div>
+                                            <div class="admp-field adm-set-row">
+                                                <div class="adm-set-head">
+                                                    <label class="input-label" for="admp-rt-timeout" data-i18n="adm_rt_timeout">ရပ်တန့်နေသော အလုပ် စောင့်ချိန် · စက္ကန့် · ၂၇၀၀ = ၄၅ မိနစ်</label>
+                                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 2700</span>
+                                                </div>
+                                                <input type="number" id="admp-rt-timeout" class="studio-input" min="60" max="86400" value="2700">
+                                            </div>
+                                            <div class="admp-field adm-set-row">
+                                                <div class="adm-set-head">
+                                                    <label class="input-label" for="admp-rt-profile" data-i18n="adm_rt_profile">AI ညွှန်ကြားချက် ပုံစံ</label>
+                                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> v2</span>
+                                                </div>
+                                                <select id="admp-rt-profile" class="studio-input"><option value="v2">v2</option><option value="v1">v1</option></select>
+                                            </div>
 
                                             <hr class="border-glass my-2">
 
                                             <div id="adm-acc-gemini" class="admp-stack">
                                                 <div class="card-label" data-i18n="adm_gemini_title">🤖 Gemini မော်ဒယ် အစဉ်</div>
-                                                <p class="text-muted text-xs" data-i18n="adm_gemini_note">အဓိက မော်ဒယ်မှ စပြီး အဆင့်ဆင့် သုံးပါတယ်။ အခက်အခဲ ရှိပါက အရန် မော်ဒယ်သို့ အလိုအလျောက် ပြောင်းပါတယ်။</p>
-                                                <div class="admp-field">
-                                                    <label class="input-label text-xs" for="adm-gemini-primary" data-i18n="adm_gemini_primary">၁။ အဓိက မော်ဒယ်</label>
+                                                <p class="adm-set-hint text-muted text-xs" data-i18n="adm_gemini_note">အဓိက မော်ဒယ်မှ စပြီး အဆင့်ဆင့် သုံးပါတယ်။ အခက်အခဲ ရှိပါက အရန် မော်ဒယ်သို့ အလိုအလျောက် ပြောင်းပါတယ်။</p>
+                                                <div class="admp-field adm-set-row">
+                                                    <div class="adm-set-head">
+                                                        <label class="input-label" for="adm-gemini-primary" data-i18n="adm_gemini_primary">၁။ အဓိက မော်ဒယ်</label>
+                                                    </div>
                                                     <select id="adm-gemini-primary" class="studio-input" onchange="checkCustomModel('adm-gemini-primary')">
                                                         <option value="gemini-3.6-flash" data-i18n="adm_opt_gem_36_rec">gemini-3.6-flash · အကြံပြု</option>
                                                         <option value="gemini-3.5-flash">gemini-3.5-flash</option>
@@ -3738,8 +3914,10 @@
                                                     </select>
                                                     <input type="text" id="adm-gemini-primary-custom" class="studio-input mt-1 hidden" placeholder="gemini-3.6-flash">
                                                 </div>
-                                                <div class="admp-field">
-                                                    <label class="input-label text-xs" for="adm-gemini-fb1" data-i18n="adm_gemini_fb1">၂။ အရန် မော်ဒယ် ၁</label>
+                                                <div class="admp-field adm-set-row">
+                                                    <div class="adm-set-head">
+                                                        <label class="input-label" for="adm-gemini-fb1" data-i18n="adm_gemini_fb1">၂။ အရန် မော်ဒယ် ၁</label>
+                                                    </div>
                                                     <select id="adm-gemini-fb1" class="studio-input" onchange="checkCustomModel('adm-gemini-fb1')">
                                                         <option value="gemini-3.5-flash">gemini-3.5-flash</option>
                                                         <option value="gemini-3.6-flash">gemini-3.6-flash</option>
@@ -3749,8 +3927,10 @@
                                                     </select>
                                                     <input type="text" id="adm-gemini-fb1-custom" class="studio-input mt-1 hidden" placeholder="gemini-3.5-flash">
                                                 </div>
-                                                <div class="admp-field">
-                                                    <label class="input-label text-xs" for="adm-gemini-fb2" data-i18n="adm_gemini_fb2">၃။ အရန် မော်ဒယ် ၂</label>
+                                                <div class="admp-field adm-set-row">
+                                                    <div class="adm-set-head">
+                                                        <label class="input-label" for="adm-gemini-fb2" data-i18n="adm_gemini_fb2">၃။ အရန် မော်ဒယ် ၂</label>
+                                                    </div>
                                                     <select id="adm-gemini-fb2" class="studio-input" onchange="checkCustomModel('adm-gemini-fb2')">
                                                         <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
                                                         <option value="gemini-flash-lite-latest">gemini-flash-lite-latest</option>
@@ -3760,8 +3940,10 @@
                                                     </select>
                                                     <input type="text" id="adm-gemini-fb2-custom" class="studio-input mt-1 hidden" placeholder="gemini-3.5-flash-lite">
                                                 </div>
-                                                <div class="admp-field">
-                                                    <label class="input-label text-xs" for="adm-gemini-fb3" data-i18n="adm_gemini_fb3">၄။ အရန် မော်ဒယ် ၃</label>
+                                                <div class="admp-field adm-set-row">
+                                                    <div class="adm-set-head">
+                                                        <label class="input-label" for="adm-gemini-fb3" data-i18n="adm_gemini_fb3">၄။ အရန် မော်ဒယ် ၃</label>
+                                                    </div>
                                                     <select id="adm-gemini-fb3" class="studio-input" onchange="checkCustomModel('adm-gemini-fb3')">
                                                         <option value="gemini-flash-lite-latest">gemini-flash-lite-latest</option>
                                                         <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
@@ -3771,10 +3953,12 @@
                                                     </select>
                                                     <input type="text" id="adm-gemini-fb3-custom" class="studio-input mt-1 hidden" placeholder="gemini-flash-lite-latest">
                                                 </div>
-                                                <div class="admp-field">
-                                                    <label class="input-label" for="adm-groq-whisper-model" data-i18n="adm_groq_whisper_label">🎙️ Groq အသံဖတ် မော်ဒယ်</label>
-                                                    <input type="text" id="adm-groq-whisper-model" class="studio-input mt-1" maxlength="200" placeholder="whisper-large-v3-turbo">
-                                                    <p class="text-muted text-xs mt-1" data-i18n="adm_groq_whisper_note">စာတန်းအတွက် အသံကို စာသားပြောင်းရာတွင် သုံးသည့် Groq မော်ဒယ် ဖြစ်သည်။ အလွတ်ထားပါက မူလ မော်ဒယ်ကို သုံးပါမည်။</p>
+                                                <div class="admp-field adm-set-row">
+                                                    <div class="adm-set-head">
+                                                        <label class="input-label" for="adm-groq-whisper-model" data-i18n="adm_groq_whisper_label">🎙️ Groq အသံဖတ် မော်ဒယ်</label>
+                                                    </div>
+                                                    <input type="text" id="adm-groq-whisper-model" class="studio-input" maxlength="200" placeholder="whisper-large-v3-turbo">
+                                                    <p class="adm-set-hint text-muted text-xs" data-i18n="adm_groq_whisper_note">စာတန်းအတွက် အသံကို စာသားပြောင်းရာတွင် သုံးသည့် Groq မော်ဒယ် ဖြစ်သည်။ အလွတ်ထားပါက မူလ မော်ဒယ်ကို သုံးပါမည်။</p>
                                                 </div>
                                             </div>
 
@@ -3782,9 +3966,11 @@
 
                                             <div id="adm-tts-chain-card" class="admp-stack">
                                                 <div class="card-label" data-i18n="adm_gemini_tts_title">🎙️ Gemini အသံ မော်ဒယ် အစဉ်</div>
-                                                <p class="text-muted text-xs" data-i18n="adm_gemini_tts_note">ဗီဒီယို အသံထွက်ရာတွင် အဓိက မော်ဒယ်မှ စပြီး အဆင့်ဆင့် အသုံးပြုပါသည်။</p>
-                                                <div class="admp-field">
-                                                    <label class="input-label text-xs" for="adm-tts-primary" data-i18n="adm_gemini_tts_primary">၁။ အဓိက အသံ မော်ဒယ်</label>
+                                                <p class="adm-set-hint text-muted text-xs" data-i18n="adm_gemini_tts_note">ဗီဒီယို အသံထွက်ရာတွင် အဓိက မော်ဒယ်မှ စပြီး အဆင့်ဆင့် အသုံးပြုပါသည်။</p>
+                                                <div class="admp-field adm-set-row">
+                                                    <div class="adm-set-head">
+                                                        <label class="input-label" for="adm-tts-primary" data-i18n="adm_gemini_tts_primary">၁။ အဓိက အသံ မော်ဒယ်</label>
+                                                    </div>
                                                     <select id="adm-tts-primary" class="studio-input vcp-input" onchange="checkCustomModel('adm-tts-primary')">
                                                         <option value="gemini-3.8-flash-tts" data-i18n="adm_opt_tts_38_rec">gemini-3.8-flash-tts · အကြံပြု</option>
                                                         <option value="gemini-3.8-flash-lite-tts">gemini-3.8-flash-lite-tts</option>
@@ -3792,8 +3978,10 @@
                                                     </select>
                                                     <input type="text" id="adm-tts-primary-custom" class="studio-input vcp-input mt-1 hidden" placeholder="gemini-3.8-flash-tts">
                                                 </div>
-                                                <div class="admp-field">
-                                                    <label class="input-label text-xs" for="adm-tts-fb1" data-i18n="adm_gemini_tts_fb1">၂။ အရန် အသံ မော်ဒယ် ၁</label>
+                                                <div class="admp-field adm-set-row">
+                                                    <div class="adm-set-head">
+                                                        <label class="input-label" for="adm-tts-fb1" data-i18n="adm_gemini_tts_fb1">၂။ အရန် အသံ မော်ဒယ် ၁</label>
+                                                    </div>
                                                     <select id="adm-tts-fb1" class="studio-input vcp-input" onchange="checkCustomModel('adm-tts-fb1')">
                                                         <option value="" data-i18n="adm_opt_tts_none">— မသုံးပါ —</option>
                                                         <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts</option>
@@ -3802,8 +3990,10 @@
                                                     </select>
                                                     <input type="text" id="adm-tts-fb1-custom" class="studio-input vcp-input mt-1 hidden" placeholder="gemini-3.8-flash-tts">
                                                 </div>
-                                                <div class="admp-field">
-                                                    <label class="input-label text-xs" for="adm-tts-lite" data-i18n="adm_gemini_tts_lite">၃။ အပေါ့စား အသံ မော်ဒယ်</label>
+                                                <div class="admp-field adm-set-row">
+                                                    <div class="adm-set-head">
+                                                        <label class="input-label" for="adm-tts-lite" data-i18n="adm_gemini_tts_lite">၃။ အပေါ့စား အသံ မော်ဒယ်</label>
+                                                    </div>
                                                     <select id="adm-tts-lite" class="studio-input vcp-input" onchange="checkCustomModel('adm-tts-lite')">
                                                         <option value="gemini-3.8-flash-lite-tts" data-i18n="adm_opt_tts_38lite_rec">gemini-3.8-flash-lite-tts · အကြံပြု</option>
                                                         <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts</option>
@@ -3811,8 +4001,10 @@
                                                     </select>
                                                     <input type="text" id="adm-tts-lite-custom" class="studio-input vcp-input mt-1 hidden" placeholder="gemini-3.8-flash-lite-tts">
                                                 </div>
-                                                <div class="admp-field">
-                                                    <label class="input-label text-xs" for="adm-tts-fb2" data-i18n="adm_gemini_tts_fb2">၄။ အရန် အသံ မော်ဒယ် ၂</label>
+                                                <div class="admp-field adm-set-row">
+                                                    <div class="adm-set-head">
+                                                        <label class="input-label" for="adm-tts-fb2" data-i18n="adm_gemini_tts_fb2">၄။ အရန် အသံ မော်ဒယ် ၂</label>
+                                                    </div>
                                                     <select id="adm-tts-fb2" class="studio-input vcp-input" onchange="checkCustomModel('adm-tts-fb2')">
                                                         <option value="" data-i18n="adm_opt_tts_none">— မသုံးပါ —</option>
                                                         <option value="gemini-3.8-flash-tts">gemini-3.8-flash-tts</option>

@@ -382,8 +382,8 @@ const state = {
     activeJobId: null,
     pollTimer: null,
 
-    // Recap Configuration (Round 10 locked pro defaults: fill=blur, crop=CinemaScope 12% non-Original,
-    // protection=strong, mirror=true, zoom=1.10)
+    // Recap Configuration (fill=blur, crop=CinemaScope 12% non-Original,
+    // protection=strong, zoom=1.10; mirror defaults true and is user-toggleable)
     recapRatio: "9:16",
     recapRatioFill: "blur",
     recapCropTop: 12,
@@ -2503,7 +2503,6 @@ function convertSubCentreToMargin(centrePct, fontSizePt, lines) {
 window.convertSubCentreToMargin = convertSubCentreToMargin;
 const RECAP_LOCKED_FILL = "blur";
 const RECAP_LOCKED_PROTECTION = "strong";
-const RECAP_LOCKED_MIRROR = true;
 const RECAP_LOCKED_ZOOM = 1.1;
 function recapLockedCropForRatio(ratio) {
     if (String(ratio || "9:16").trim().toLowerCase() === "original") {
@@ -2514,7 +2513,7 @@ function recapLockedCropForRatio(ratio) {
 function syncLockedRecapDefaultsToState() {
     state.recapRatioFill = RECAP_LOCKED_FILL;
     state.recapProtection = RECAP_LOCKED_PROTECTION;
-    state.recapMirror = RECAP_LOCKED_MIRROR;
+    state.recapMirror = state.recapMirror !== false;
     state.recapZoom = RECAP_LOCKED_ZOOM;
     const c = recapLockedCropForRatio(state.recapRatio);
     state.recapCropTop = c.crop_top;
@@ -2572,7 +2571,7 @@ function collectAccountPrefs() {
         recapRenderQuality: (state.user && state.user.is_admin) ? state.recapRenderQuality : "standard",
         recapTtsEngine: state.recapTtsEngine,
         recapSyncCrop: !!state.recapSyncCrop,
-        recapMirror: RECAP_LOCKED_MIRROR,
+        recapMirror: state.recapMirror !== false,
         recapBurnSubs: !!state.recapBurnSubs,
         recapBlurSubs: !!state.recapBlurSubs,
         recapBlurAutoDetect: state.recapBlurAutoDetect !== false,
@@ -7515,7 +7514,7 @@ function setupRecapVisualEditor() {
             crop_bottom: lockedCrop.crop_bottom,
             crop_left: lockedCrop.crop_left,
             crop_right: lockedCrop.crop_right,
-            mirror_video: RECAP_LOCKED_MIRROR,
+            mirror_video: state.recapMirror !== false,
             zoom_factor: RECAP_LOCKED_ZOOM,
             blur_subtitles: state.recapBlurSubs !== false,
             blur_y: iv(g("slider-blur-y"), 85),
@@ -8522,7 +8521,7 @@ function setupRecapVisualEditor() {
             }
         }
 
-        // 2. Canvas Base Classes & Fill Mode (locked to blur + mirror)
+        // 2. Canvas Base Classes & Fill Mode (fill=blur, mirror follows state.recapMirror)
         const fillMode = RECAP_LOCKED_FILL;
         canvas.className = `video-bg-placeholder fill-${fillMode} ${state.recapMirror ? 'mirrored' : ''}`;
 
@@ -9241,6 +9240,21 @@ function setupRecapVisualEditor() {
     }
 
     // ── Batch DD wiring (Step-2 rebuild) ─────────────────────────
+    const mirrorToggleEl = document.getElementById("recap-mirror-toggle");
+    if (mirrorToggleEl) {
+        mirrorToggleEl.addEventListener("change", () => {
+            if (typeof haptic === "function") haptic("selection");
+            state.recapMirror = !!mirrorToggleEl.checked;
+            if (state.recapCompositeUrl) {
+                try { URL.revokeObjectURL(state.recapCompositeUrl); } catch (e) {}
+                state.recapCompositeUrl = null;
+            }
+            recapCompositeHash = "";
+            updateCanvasMockupVisuals();
+            scheduleRecapCompositeRefresh();
+            if (typeof saveRecapSettingsSoon === "function") saveRecapSettingsSoon();
+        });
+    }
     const ddAutoDetectEl = document.getElementById("recap-blur-autodetect-toggle");
     if (ddAutoDetectEl) {
         ddAutoDetectEl.addEventListener("change", () => {
@@ -10326,6 +10340,8 @@ function setupRecapVisualEditor() {
         // other toggles (default ON when nothing was ever saved).
         const blurAutoDetectEl = document.getElementById("recap-blur-autodetect-toggle");
         if (blurAutoDetectEl) blurAutoDetectEl.checked = state.recapBlurAutoDetect !== false;
+        const mirrorToggleSync = document.getElementById("recap-mirror-toggle");
+        if (mirrorToggleSync) mirrorToggleSync.checked = state.recapMirror !== false;
         // Batch DD: re-sync the new controls from state.
         if (typeof window.ddSyncControlsFromState === "function") {
             try { window.ddSyncControlsFromState(); } catch (e) {}
@@ -10363,6 +10379,8 @@ function setupRecapVisualEditor() {
         moveSegPills();
         const autoEl = document.getElementById("recap-blur-autodetect-toggle");
         if (autoEl) autoEl.checked = state.recapBlurAutoDetect !== false;
+        const mirrorInitEl = document.getElementById("recap-mirror-toggle");
+        if (mirrorInitEl) mirrorInitEl.checked = state.recapMirror !== false;
         if (!state.recapBlurBoxTouched) {
             const by = document.getElementById("slider-blur-y");
             if (by && !localStorage.getItem(RECAP_SETTINGS_KEY)) {
@@ -10383,6 +10401,9 @@ function setupRecapVisualEditor() {
     window.refreshRecapStep4Output = typeof refreshRecapStep4Output === "function" ? refreshRecapStep4Output : null;
     window.resyncRecapControlsAfterPrefs = function () {
         restoreRecapSettings();
+        const mEl = document.getElementById("recap-mirror-toggle");
+        if (mEl) mEl.checked = state.recapMirror !== false;
+        if (typeof updateCanvasMockupVisuals === "function") updateCanvasMockupVisuals();
     };
 
     // Batch L: "Re-run with these settings" (History detail) — map a
@@ -10396,7 +10417,7 @@ function setupRecapVisualEditor() {
             recapLogoPos: cfg.logo_pos, recapSourceLanguage: cfg.source_language,
             recapRenderQuality: (state.user && state.user.is_admin) ? cfg.render_quality : "standard",
             recapTtsEngine: cfg.tts_engine,
-            recapMirror: RECAP_LOCKED_MIRROR,
+            recapMirror: cfg.mirror_video !== false,
             recapBurnSubs: cfg.burn_subtitles !== false,
             recapBlurSubs: cfg.blur_subtitles !== false,
             recapLogo: cfg.include_logo !== false,
@@ -10567,7 +10588,7 @@ function buildRecapConfig(url) {
         crop_bottom: lockedCrop.crop_bottom,
         crop_left: lockedCrop.crop_left,
         crop_right: lockedCrop.crop_right,
-        mirror_video: RECAP_LOCKED_MIRROR,
+        mirror_video: state.recapMirror !== false,
         zoom_factor: RECAP_LOCKED_ZOOM,
         voice_speed: state.recapSpeed || "+12%",
         blur_subtitles: state.recapBlurSubs !== false,

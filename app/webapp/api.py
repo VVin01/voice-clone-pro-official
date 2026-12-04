@@ -7828,7 +7828,6 @@ class RecapPreviewCompositeRequest(BaseModel):
     def _lock_pro_defaults(self):
         self.ratio_fill = "blur"
         self.protection_level = "strong"
-        self.mirror_video = True
         self.zoom_factor = 1.1
         if str(self.ratio or "").strip().lower() == "original":
             self.crop_top = 0
@@ -8425,11 +8424,10 @@ class RecapConfigRequest(BaseModel):
         if self.blur_x is not None:
             w_eff = self.blur_w if self.blur_w is not None else 92
             self.blur_x = max(0, min(100 - w_eff, int(self.blur_x)))
-        # Round 10: lock Pro fill/crop/protection/mirror/zoom so a stale client
-        # cannot resurrect removed choices.
+        # Round 10: lock Pro fill/crop/protection/zoom so a stale client
+        # cannot resurrect removed choices (mirror_video unlocked per owner decision).
         self.ratio_fill = "blur"
         self.protection_level = "strong"
-        self.mirror_video = True
         self.zoom_factor = 1.1
         if str(self.ratio or "").strip().lower() == "original":
             self.crop_top = 0
