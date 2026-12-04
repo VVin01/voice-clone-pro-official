@@ -6051,3 +6051,333 @@ html[data-theme] body #tab-admin .adm-set-hint {
   color: var(--m-text-2) !important;
 }
 
+/* ── GATE 3 ROUND (2026-12-05): ITEM 1 — RECAP STEP 2 SINGLE-COLUMN FIT IN 480px SHELL + SEEK PILLS ── */
+@media (min-width: 768px) {
+  html[data-theme] body #tab-history .hub-history-list,
+  html[data-theme] body #tab-vip .packages-grid {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+    gap: 12px !important;
+  }
+}
+@media (min-width: 1024px) {
+  html[data-theme] body #tab-recap #recap-step-2-body,
+  html[data-theme] body #tab-recap #recap-step-2-body .vcp-step2-split-shell,
+  html[data-theme] body #tab-recap .recap-step2-layout {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: stretch !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+    gap: 12px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+  html[data-theme] body #tab-recap .vcp-step2-sticky-preview.is-ratio-9-16,
+  html[data-theme] body #tab-recap .vcp-step2-sticky-preview.is-portrait-stage {
+    position: relative !important;
+    top: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+}
+html[data-theme] body #tab-recap .recap-step-card,
+html[data-theme] body #tab-recap .recap-step-body,
+html[data-theme] body #tab-recap .vcp-step2-split-shell,
+html[data-theme] body #tab-recap #recap-preview-controls-group,
+html[data-theme] body #tab-recap #recap-preview-stage,
+html[data-theme] body #tab-recap #recap-fine-body {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box !important;
+}
+html[data-theme] body #tab-recap #tb-panel-seek .seek-presets-pills {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 6px !important;
+  width: 100% !important;
+  max-width: 100% !important;
+  margin-left: 0 !important;
+}
+html[data-theme] body #tab-recap #tb-panel-seek .seek-pill-btn {
+  flex: 1 1 44px !important;
+  min-width: 40px !important;
+  min-height: 36px !important;
+  padding: 6px 4px !important;
+  white-space: nowrap !important;
+  text-align: center !important;
+  box-sizing: border-box !important;
+}
+
+/* ── GATE 3 ROUND (2026-12-05): ITEM 2 — CRISP INLINE SVG CLOSE & CHEVRON ICONS ── */
+.vcp-glyph-svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.15;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex-shrink: 0;
+  display: inline-block;
+  vertical-align: middle;
+  transition: transform 0.2s ease;
+}
+.dd-acc-chevron .vcp-glyph-svg,
+.vcp-accordion-chevron .vcp-glyph-svg,
+.detail-toggle-chevron .vcp-glyph-svg,
+.ref-notes-chevron .vcp-glyph-svg,
+.recap-fine-chevron .vcp-glyph-svg,
+.plan-how-chevron .vcp-glyph-svg,
+.adm-acc-chev .vcp-glyph-svg,
+.stage-arrow .vcp-glyph-svg {
+  width: 13px;
+  height: 13px;
+}
+.hub-chevron,
+.dd-acc-chevron,
+.vcp-accordion-chevron,
+.detail-toggle-chevron,
+.ref-notes-chevron,
+.recap-fine-chevron,
+.accordion-chevron,
+.plan-how-chevron,
+.adm-acc-chev,
+.home-status-chevron,
+.home-tut-chevron,
+.home-help-entry-chevron,
+.monolith-price-chev,
+.stage-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+.toast-close,
+.modal-close,
+.close-btn,
+.welcome-strip-x,
+.floating-alert-close,
+.live-jobs-pill-dismiss,
+#admp-es-close,
+#admp-ge-close,
+#admp-bank-form-close,
+#admp-np-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+#btn-clear-ref-audio,
+#btn-clear-recap-own-voice,
+#btn-cancel-voice-job,
+#btn-cancel-tts-job,
+.adm-back-btn,
+.adm-triage-cta,
+#btn-adm-gpu-open-settings {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+#tab-history .hub-row.open .hub-chevron {
+  transform: rotate(-90deg);
+}
+#recap-fine-chevron.is-open,
+.accordion-chevron.is-open,
+#admp-np-toggle.is-open .vcp-glyph-svg {
+  transform: rotate(180deg);
+}
+
+/* ── GATE 3 ROUND (2026-12-05): ITEM 3(a) MYANMAR WORD/SYLLABLE WRAPPING + ITEM 3(c) SPEED & QUALITY PILLS ── */
+html[lang="my"][data-theme] body .card-label,
+html[lang="my"][data-theme] body .step-title,
+html[lang="my"][data-theme] body .vcp-card__title,
+html[lang="my"][data-theme] body .vcp-card__subtitle,
+html[lang="my"][data-theme] body .btn,
+html[lang="my"][data-theme] body .vcp-btn,
+html[lang="my"][data-theme] body .pill-btn,
+html[lang="my"][data-theme] body .mini-chip,
+html[lang="my"][data-theme] body .filter-chip,
+html[lang="my"][data-theme] body .style-select-pill,
+html[lang="my"][data-theme] body .speed-seg,
+html[lang="my"][data-theme] body .seg-btn,
+html[lang="my"][data-theme] body .hub-row-title,
+html[lang="my"][data-theme] body .hub-row-meta,
+html[lang="my"][data-theme] body .history-item-body,
+html[lang="my"][data-theme] body .history-error-snippet,
+html[lang="my"][data-theme] body .vcp-badge,
+html[lang="my"][data-theme] body #tab-history .hub-row-badges .vcp-badge,
+html[lang="my"][data-theme] body #tab-home #home-hero-card #home-status-strip .vcp-badge,
+html[lang="my"][data-theme] body #tab-admin .queue-item .vcp-badge,
+html[lang="my"][data-theme] body .history-item-badge,
+html[lang="my"][data-theme] body .toast-msg,
+html[lang="my"][data-theme] body .adm-nav-btn,
+html[lang="my"][data-theme] body .adm-triage-title,
+html[lang="my"][data-theme] body .adm-set-head .input-label,
+html[lang="my"][data-theme] body .adm-set-hint,
+html[lang="my"][data-theme] body .adm-acc-title,
+html[lang="my"][data-theme] body .adm-users-row-lbl,
+html[lang="my"][data-theme] body .adm-audit-detail,
+html[lang="my"][data-theme] body .adm-user-sub,
+html[lang="my"][data-theme] body .adm-user-sub .adm-sub-seg,
+html[lang="my"][data-theme] body .adm-gpu-tile-lbl,
+html[lang="my"][data-theme] body .adm-gpu-tile-num,
+html[lang="my"][data-theme] body .adm-gpu-tile-sub,
+html[lang="my"][data-theme] body .adm-gpu-subhead,
+html[lang="my"][data-theme] body .ratio-name,
+html[lang="my"][data-theme] body .ratio-sub,
+html[lang="my"][data-theme] body .ratio-dims,
+html[lang="my"][data-theme] body .recap-choice-label,
+html[lang="my"][data-theme] body .recap-step4-choice-title,
+html[lang="my"][data-theme] body .recap-step4-choice-voice,
+html[lang="my"][data-theme] body .home-tile-name,
+html[lang="my"][data-theme] body .home-tile-hint,
+html[lang="my"][data-theme] body .home-tut-name,
+html[lang="my"][data-theme] body .live-job-row-title,
+html[lang="my"][data-theme] body .live-job-row-meta,
+html[lang="my"][data-theme] body .queue-item-body,
+html[lang="my"][data-theme] body .queue-item-error,
+html[lang="my"][data-theme] body .submit-confirm-card p,
+html[lang="my"][data-theme] body .submit-confirm-card #submit-confirm-stage,
+html[lang="my"][data-theme] body .submit-confirm-hint,
+html[lang="my"][data-theme] body .dd-acc-title,
+html[lang="my"][data-theme] body .vcp-switch-row .t-lbl,
+html[lang="my"][data-theme] body .buy-terms-list li,
+html[lang="my"][data-theme] body .vcp-section-hint,
+html[lang="my"][data-theme] body .vcp-hero-title,
+html[lang="my"][data-theme] body .nav-label,
+html[lang="my"][data-theme] body .live-jobs-pill-stage,
+html[lang="my"][data-theme] body .live-jobs-sheet-head,
+html[lang="my"][data-theme] body .floating-alert-title,
+html[lang="my"][data-theme] body .floating-alert-desc,
+html[lang="my"][data-theme] body .vcp-tx-row > div,
+html[lang="my"][data-theme] body .adm-action-row-line > span:first-child,
+html[lang="my"][data-theme] body #tab-recap .recap-output-caption-card,
+html[lang="my"][data-theme] body #tab-recap-job .recap-job-title-row,
+html[lang="my"][data-theme] body #tab-recap-job .status-msg,
+html[lang="my"][data-theme] body #tab-recap-job .telegram-leave-hint {
+  word-break: normal !important;
+  overflow-wrap: break-word !important;
+  line-break: strict;
+}
+html[lang="my"][data-theme] body #tab-voice #speed-selector.speed-capsule,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker.speed-capsule {
+  display: flex !important;
+  flex-wrap: nowrap !important;
+  gap: 2px !important;
+  padding: 5px !important;
+  overflow: visible !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg {
+  flex: 1 1 0 !important;
+  min-width: 0 !important;
+  padding: 8px 2px 12px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active {
+  flex: 1 0 auto !important;
+  min-width: max-content !important;
+  max-width: 100% !important;
+  padding: 8px 10px 12px !important;
+  overflow: visible !important;
+}
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active .seg-full,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active .seg-full {
+  display: inline-block !important;
+  white-space: nowrap !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+}
+@media (max-width: 356px) {
+  html[lang="my"][data-theme] body #tab-voice #speed-selector.speed-capsule,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker.speed-capsule {
+    flex-wrap: wrap !important;
+    border-radius: 22px !important;
+  }
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active {
+    min-width: 0 !important;
+    white-space: normal !important;
+  }
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active .seg-full,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active .seg-full {
+    white-space: normal !important;
+  }
+}
+html[lang="my"][data-theme] body #tab-recap #recap-quality-picker {
+  display: grid !important;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  gap: 6px !important;
+  width: 100% !important;
+}
+html[lang="my"][data-theme] body #tab-recap #recap-quality-picker .pill-btn {
+  min-height: 48px !important;
+  height: auto !important;
+  padding: 8px 6px !important;
+  line-height: 1.65 !important;
+  white-space: normal !important;
+  overflow: visible !important;
+}
+
+/* ── GATE 3 ROUND (2026-12-05): ITEM 4 — EXPANDED & COLLAPSED HISTORY CARD CLOCK PILL / BURMESE NAME SEPARATION ── */
+html[data-theme] body #tab-history .hub-row-text {
+  gap: 6px !important;
+  min-width: 0 !important;
+}
+html[data-theme] body #tab-history .hub-row-title {
+  line-height: 1.7 !important;
+  overflow: hidden !important;
+}
+html[data-theme] body #tab-history .hub-row.open .hub-row-title {
+  display: block !important;
+  -webkit-line-clamp: unset !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-history .hub-row-meta {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  align-items: center !important;
+  gap: 5px 8px !important;
+  margin-top: 2px !important;
+  line-height: 1.65 !important;
+  white-space: normal !important;
+  overflow: visible !important;
+}
+html[data-theme] body #tab-history .hub-meta-voice {
+  display: inline-block;
+  min-width: 0;
+  max-width: 100%;
+  word-break: normal !important;
+  overflow-wrap: break-word !important;
+}
+html[data-theme] body #tab-history .hub-meta-voice:empty {
+  display: none !important;
+}
+html[data-theme] body #tab-history .hub-duration-pill {
+  position: static !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  flex-shrink: 0 !important;
+  margin: 0 !important;
+  padding: 2px 9px !important;
+  line-height: 1.5 !important;
+  white-space: nowrap !important;
+  vertical-align: middle !important;
+}
+html[data-theme] body #tab-history .hub-time-ago {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 4px !important;
+  flex-shrink: 0 !important;
+  white-space: nowrap !important;
+}
+
+
+
+

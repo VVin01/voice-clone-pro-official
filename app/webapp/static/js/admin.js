@@ -1066,7 +1066,7 @@ function openEditApproveModal(slip) {
     bd.setAttribute("role", "dialog");
     bd.setAttribute("aria-modal", "true");
     bd.innerHTML = `<div class="admp-modal">
-        <div class="admp-between mb-2"><strong>✏️ ${escapeHtml(_admL("ပမာဏ ပြင်ဆင်ပြီး အတည်ပြုရန်", "Edit & Approve Slip"))}</strong><button type="button" class="mini-chip" id="admp-es-close" aria-label="${escapeHtml(t("toast_close"))}">✕</button></div>
+        <div class="admp-between mb-2"><strong>✏️ ${escapeHtml(_admL("ပမာဏ ပြင်ဆင်ပြီး အတည်ပြုရန်", "Edit & Approve Slip"))}</strong><button type="button" class="mini-chip" id="admp-es-close" aria-label="${escapeHtml(t("toast_close"))}"><svg class="vcp-glyph-svg vcp-glyph-x" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
         <p class="text-xs text-muted">${escapeHtml(slip.user_name)} · ${escapeHtml(slip.package_name || slip.package_code)} (${escapeHtml(admFmtMmk(slip.amount_mmk || 0))})</p>
         <div class="admp-field mt-2">
             <label class="input-label text-xs">${escapeHtml(_admL("အပိုဆု ပရိုမို အမြန်ရွေးရန်", "Promo Bonus Presets"))}</label>
@@ -1175,7 +1175,7 @@ async function loadAdminOrders(status) {
         const data = await res.json();
         const rows = data.orders || [];
         if (!rows.length) {
-            listEl.innerHTML = `<p class="text-muted text-xs">${escapeHtml(_admL("မှတ်တမ်း မရှိပါ", "No orders match filter"))}</p>`;
+            listEl.innerHTML = `<p class="text-muted text-xs" data-adm-my="မှတ်တမ်း မရှိပါ" data-adm-en="No orders match filter">${escapeHtml(_admL("မှတ်တမ်း မရှိပါ", "No orders match filter"))}</p>`;
             return;
         }
         listEl.innerHTML = rows.map(o => {
@@ -1262,7 +1262,9 @@ async function loadExpiringWatchlist() {
         const data = await res.json();
         const rows = data.grants || [];
         if (!rows.length) {
-            box.innerHTML = `<p class="text-muted text-xs">✅ ${escapeHtml(_admL(`${_admProState.expDays} ရက်အတွင်း သက်တမ်းကုန်မည့် Package မရှိပါ`, `No paid lots expiring within ${_admProState.expDays} days`))}</p>`;
+            const myM = `${_admProState.expDays} ရက်အတွင်း သက်တမ်းကုန်မည့် Package မရှိပါ`;
+            const enM = `No paid lots expiring within ${_admProState.expDays} days`;
+            box.innerHTML = `<p class="text-muted text-xs" data-adm-my="✅ ${escapeHtml(myM)}" data-adm-en="✅ ${escapeHtml(enM)}">✅ ${escapeHtml(_admL(myM, enM))}</p>`;
             return;
         }
         box.innerHTML = rows.map(g => {
@@ -1309,7 +1311,7 @@ function openGrantExtendModal(meta, addDays, onDone) {
     bd.setAttribute("role", "dialog");
     bd.setAttribute("aria-modal", "true");
     bd.innerHTML = `<div class="admp-modal">
-        <div class="admp-between mb-2"><strong>⏳ ${escapeHtml(_admL("သက်တမ်း တိုးရန် အတည်ပြုချက်", "Confirm Grant Extension"))}</strong><button type="button" class="mini-chip" id="admp-ge-close" aria-label="${escapeHtml(t("toast_close"))}">✕</button></div>
+        <div class="admp-between mb-2"><strong>⏳ ${escapeHtml(_admL("သက်တမ်း တိုးရန် အတည်ပြုချက်", "Confirm Grant Extension"))}</strong><button type="button" class="mini-chip" id="admp-ge-close" aria-label="${escapeHtml(t("toast_close"))}"><svg class="vcp-glyph-svg vcp-glyph-x" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
         <p class="text-xs"><b>${escapeHtml(meta.userName || "")}</b> · ${escapeHtml(meta.pkgLabel || "")}</p>
         <p class="text-xs text-muted mt-1">+${addDays} ${_admL("ရက်", "d")} → <b>${escapeHtml(admFmtYangon(newExpIso))}</b></p>
         <label class="text-xs mt-2" style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="admp-ge-notify" checked> ${escapeHtml(_admL("သုံးစွဲသူထံ Telegram စာ ပို့ အသိပေးမည်", "Notify user via Telegram"))}</label>
@@ -1978,7 +1980,7 @@ function renderUserDetailGrantsCard(u) {
     if (!gEl) return;
     const grants = Array.isArray(u.wallet_grants) ? u.wallet_grants : [];
     if (!grants.length) {
-        gEl.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("vip_grants_empty"))}</p>`;
+        gEl.innerHTML = `<p class="text-muted text-xs" data-i18n="vip_grants_empty">${escapeHtml(t("vip_grants_empty"))}</p>`;
         return;
     }
     const uid = u.id;
@@ -2450,7 +2452,7 @@ async function loadBroadcastHistory() {
         window._bcHistoryLoaded = true;
         const list = data.campaigns || [];
         if (!list.length) {
-            box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(_admL("မှတ်တမ်း မရှိသေးပါ", "No past campaigns yet"))}</p>`;
+            box.innerHTML = `<p class="text-muted text-xs" data-adm-my="မှတ်တမ်း မရှိသေးပါ" data-adm-en="No past campaigns yet">${escapeHtml(_admL("မှတ်တမ်း မရှိသေးပါ", "No past campaigns yet"))}</p>`;
             return;
         }
         box.innerHTML = list.map(c => `<div class="admp-card-item">
@@ -3414,7 +3416,7 @@ function mountSettingsAuxUi() {
             <div id="admp-bank-form-wrap" class="hidden admp-card-item mt-2">
                 <div class="admp-between mb-2">
                     <strong class="text-xs" id="admp-bank-form-title">➕ ${escapeHtml(_admL("ငွေလက်ခံ အကောင့်အသစ်", "New Payment Account"))}</strong>
-                    <button type="button" class="mini-chip" id="admp-bank-form-close" aria-label="${escapeHtml(t("toast_close"))}">✕</button>
+                    <button type="button" class="mini-chip" id="admp-bank-form-close" aria-label="${escapeHtml(t("toast_close"))}"><svg class="vcp-glyph-svg vcp-glyph-x" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
                 </div>
                 <div class="admp-row mb-2" id="admp-bank-presets"></div>
                 <div class="admp-stack">
@@ -3453,7 +3455,7 @@ function mountSettingsAuxUi() {
         npWrap.innerHTML = `
             <div class="admp-between">
                 <strong class="text-xs">➕ ${escapeHtml(_admL("ပရိုမို / ပက်ကေ့ချ် အသစ် ဖန်တီးရန်", "Create New Promo Plan"))}</strong>
-                <button type="button" class="mini-chip" id="admp-np-toggle" aria-label="${escapeHtml(_admL("ဖွင့်/ပိတ်မည်", "Toggle"))}">▾</button>
+                <button type="button" class="mini-chip" id="admp-np-toggle" aria-label="${escapeHtml(_admL("ဖွင့်/ပိတ်မည်", "Toggle"))}"><svg class="vcp-glyph-svg vcp-glyph-down" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
             </div>
             <div id="admp-np-body" class="hidden admp-stack mt-2">
                 <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ပက်ကေ့ချ် ကုဒ်", "Plan Code"))}</label><input type="text" id="admp-np-code" class="studio-input text-xs" placeholder="promo_newyear"></div>
@@ -3466,7 +3468,11 @@ function mountSettingsAuxUi() {
                 <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("တံဆိပ် · မထည့်လည်းရ", "Badge · Optional"))}</label><input type="text" id="admp-np-badge" class="studio-input text-xs" placeholder="${escapeHtml(_admL("အထူး 🔥", "Promo 🔥"))}"></div>
                 <button type="button" class="btn gold-btn" style="width:100%" id="admp-np-save">➕ ${escapeHtml(_admL("ပက်ကေ့ချ် အသစ် ထုတ်ဝေမည်", "Publish New Plan"))}</button>
             </div>`;
-        document.getElementById("admp-np-toggle").onclick = () => document.getElementById("admp-np-body").classList.toggle("hidden");
+        document.getElementById("admp-np-toggle").onclick = () => {
+            const body = document.getElementById("admp-np-body");
+            const isOpen = body ? !body.classList.toggle("hidden") : false;
+            document.getElementById("admp-np-toggle")?.classList.toggle("is-open", isOpen);
+        };
         document.getElementById("admp-np-save").onclick = () => {
             const payload = {
                 code: (document.getElementById("admp-np-code").value || "").trim(),
@@ -3580,7 +3586,7 @@ function renderBankAccountsList() {
     const box = document.getElementById("admp-banks-list");
     if (!box) return;
     if (!_admProState.accounts.length) {
-        box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(_admL("အကောင့် မရှိသေးပါ", "No accounts configured"))}</p>`;
+        box.innerHTML = `<p class="text-muted text-xs" data-adm-my="အကောင့် မရှိသေးပါ" data-adm-en="No accounts configured">${escapeHtml(_admL("အကောင့် မရှိသေးပါ", "No accounts configured"))}</p>`;
         return;
     }
     box.innerHTML = _admProState.accounts.map(acc => {
@@ -3996,7 +4002,7 @@ async function loadAdminRefunds() {
             <div class="vcp-tx-row">
                 <div><b>${escapeHtml(_admL("အသုံးပြုသူ", "User"))} ${rf.user_id}</b> • ${escapeHtml(rf.reference_id || "")}<br><span class="text-xs text-muted">${escapeHtml(rf.note || "")} • ${admFmtDate(rf.created_at)}</span></div>
                 <b>+${admFmtCredits(rf.recap_credits_refunded)} Credit · +${admFmtSecs(Number(rf.voice_minutes_refunded || 0) * 60)}</b>
-            </div>`).join("") : `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+            </div>`).join("") : `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
     } catch (e) { admStateError(el, "loadAdminRefunds()"); }
 }
 window.loadAdminRefunds = loadAdminRefunds;
@@ -4947,6 +4953,11 @@ function refreshAdminLanguageSurfaces() {
     }
     _syncBroadcastSubtitle();
     mountSettingsAuxUi();
+    if (typeof document !== "undefined" && document.querySelectorAll) {
+        document.querySelectorAll("[data-adm-my][data-adm-en]").forEach(el => {
+            el.textContent = _admL(el.getAttribute("data-adm-my") || "", el.getAttribute("data-adm-en") || "");
+        });
+    }
 }
 window.refreshAdminLanguageSurfaces = refreshAdminLanguageSurfaces;
 window.rerenderAdminLocaleSurfaces = refreshAdminLanguageSurfaces;
@@ -5048,7 +5059,7 @@ function renderAdminGpuStatus(d) {
     if (jobsEl) {
         const items = Array.isArray(td.jobs) ? td.jobs : [];
         if (!items.length) {
-            jobsEl.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+            jobsEl.innerHTML = `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
         } else {
             jobsEl.innerHTML = items.map(it => `
                 <div class="vcp-tx-row">
@@ -5485,7 +5496,11 @@ function _monolithRenderSparkline(dailyMap) {
     }));
     if (!_monolithSparkDays.length) {
         barsEl.innerHTML = "";
-        if (capEl) capEl.textContent = _admL("၇ ရက်အတွင်း ဝင်ငွေမှတ်တမ်း မရှိသေးပါ", "No 7-day revenue data yet");
+        if (capEl) {
+            capEl.setAttribute("data-adm-my", "၇ ရက်အတွင်း ဝင်ငွေမှတ်တမ်း မရှိသေးပါ");
+            capEl.setAttribute("data-adm-en", "No 7-day revenue data yet");
+            capEl.textContent = _admL("၇ ရက်အတွင်း ဝင်ငွေမှတ်တမ်း မရှိသေးပါ", "No 7-day revenue data yet");
+        }
         return;
     }
     if (_monolithSparkSel < 0 || _monolithSparkSel >= _monolithSparkDays.length) {
@@ -5573,7 +5588,7 @@ function _monolithRenderPricingSummary(plans) {
     if (!box) return;
     const list = Array.isArray(plans) ? plans : [];
     if (!list.length) {
-        box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+        box.innerHTML = `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
         return;
     }
     const filtered = _monolithPricingFilter === "all" ? list : list.filter(p => {
@@ -5581,7 +5596,7 @@ function _monolithRenderPricingSummary(plans) {
         return g === _monolithPricingFilter;
     });
     if (!filtered.length) {
-        box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+        box.innerHTML = `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
         return;
     }
     box.innerHTML = filtered.map(p => {
@@ -5597,7 +5612,7 @@ function _monolithRenderPricingSummary(plans) {
                 <span class="monolith-price-name">${escapeHtml(title)}</span>
                 <span class="monolith-price-meta tabular">${escapeHtml(code)} · ${escapeHtml(vLabel)}${escapeHtml(offTag)}</span>
             </span>
-            <span class="monolith-price-right tabular">${escapeHtml(admFmtMmk(p.price_mmk || 0))} <span class="monolith-price-chev" aria-hidden="true">›</span></span>
+            <span class="monolith-price-right tabular">${escapeHtml(admFmtMmk(p.price_mmk || 0))} <span class="monolith-price-chev" aria-hidden="true"><svg class="vcp-glyph-svg vcp-glyph-right" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></span></span>
         </button>`;
     }).join("");
 }

@@ -24,7 +24,7 @@ function showStudioToast(message, type = 'info', duration = 3500) {
     toast.innerHTML = `
         <span class="toast-icon">${icons[type] || icons.info}</span>
         <span class="toast-msg"></span>
-        <button class="toast-close" onclick="this.parentNode.remove()" aria-label="${closeLabel}">✕</button>
+        <button class="toast-close" onclick="this.parentNode.remove()" aria-label="${closeLabel}"><svg class="vcp-glyph-svg vcp-glyph-x" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
         <span class="toast-progress" aria-hidden="true"></span>
     `;
     // The message is COPY, never markup (hunt X2): it is rendered via
@@ -1255,7 +1255,7 @@ function renderStageStepper(el, labels, activeIndex, completeAll) {
             ? "done"
             : (i === activeIndex ? "active" : "upcoming");
         const mark = cls === "done" ? "✓ " : "";
-        return `<span class="stage-chip ${cls}">${mark}${label}</span>${i < labels.length - 1 ? '<span class="stage-arrow">›</span>' : ""}`;
+        return `<span class="stage-chip ${cls}">${mark}${label}</span>${i < labels.length - 1 ? '<span class="stage-arrow" aria-hidden="true"><svg class="vcp-glyph-svg vcp-glyph-right" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></span>' : ""}`;
     }).join("");
 }
 function voiceStageLabels() { return [t("stage_script"), t("stage_voice"), t("stage_ready")]; }
@@ -1812,7 +1812,7 @@ function renderLiveJobsSheet() {
     const active = all.filter(j => liveJobsIsActive(j.status));
     const recent = all.filter(j => liveJobsIsTerminal(j.status));
     if (!active.length && !recent.length) {
-        list.innerHTML = `<p class="text-muted">${t("live_jobs_empty")}</p>`;
+        list.innerHTML = `<p class="text-muted" data-i18n="live_jobs_empty">${t("live_jobs_empty")}</p>`;
         return;
     }
     let html = active.map(liveJobsSheetRowHtml).join("");
@@ -3886,9 +3886,16 @@ async function toggleLanguage() {
     try { await window.__langPersistPromise; } catch (e) {}
     const avTxt = document.getElementById("all-voices-toggle-text");
     const avWrap = document.getElementById("all-voices-dropdown-wrap");
-    if (avTxt && avWrap) avTxt.innerText = avWrap.classList.contains("hidden") ? t("voices_show_all") : t("voices_hide_all");
+    if (avTxt && avWrap) {
+        const avVal = avWrap.classList.contains("hidden") ? t("voices_show_all") : t("voices_hide_all");
+        if (typeof window.vcpRenderUiTextWithIcons === "function") window.vcpRenderUiTextWithIcons(avTxt, avVal);
+        else avTxt.innerText = avVal;
+    }
     loadCuratedVoices();
     loadUserProfile();
+    if (typeof loadVipWalletHistory === "function" && (_vipOrdersLoaded || document.getElementById("tab-profile")?.classList.contains("active"))) {
+        loadVipWalletHistory(true);
+    }
     if (state && state.user && typeof paintHomeTilePeriods === "function") {
         paintHomeTilePeriods(state.user, window._lastTtsQuota || null);
     }
@@ -6512,13 +6519,37 @@ function _cleanStep4VoiceName(raw) {
 }
 
 // Step 4 choices rows (Round 13 Part I): plain title · plain voice name · bare ratio (no emojis, no suffixes)
+function setRecapInfoTitle(titleText) {
+    const val = String(titleText || "").trim();
+    const tSpan = document.getElementById("recap-info-title");
+    if (val) {
+        if (typeof state !== "undefined") state.recapVideoTitle = val;
+        if (tSpan) {
+            if (typeof tSpan.removeAttribute === "function") tSpan.removeAttribute("data-i18n");
+            tSpan.innerText = val;
+        }
+    } else {
+        if (typeof state !== "undefined") state.recapVideoTitle = "";
+        if (tSpan) {
+            if (typeof tSpan.setAttribute === "function") tSpan.setAttribute("data-i18n", "recap_default_video_title");
+            tSpan.innerText = "";
+        }
+    }
+}
+
 function refreshRecapStep4Choices() {
     const line = document.getElementById("recap-step4-choices");
     if (!line) return;
     const titleEl = document.getElementById("recap-info-title");
     const info = document.getElementById("recap-video-info-box");
-    const title = (info && !info.classList.contains("hidden") && titleEl && titleEl.textContent.trim())
-        ? titleEl.textContent.trim() : t("recap_summary_no_source");
+    const infoVisible = !!(info && (!info.classList || !info.classList.contains("hidden")));
+    const elTitle = (infoVisible && titleEl && titleEl.textContent) ? titleEl.textContent.trim() : "";
+    const stateTitle = (typeof state !== "undefined" && state.recapVideoTitle)
+        ? String(state.recapVideoTitle).trim() : "";
+    const isDefaultLabel = !!(titleEl && typeof titleEl.hasAttribute === "function"
+        && titleEl.hasAttribute("data-i18n")
+        && titleEl.getAttribute("data-i18n") === "recap_default_video_title");
+    const title = (!isDefaultLabel && elTitle) ? elTitle : (stateTitle || elTitle || t("recap_summary_no_source"));
     const voiceEl = document.getElementById("recap-step4-choice-voice");
     if (voiceEl) {
         const eng = state.recapTtsEngine || "voxcpm";
@@ -6794,7 +6825,7 @@ function toggleRecapFineSettings(force) {
     const open = typeof force === "boolean" ? force : body.classList.contains("hidden");
     body.classList.toggle("hidden", !open);
     const chevron = document.getElementById("recap-fine-chevron");
-    if (chevron) chevron.textContent = open ? "▲" : "▼";
+    if (chevron) chevron.classList.toggle("is-open", open);
     const btn = document.getElementById("btn-toggle-recap-fine");
     if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
     // F1 (Batch AV rewire): the blur box's label is an editing
@@ -6973,10 +7004,7 @@ function setupRecapVisualEditor() {
         // pick (round-4 F-D): hide the card image until THIS file's
         // own frame arrives with the upload success.
         setCardThumb(document.getElementById("recap-info-thumb"), null);
-        if (titleSpan) {
-            titleSpan.removeAttribute("data-i18n");
-            titleSpan.innerText = file.name;
-        }
+        setRecapInfoTitle(file.name);
         if (platformSpan) {
             platformSpan.dataset.sourceType = "direct_upload";
             platformSpan.innerText = t("recap_source_direct_mp4");
@@ -7035,8 +7063,7 @@ function setupRecapVisualEditor() {
     function clearRecapInfoCard() {
         const box = document.getElementById("recap-video-info-box");
         if (box) box.classList.add("hidden");
-        const tSpan = document.getElementById("recap-info-title");
-        if (tSpan) tSpan.innerText = "";
+        setRecapInfoTitle("");
         const dSpan = document.getElementById("recap-info-dur");
         if (dSpan) { dSpan.className = "mini-tag"; dSpan.innerText = "⏱️ —"; }
         const pSpan = document.getElementById("recap-info-platform");
@@ -9324,7 +9351,8 @@ function setupRecapVisualEditor() {
             }
             const chev = document.createElement("span");
             chev.className = "dd-acc-chevron";
-            chev.textContent = "▸";
+            chev.setAttribute("aria-hidden", "true");
+            chev.innerHTML = '<svg class="vcp-glyph-svg vcp-glyph-right" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>';
             head.appendChild(chev);
             const body = document.createElement("div");
             body.className = "dd-acc-body hidden";
@@ -9929,8 +9957,8 @@ function setupRecapVisualEditor() {
                 const platformSpan = document.getElementById("recap-info-platform");
 
                 setCardThumb(thumbImg, data.thumbnail || null);
-                if (titleSpan) titleSpan.innerText = data.title;
-                state.recapVideoTitle = data.title;
+                setRecapInfoTitle(data.title);
+                if (typeof refreshRecapStep4Choices === "function") refreshRecapStep4Choices();
 
                 state.recapSourceDuration = Number(data.duration_seconds) || 0;
                 state.lastRecapInfo = data;
@@ -10499,10 +10527,14 @@ function setupRecapVisualEditor() {
             state.uploadedVideoPath = srcUrl;
             state.recapUploadPending = false;
             state.recapLoadedSourceKey = "file:" + srcUrl;
+            const infoBox = document.getElementById("recap-video-info-box");
+            if (infoBox) infoBox.classList.remove("hidden");
+            setRecapInfoTitle(cfg.title || item.input_snippet || state.recapVideoTitle || "");
             const btnFileMode = document.getElementById("btn-source-mode-file");
             if (btnFileMode) btnFileMode.click();
             hideRecapUrlError();
             setRecapPreviewState("ready");
+            if (typeof refreshRecapStep4Choices === "function") refreshRecapStep4Choices();
         } else {
             // Upload source is gone: settings are filled, the user
             // picks a source again (the toast explains prefill).
@@ -10531,7 +10563,9 @@ window.toggleAllRecapVoices = function() {
     if (!dropdown) return;
     const isHidden = dropdown.classList.toggle("hidden");
     if (txt) {
-        txt.innerText = isHidden ? t("voices_show_all") : t("voices_hide_all");
+        const nextVal = isHidden ? t("voices_show_all") : t("voices_hide_all");
+        if (typeof window.vcpRenderUiTextWithIcons === "function") window.vcpRenderUiTextWithIcons(txt, nextVal);
+        else txt.innerText = nextVal;
     }
 };
 
@@ -10542,7 +10576,7 @@ window.toggleSectionAccordion = function(btn) {
     const chevron = btn.querySelector(".accordion-chevron");
     if (!body) return;
     const isHidden = body.classList.toggle("hidden");
-    if (chevron) chevron.innerText = isHidden ? "▼" : "▲";
+    if (chevron) chevron.classList.toggle("is-open", !isHidden);
 };
 
 // Batch AV: window.toggleAdvancedRecapStudio was retired with the
@@ -11957,7 +11991,7 @@ function renderDynamicVipPlans(data) {
         const grid = document.getElementById(`vip-grid-${cat}`);
         if (!grid) return;
         const list = buckets[cat];
-        if (!list.length) { grid.innerHTML = `<p class="text-muted text-sm">${escapeHtml(t("admin_empty"))}</p>`; return; }
+        if (!list.length) { grid.innerHTML = `<p class="text-muted text-sm" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`; return; }
         grid.innerHTML = list.map(p => {
             const code = escapeHtml(p.code || p.id);
             const mins = Number(p.minutes || 0);
@@ -12031,7 +12065,7 @@ async function refreshPlanPrices() {
 let _vipOrdersLoaded = false;
 function renderGrantsRowsHtml(grants) {
     const list = Array.isArray(grants) ? grants : [];
-    if (!list.length) return `<p class="text-muted text-xs">${escapeHtml(t("vip_grants_empty"))}</p>`;
+    if (!list.length) return `<p class="text-muted text-xs" data-i18n="vip_grants_empty">${escapeHtml(t("vip_grants_empty"))}</p>`;
     return list.map(g => {
         const rem = [];
         if (g.remaining_voice_minutes > 0 || g.initial_voice_minutes > 0) rem.push(`🎙️ ${_fmtCreditNum(g.remaining_voice_minutes)}m`);
@@ -12068,7 +12102,7 @@ async function loadVipWalletHistory(force) {
                     <div class="vcp-tx-row">
                         <div><b>${escapeHtml(o.package_name || o.package_code)}</b><br><span class="text-xs text-muted">${admFmtDate(o.created_at)} • ${(o.amount_mmk || 0).toLocaleString()} MMK</span></div>
                         <span class="badge-status ${String(o.status || "").toLowerCase()}">${escapeHtml(o.status)}</span>
-                    </div>`).join("") : `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+                    </div>`).join("") : `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
             }
         } catch (e) { ordEl.innerHTML = `<p class="text-muted text-xs">—</p>`; }
     }
@@ -12096,7 +12130,7 @@ async function loadVipWalletTx(kind) {
                 <div><b>${escapeHtml(tx.tx_type)}</b> (${escapeHtml(tx.wallet_kind)})<br><span class="text-xs text-muted">${escapeHtml(tx.note || tx.reference_id || "")} • ${admFmtDate(tx.created_at)}</span></div>
                 <div style="text-align:right"><b>${escapeHtml(parts.join(" · ") || "0")}</b><br><span class="text-xs text-muted">Recap ${_fmtCreditNum(tx.balance_recap_credits_after)} | Voice ${_fmtCreditNum(tx.balance_voice_minutes_after)}m</span></div>
             </div>`;
-        }).join("") : `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+        }).join("") : `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
     } catch (e) { txEl.innerHTML = `<p class="text-muted text-xs">—</p>`; }
 }
 window.loadVipWalletTx = loadVipWalletTx;
@@ -13196,8 +13230,8 @@ function toggleHistoryDetail(jobId) {
         row.classList.toggle("open", open);
         const det = row.querySelector(".hub-detail");
         if (det) det.classList.toggle("hidden", !open);
-        const chev = row.querySelector(".hub-chevron");
-        if (chev) chev.textContent = open ? "⌃" : "›";
+        const btnMain = row.querySelector(".hub-row-main");
+        if (btnMain) btnMain.setAttribute("aria-expanded", open ? "true" : "false");
         if (open) wireHubDetailAudio(row);
     });
 }
@@ -13519,10 +13553,10 @@ function hubHistoryRowHtml(j) {
                 <span class="hub-type-icon ${isRecap ? "recap" : isTts ? "tts" : "voice"}">${isRecap ? "🎬" : isTts ? "🎧" : "🎙️"}</span>
                 <span class="hub-row-text">
                     <span class="hub-row-title">${title}</span>
-                    <span class="hub-row-meta">${isRecap ? escapeHtml(t("hist_type_recap")) + " • " : isTts ? escapeHtml(t("job_badge_tts")) + " • " : ""}${escapeHtml(j.voice_display || j.preset_voice || "")}${durText ? ` <span class="hub-duration-pill">⏱️ ${escapeHtml(durText)}</span>` : ""} <span class="hub-time-ago">🕒 ${escapeHtml((() => { try { if (!j.created_at) return j.time_ago || ""; const r = String(j.created_at).trim(); const ms = Date.parse(/Z$|[+-]\d{2}:?\d{2}$/i.test(r) ? r : r + "Z"); if (Number.isNaN(ms)) return j.time_ago || ""; const dSec = Math.max(0, Math.floor((Date.now() - ms) / 1000)); if (dSec < 60) return t("time_ago_just_now"); if (dSec < 3600) return tf("time_ago_m", { n: Math.floor(dSec / 60) }); if (dSec < 86400) return tf("time_ago_h", { n: Math.floor(dSec / 3600) }); return tf("time_ago_d", { n: Math.floor(dSec / 86400) }); } catch (e) { return j.time_ago || ""; } })())}</span><span class="hub-live-meta"></span></span>
+                    <span class="hub-row-meta"><span class="hub-meta-voice">${isRecap ? escapeHtml(t("hist_type_recap")) + " • " : isTts ? escapeHtml(t("job_badge_tts")) + " • " : ""}${escapeHtml(j.voice_display || j.preset_voice || "")}</span>${durText ? `<span class="hub-duration-pill">⏱️ ${escapeHtml(durText)}</span>` : ""}<span class="hub-time-ago">🕒 ${escapeHtml((() => { try { if (!j.created_at) return j.time_ago || ""; const r = String(j.created_at).trim(); const ms = Date.parse(/Z$|[+-]\d{2}:?\d{2}$/i.test(r) ? r : r + "Z"); if (Number.isNaN(ms)) return j.time_ago || ""; const dSec = Math.max(0, Math.floor((Date.now() - ms) / 1000)); if (dSec < 60) return t("time_ago_just_now"); if (dSec < 3600) return tf("time_ago_m", { n: Math.floor(dSec / 60) }); if (dSec < 86400) return tf("time_ago_h", { n: Math.floor(dSec / 3600) }); return tf("time_ago_d", { n: Math.floor(dSec / 86400) }); } catch (e) { return j.time_ago || ""; } })())}</span><span class="hub-live-meta"></span></span>
                     ${(j.status === "FAILED" && j.error_message) ? `<span class="hub-row-error text-danger text-xs">${escapeHtml(displayJobError(j.error_message))}</span>` : ""}
                 </span>
-                <span class="hub-chevron">${open ? "⌃" : "›"}</span>
+                <span class="hub-chevron" aria-hidden="true"><svg class="vcp-glyph-svg vcp-glyph-right" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></span>
             </span>
             <span class="hub-row-badges vcp-job-badges">
                 ${hubStatusBadgeHtml(j)}
@@ -13576,7 +13610,7 @@ function renderHistoryHub() {
                 <div class="hub-state">
                     <div class="hub-state-emoji">📜</div>
                     <p class="hub-state-text" data-i18n="history_empty">${t("history_empty")}</p>
-                    <p class="text-muted hub-state-sub">${t("history_empty_hint")}</p>
+                    <p class="text-muted hub-state-sub" data-i18n="history_empty_hint">${t("history_empty_hint")}</p>
                 </div>`;
         }
         return;
@@ -13591,8 +13625,8 @@ function renderHistoryHub() {
         container.innerHTML = `
             <div class="hub-state vcp-card vcp-card--compact">
                 <div class="hub-state-emoji">🔍</div>
-                <p class="hub-state-text">${t("history_filter_empty")}</p>
-                <button type="button" class="vcp-btn vcp-btn--glass vcp-btn--sm" onclick="setHubHistoryFilter('all')">${t("history_show_all")}</button>
+                <p class="hub-state-text" data-i18n="history_filter_empty">${t("history_filter_empty")}</p>
+                <button type="button" class="vcp-btn vcp-btn--glass vcp-btn--sm" onclick="setHubHistoryFilter('all')" data-i18n="history_show_all">${t("history_show_all")}</button>
             </div>`;
         return;
     }
@@ -14405,7 +14439,6 @@ function toggleRecapSubL2Detail(forceOpen) {
     const isOpen = typeof forceOpen === "boolean" ? forceOpen : body.classList.contains("hidden");
     body.classList.toggle("hidden", !isOpen);
     if (btn) btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-    if (chev) chev.textContent = "▼";
     if (isOpen && typeof moveSegPills === "function") {
         requestAnimationFrame(() => { try { moveSegPills(); } catch (e) {} });
     }
@@ -14421,7 +14454,6 @@ function toggleRecapBlurL2Detail(forceOpen) {
     const isOpen = typeof forceOpen === "boolean" ? forceOpen : body.classList.contains("hidden");
     body.classList.toggle("hidden", !isOpen);
     if (btn) btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
-    if (chev) chev.textContent = "▼";
 }
 window.toggleRecapBlurL2Detail = toggleRecapBlurL2Detail;
 

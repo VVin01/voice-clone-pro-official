@@ -3799,13 +3799,64 @@ function setLanguage(lang, opts) {
             '<span class="lang-btn-text" id="lang-btn-text">' + (lang === "my" ? "မြန်မာ" : "EN") + "</span>";
     }
 
+const _VCP_SVG_ICONS = {
+    x: '<svg class="vcp-glyph-svg vcp-glyph-x" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>',
+    down: '<svg class="vcp-glyph-svg vcp-glyph-down" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>',
+    up: '<svg class="vcp-glyph-svg vcp-glyph-up" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>',
+    right: '<svg class="vcp-glyph-svg vcp-glyph-right" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>',
+};
+
+function _vcpEscapeHtmlText(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function vcpRenderUiTextWithIcons(el, text) {
+    if (!el) return;
+    const raw = String(text ?? "");
+    const canHtml = typeof Element !== "undefined" && el instanceof Element && el.tagName !== "OPTION";
+    if (!canHtml) {
+        el.innerText = raw;
+        return;
+    }
+    let lead = "";
+    let trail = "";
+    let body = raw;
+    if (/^✕\s+/.test(body)) {
+        lead = _VCP_SVG_ICONS.x;
+        body = body.replace(/^✕\s+/, "");
+    }
+    if (/\s+▼$/.test(body)) {
+        trail = _VCP_SVG_ICONS.down;
+        body = body.replace(/\s+▼$/, "");
+    } else if (/\s+▾$/.test(body)) {
+        trail = _VCP_SVG_ICONS.down;
+        body = body.replace(/\s+▾$/, "");
+    } else if (/\s+▲$/.test(body)) {
+        trail = _VCP_SVG_ICONS.up;
+        body = body.replace(/\s+▲$/, "");
+    } else if (/\s+›$/.test(body)) {
+        trail = _VCP_SVG_ICONS.right;
+        body = body.replace(/\s+›$/, "");
+    } else if (/\s+▸$/.test(body)) {
+        trail = _VCP_SVG_ICONS.right;
+        body = body.replace(/\s+▸$/, "");
+    }
+    if (!lead && !trail) {
+        el.innerText = raw;
+        return;
+    }
+    el.innerHTML = (lead ? lead + " " : "") + _vcpEscapeHtmlText(body) + (trail ? " " + trail : "");
+}
+if (typeof window !== "undefined") window.vcpRenderUiTextWithIcons = vcpRenderUiTextWithIcons;
+
     // Apply to all elements with data-i18n (strip emoji inside Step 2 fine panels)
     const fineBody = document.getElementById("recap-fine-body");
     document.querySelectorAll("[data-i18n]").forEach(el => {
         const key = el.getAttribute("data-i18n");
         if (key && translations[lang] && translations[lang][key]) {
             const val = translations[lang][key];
-            el.innerText = (fineBody && fineBody.contains(el)) ? stripPanelEmoji(val) : val;
+            const rendered = (fineBody && fineBody.contains(el)) ? stripPanelEmoji(val) : val;
+            vcpRenderUiTextWithIcons(el, rendered);
         }
     });
 
