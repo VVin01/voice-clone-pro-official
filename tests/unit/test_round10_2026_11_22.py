@@ -179,10 +179,11 @@ def test_locked_pro_defaults_client_and_server():
     from app.services.recap_engine import core, recap_pipeline
     from app.webapp import api as api_mod
 
-    # Client JS constants & helper present
+    # Client JS constants & helper present (fill/protection/zoom locked; mirror defaults true & toggleable)
     assert 'const RECAP_LOCKED_FILL = "blur";' in APP_JS
     assert 'const RECAP_LOCKED_PROTECTION = "strong";' in APP_JS
-    assert "const RECAP_LOCKED_MIRROR = true;" in APP_JS
+    assert "RECAP_LOCKED_MIRROR" not in APP_JS
+    assert "state.recapMirror = state.recapMirror !== false;" in APP_JS
     assert "const RECAP_LOCKED_ZOOM = 1.1;" in APP_JS
     assert "function recapLockedCropForRatio(ratio)" in APP_JS
 
@@ -197,7 +198,8 @@ def test_locked_pro_defaults_client_and_server():
     assert prefs["recapMirror"] is True
     assert prefs["recapZoom"] == 1.1
 
-    # Server Pydantic request models enforce locked values even against stale payloads
+    # Server Pydantic request models enforce locked fill/crop/protection/zoom,
+    # while honoring user choice for mirror_video (defaulting to True).
     for req in (
         api_mod.RecapConfigRequest(
             url="https://example.com/v.mp4",
@@ -226,11 +228,11 @@ def test_locked_pro_defaults_client_and_server():
         assert req.crop_bottom == 12
         assert req.crop_left == 0
         assert req.crop_right == 0
-        assert req.mirror_video is True
+        assert req.mirror_video is False
         assert req.zoom_factor == 1.1
         assert req.protection_level == "strong"
 
-    # Original ratio zeroes crop while keeping locked fill/protection/mirror/zoom
+    # Original ratio zeroes crop while keeping locked fill/protection/zoom and honoring mirror_video choice
     for orig_req in (
         api_mod.RecapConfigRequest(
             url="https://example.com/v.mp4",
@@ -257,7 +259,7 @@ def test_locked_pro_defaults_client_and_server():
         assert orig_req.crop_right == 0
         assert orig_req.ratio_fill == "blur"
         assert orig_req.protection_level == "strong"
-        assert orig_req.mirror_video is True
+        assert orig_req.mirror_video is False
         assert orig_req.zoom_factor == 1.1
 
     # Backend function signature defaults match locked values

@@ -276,6 +276,7 @@ const translations = {
         recap_blur_group_title: "Blur Box ဆက်တင်များ",
         recap_blur_autodetect_label: "အလိုအလျောက် ရှာပြီး Blur",
         recap_blur_autodetect_hint: "ပိတ်ထားလျှင် ကိုယ်တိုင် ဆွဲထားသော Box ကိုသာ Blur လုပ်မည်",
+        recap_mirror_choice_lbl: "ဗီဒီယို ဘယ်ညာ ပြောင်းရန်",
         advanced_settings_title: "အသေးစိတ် ဆက်တင်များ",
         advanced_settings_sub: "ဘာသာစကား၊ စာတန်း၊ အသံနှင့် ဗီဒီယို ဆက်တင် အသေးစိတ်",
         queue_notice_recap: "⚡ ဆက်လက် လုပ်ဆောင်နေပါတယ် — ပြီးတာနဲ့ ပို့ပေးပါမည်",
@@ -1864,6 +1865,13 @@ const translations = {
         adm_bc_note_free: "အခမဲ့ အသုံးပြုသူများထံသာ ပို့ပါမည်။ ပို့ပြီးရင် ပြန် ရုပ်သိမ်းလို့ မရပါ။",
         adm_bc_note_exp: "တစ်ပတ်အတွင်း သက်တမ်းကုန်မည့် အသုံးပြုသူများထံသာ ပို့ပါမည်။ ပို့ပြီးရင် ပြန် ရုပ်သိမ်းလို့ မရပါ။",
         adm_bc_note_act: "ရက် ၃၀ အတွင်း သုံးစွဲထားသူများထံသာ ပို့ပါမည်။ ပို့ပြီးရင် ပြန် ရုပ်သိမ်းလို့ မရပါ။",
+        adm_def_lbl: "မူလ",
+        adm_payments_income_btn: "💰 ဝင်ငွေ အသေးစိတ်",
+        adm_gpu_open_settings_btn: "⚙️ GPU နှင့် အရန်တန်းစီ ဆက်တင် ပြင်မည် ›",
+        adm_set_grp_gpu: "⚡ အမြန် GPU နှင့် အခမဲ့ အရန်တန်းစီ",
+        adm_set_pill_gpu: "လမ်းကြောင်း · အရန်တန်းစီ",
+        adm_gpu_route_cfg_title: "⚡ အခပေး အသံပွား GPU လမ်းကြောင်း",
+        adm_fg_cfg_title: "♻️ အခမဲ့ အရန်တန်းစီ ထိန်းချုပ်မှု",
     },
     en: {
         // App Top Bar & Brand
@@ -2137,6 +2145,7 @@ const translations = {
         recap_blur_group_title: "Blur Box Settings",
         recap_blur_autodetect_label: "Auto-detect Subtitles",
         recap_blur_autodetect_hint: "When off, only your manual blur box is used",
+        recap_mirror_choice_lbl: "Mirror video",
         advanced_settings_title: "Advanced Settings",
         advanced_settings_sub: "Language, subtitles, narration, video & render details",
         queue_notice_recap: "⚡ Still working on it — we'll send it as soon as it's ready",
@@ -3723,6 +3732,13 @@ const translations = {
         adm_bc_note_free: "Sends only to free users. Cannot be recalled once sent.",
         adm_bc_note_exp: "Sends only to users expiring within 1 week. Cannot be recalled once sent.",
         adm_bc_note_act: "Sends only to users active in the last 30 days. Cannot be recalled once sent.",
+        adm_def_lbl: "Default",
+        adm_payments_income_btn: "💰 Income Details",
+        adm_gpu_open_settings_btn: "⚙️ Configure GPU & Overflow Settings ›",
+        adm_set_grp_gpu: "⚡ GPU Clone Tier & Free Overflow",
+        adm_set_pill_gpu: "Routing · Overflow",
+        adm_gpu_route_cfg_title: "⚡ Paid Voice Clone GPU Route",
+        adm_fg_cfg_title: "♻️ Free Overflow Queue Controls",
     }
 };
 

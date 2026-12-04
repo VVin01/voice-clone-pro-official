@@ -3927,6 +3927,24 @@ function openAdminPricingShortcut() {
 }
 window.openAdminPricingShortcut = openAdminPricingShortcut;
 
+function openAdminGpuSettingsShortcut() {
+    showAdminSection("settings");
+    const acc = document.getElementById("adm-acc-gpu");
+    if (acc) {
+        acc.open = true;
+        if (window._lastAdminGpuStatus && typeof renderAdminGpuStatus === "function") {
+            renderAdminGpuStatus(window._lastAdminGpuStatus);
+        }
+        if (typeof loadAdminGpuStatus === "function") {
+            loadAdminGpuStatus(false);
+        }
+        if (typeof acc.scrollIntoView === "function") {
+            setTimeout(() => acc.scrollIntoView({ behavior: "smooth", block: "start" }), 120);
+        }
+    }
+}
+window.openAdminGpuSettingsShortcut = openAdminGpuSettingsShortcut;
+
 async function loadAdminAnalytics(days = 30) {
     window._admAnalyticsDays = Number(days);
     window._admAnalyticsLoadedAt = Date.now();
@@ -4305,6 +4323,9 @@ async function loadAdminSettings() {
         updateTutorialUI(s);
         if (document.getElementById("adm-acc-ai-bots")?.open) {
             await loadAdminGroupAiConsole();
+        }
+        if (document.getElementById("adm-acc-gpu")?.open && typeof loadAdminGpuStatus === "function") {
+            loadAdminGpuStatus(false);
         }
         _snapshotAdminSettingsValues();
         updateAdminSettingsSaveBar(true);
@@ -4942,22 +4963,30 @@ window.renderAdminPricingList = renderAdminPricingList;
 window.loadAdminPricing = loadAdminPricing;
 
 
+let _gpuStatusInFlight = null;
 async function loadAdminGpuStatus(forceRefresh = false) {
     if (!state.user?.is_admin) return;
+    if (!forceRefresh && _gpuStatusInFlight) return _gpuStatusInFlight;
     const jobsEl = document.getElementById("adm-gpu-jobs-list");
-    try {
-        const qs = forceRefresh ? "?refresh=1" : "";
-        const res = await fetchWithTimeout(`/api/admin/gpu${qs}`, { headers: getAuthHeaders() });
-        if (!res.ok) {
+    const run = (async () => {
+        try {
+            const qs = forceRefresh ? "?refresh=1" : "";
+            const res = await fetchWithTimeout(`/api/admin/gpu${qs}`, { headers: getAuthHeaders() });
+            if (!res.ok) {
+                if (jobsEl) admStateError(jobsEl, "loadAdminGpuStatus()");
+                return;
+            }
+            const d = await res.json();
+            window._lastAdminGpuStatus = d;
+            renderAdminGpuStatus(d);
+        } catch (_e) {
             if (jobsEl) admStateError(jobsEl, "loadAdminGpuStatus()");
-            return;
+        } finally {
+            _gpuStatusInFlight = null;
         }
-        const d = await res.json();
-        window._lastAdminGpuStatus = d;
-        renderAdminGpuStatus(d);
-    } catch (_e) {
-        if (jobsEl) admStateError(jobsEl, "loadAdminGpuStatus()");
-    }
+    })();
+    _gpuStatusInFlight = run;
+    return run;
 }
 
 function renderAdminGpuStatus(d) {
