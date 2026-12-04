@@ -12877,6 +12877,49 @@ html[lang="my"] #tab-recap #recap-quality-picker .pill-btn {
     white-space: nowrap;
 }
 
+/* Gate 3 Round (2026-12-05): Item 8 — Income Detail sheet viewport fit */
+#income-detail-sheet .live-jobs-sheet-head .modal-close,
+#live-jobs-sheet .live-jobs-sheet-head .modal-close {
+    position: static;
+    top: auto;
+    right: auto;
+    flex-shrink: 0;
+    margin-left: auto;
+}
+#income-detail-sheet .live-jobs-sheet-card {
+    max-height: min(84vh, calc(100dvh - 24px));
+    overflow: hidden;
+    gap: 10px;
+}
+#income-detail-sheet #income-detail-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-right: 2px;
+}
+#income-detail-sheet .income-detail-toggle-row {
+    min-height: 36px;
+    padding: 2px 0;
+}
+#income-detail-sheet .live-job-row {
+    padding: 8px 0;
+}
+@media (min-width: 768px) {
+    #income-detail-sheet.live-jobs-sheet {
+        align-items: center;
+        justify-content: center;
+        padding: 24px 16px;
+        box-sizing: border-box;
+    }
+    #income-detail-sheet .live-jobs-sheet-card {
+        width: min(92vw, 560px);
+        max-height: min(86vh, calc(100dvh - 48px));
+        border-radius: 24px;
+        padding: 16px 18px 18px;
+    }
+}
+
 
 
 

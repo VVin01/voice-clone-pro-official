@@ -6378,6 +6378,58 @@ html[data-theme] body #tab-history .hub-time-ago {
   white-space: nowrap !important;
 }
 
+/* ── GATE 3 ROUND (2026-12-05): ITEM 8 — INCOME DETAIL SHEET VIEWPORT FIT ── */
+html[data-theme] body #income-detail-sheet .live-jobs-sheet-head .modal-close,
+html[data-theme] body #live-jobs-sheet .live-jobs-sheet-head .modal-close {
+  position: static !important;
+  top: auto !important;
+  right: auto !important;
+  flex-shrink: 0 !important;
+  margin-left: auto !important;
+}
+html[data-theme] body #income-detail-sheet .live-jobs-sheet-card {
+  max-height: min(84vh, calc(100dvh - 24px)) !important;
+  overflow: hidden !important;
+  gap: 10px !important;
+}
+html[data-theme] body #income-detail-sheet #income-detail-list {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  overflow-y: auto !important;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+html[data-theme] body #income-detail-sheet .income-detail-toggle-row {
+  min-height: 36px !important;
+  padding: 2px 0 !important;
+}
+html[data-theme] body #income-detail-sheet .live-job-row {
+  padding: 8px 0 !important;
+}
+@media (min-width: 768px) {
+  html[data-theme] body #income-detail-sheet.live-jobs-sheet {
+    align-items: center !important;
+    justify-content: center !important;
+    padding: 24px 16px !important;
+    box-sizing: border-box !important;
+  }
+  html[data-theme] body #income-detail-sheet .live-jobs-sheet-card,
+  html.lite[data-theme] body #income-detail-sheet .live-jobs-sheet-card {
+    width: min(92vw, 560px) !important;
+    max-height: min(86vh, calc(100dvh - 48px)) !important;
+    border-radius: 24px !important;
+    padding: 16px 18px 18px !important;
+  }
+  html[data-theme="dark"] body #income-detail-sheet .live-jobs-sheet-card,
+  html.lite[data-theme="dark"] body #income-detail-sheet .live-jobs-sheet-card {
+    border-bottom: 1px solid var(--m-bd-hi) !important;
+  }
+  html[data-theme="light"] body #income-detail-sheet .live-jobs-sheet-card,
+  html.lite[data-theme="light"] body #income-detail-sheet .live-jobs-sheet-card {
+    border-bottom: 1px solid rgba(9, 9, 11, 0.14) !important;
+  }
+}
+
 
 
 

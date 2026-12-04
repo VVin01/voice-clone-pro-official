@@ -361,6 +361,30 @@ function setIncomeDetailPeriod(period) {
     loadIncomeDetail();
 }
 window.setIncomeDetailPeriod = setIncomeDetailPeriod;
+function renderIncomeDetailData(data) {
+    const list = document.getElementById("income-detail-list");
+    const totalEl = document.getElementById("income-detail-total");
+    if (!list || !data) return;
+    if (totalEl) {
+        totalEl.innerText = admFmtMmk(data.total_mmk || 0) + " · " +
+            tf("admin_income_count", { count: data.count || 0 });
+    }
+    const rows = data.payments || [];
+    if (!rows.length) {
+        list.innerHTML = `<p class="text-muted" data-i18n="admin_income_empty">${t("admin_income_empty")}</p>`;
+        return;
+    }
+    list.innerHTML = rows.map(p => `
+        <div class="live-job-row income-detail-row${p.is_test ? " is-test" : ""}">
+            <div class="live-job-row-main">
+                <div class="live-job-row-title">${escapeHtml(p.user_name || "")}${p.username ? " <span class='income-detail-username'>@" + escapeHtml(p.username) + "</span>" : ""}${p.is_test ? ` <span class="badge-test">${t("admin_income_test_badge")}</span>` : ""}</div>
+                <div class="live-job-row-meta">${escapeHtml(p.package_code || "")} · ${tf("admin_income_minutes", { minutes: p.minutes ?? 0 })} · ${admFmtYangon(p.paid_at)}</div>
+            </div>
+            <div class="income-detail-amount">${admFmtMmk(p.amount_mmk || 0)}</div>
+        </div>`).join("");
+}
+window.renderIncomeDetailData = renderIncomeDetailData;
+
 async function loadIncomeDetail() {
     const list = document.getElementById("income-detail-list");
     const totalEl = document.getElementById("income-detail-total");
@@ -377,23 +401,8 @@ async function loadIncomeDetail() {
         );
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Failed");
-        if (totalEl) {
-            totalEl.innerText = admFmtMmk(data.total_mmk || 0) + " · " +
-                tf("admin_income_count", { count: data.count || 0 });
-        }
-        const rows = data.payments || [];
-        if (!rows.length) {
-            list.innerHTML = `<p class="text-muted">${t("admin_income_empty")}</p>`;
-            return;
-        }
-        list.innerHTML = rows.map(p => `
-            <div class="live-job-row income-detail-row${p.is_test ? " is-test" : ""}">
-                <div class="live-job-row-main">
-                    <div class="live-job-row-title">${escapeHtml(p.user_name || "")}${p.username ? " <span class='income-detail-username'>@" + escapeHtml(p.username) + "</span>" : ""}${p.is_test ? ` <span class="badge-test">${t("admin_income_test_badge")}</span>` : ""}</div>
-                    <div class="live-job-row-meta">${escapeHtml(p.package_code || "")} · ${tf("admin_income_minutes", { minutes: p.minutes ?? 0 })} · ${admFmtYangon(p.paid_at)}</div>
-                </div>
-                <div class="income-detail-amount">${admFmtMmk(p.amount_mmk || 0)}</div>
-            </div>`).join("");
+        window._lastIncomeDetailData = data;
+        renderIncomeDetailData(data);
     } catch (e) {
         list.innerHTML = "";
         if (totalEl) totalEl.innerText = "—";
@@ -3951,6 +3960,36 @@ function openAdminGpuSettingsShortcut() {
 }
 window.openAdminGpuSettingsShortcut = openAdminGpuSettingsShortcut;
 
+function renderAdminAnalytics(d) {
+    const body = document.getElementById("adm-analytics-body");
+    if (!body || !d) return;
+    // Route all MMK amounts through admFmtMmk()
+    const rev = d.revenue || {}, usg = d.usage || {}, c = d.costs || {}, tel = c.telemetry_summary || {}, exp = d.expiration || {};
+    const top = rev.top_package;
+    const topPkgsHtml = (rev.package_sales || []).slice(0, 4).map(p =>
+        `<div class="adm-cost-row"><span>${escapeHtml(p.name)} × ${p.orders}</span><b>${escapeHtml(admFmtMmk(p.revenue_mmk || 0))}</b></div>`
+    ).join("");
+    const avgJobMmk = c.avg_cost_job_mmk ?? c.avg_cost_per_job_mmk ?? 0;
+    const tokTotal = (tel.gemini_input_tokens || 0) + (tel.gemini_output_tokens || 0);
+    body.innerHTML = `
+        <div class="adm-analytics-grid">
+            <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_profit_lbl"))}</span><span class="stat-num ${(c.estimated_gross_profit_mmk || 0) >= 0 ? "text-green" : "text-danger"}">${escapeHtml(admFmtMmk(c.estimated_gross_profit_mmk || 0))}</span></div>
+            <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_cost_lbl"))}</span><span class="stat-num">$${(c.total_cost_usd || 0).toFixed(2)} · ${escapeHtml(admFmtMmk(c.total_cost_mmk || 0))}</span></div>
+            <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_arpu_lbl"))}</span><span class="stat-num" style="font-size:13px;">${escapeHtml(admFmtMmk(c.arpu_mmk || 0))} / ${escapeHtml(admFmtMmk(avgJobMmk))}</span></div>
+        </div>
+        <div class="mt-2 text-xs text-muted">${escapeHtml(_admL("အလုပ်စုစုပေါင်း", "Jobs"))}: ${usg.total_jobs || 0} (✓${usg.success_jobs || 0} / ✗${usg.failed_jobs || 0}) • ${admFmtCredits(usg.total_recap_credits_consumed || 0)} Credit, ${admFmtSecs(Number(usg.total_voice_minutes_consumed || 0) * 60)} • ${escapeHtml(_admL("ပြန်အမ်း", "Refunds"))}: ${admFmtCredits(usg.refunded_recap_credits || 0)} Credit</div>
+        <div class="adm-cost-row mt-2"><span>${escapeHtml(t("adm_exp_lbl"))} · ${escapeHtml(_admL("၇ ရက်အတွင်း", "≤7d"))}: <b>${exp.expiring_7d_count || 0}</b></span><b>-${admFmtCredits(exp.expired_recap_credits || 0)} Credit · -${admFmtSecs(Number(exp.expired_voice_minutes || 0) * 60)}</b></div>
+        ${top ? `<div class="mt-2"><div class="text-xs font-bold">${escapeHtml(t("adm_top_pkg_lbl"))}</div>${topPkgsHtml}</div>` : ""}
+        <div class="mt-2">
+            <div class="text-xs font-bold">${escapeHtml(t("adm_infra_lbl"))}</div>
+            <div class="adm-cost-row"><span>Gemini · ${tokTotal.toLocaleString()} ${escapeHtml(_admL("တိုကင်", "tokens"))}</span><b>$${(c.gemini_text_usd || 0).toFixed(2)}</b></div>
+            <div class="adm-cost-row"><span>Gemini ${escapeHtml(_admL("အသံ", "TTS"))}</span><b>$${(c.gemini_tts_usd || 0).toFixed(2)}</b></div>
+            <div class="adm-cost-row"><span>VoxCPM · ${escapeHtml(admFmtSecs(tel.gpu_runtime_seconds || 0))}</span><b>$${(c.gpu_usd || 0).toFixed(2)}</b></div>
+            <div class="adm-cost-row"><span>${escapeHtml(_admL("သိုလှောင်မှု", "Storage"))} · ${(tel.storage_gb || 0).toFixed(2)} GB</span><b>$${((c.storage_usd || 0) + (c.bandwidth_usd || 0)).toFixed(2)}</b></div>
+        </div>`;
+}
+window.renderAdminAnalytics = renderAdminAnalytics;
+
 async function loadAdminAnalytics(days = 30) {
     window._admAnalyticsDays = Number(days);
     window._admAnalyticsLoadedAt = Date.now();
@@ -3964,29 +4003,8 @@ async function loadAdminAnalytics(days = 30) {
         const res = await fetchWithTimeout(`/api/admin/analytics?days=${encodeURIComponent(days)}`, { headers: getAuthHeaders() });
         if (!res.ok) { admStateError(body, `loadAdminAnalytics(${days})`); return; }
         const d = await res.json();
-        const rev = d.revenue || {}, usg = d.usage || {}, c = d.costs || {}, tel = c.telemetry_summary || {}, exp = d.expiration || {};
-        const top = rev.top_package;
-        const topPkgsHtml = (rev.package_sales || []).slice(0, 4).map(p =>
-            `<div class="adm-cost-row"><span>${escapeHtml(p.name)} × ${p.orders}</span><b>${escapeHtml(admFmtMmk(p.revenue_mmk || 0))}</b></div>`
-        ).join("");
-        const avgJobMmk = c.avg_cost_job_mmk ?? c.avg_cost_per_job_mmk ?? 0;
-        const tokTotal = (tel.gemini_input_tokens || 0) + (tel.gemini_output_tokens || 0);
-        body.innerHTML = `
-            <div class="adm-analytics-grid">
-                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_profit_lbl"))}</span><span class="stat-num ${(c.estimated_gross_profit_mmk || 0) >= 0 ? "text-green" : "text-danger"}">${escapeHtml(admFmtMmk(c.estimated_gross_profit_mmk || 0))}</span></div>
-                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_cost_lbl"))}</span><span class="stat-num">$${(c.total_cost_usd || 0).toFixed(2)} · ${escapeHtml(admFmtMmk(c.total_cost_mmk || 0))}</span></div>
-                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_arpu_lbl"))}</span><span class="stat-num" style="font-size:13px;">${escapeHtml(admFmtMmk(c.arpu_mmk || 0))} / ${escapeHtml(admFmtMmk(avgJobMmk))}</span></div>
-            </div>
-            <div class="mt-2 text-xs text-muted">${escapeHtml(_admL("အလုပ်စုစုပေါင်း", "Jobs"))}: ${usg.total_jobs || 0} (✓${usg.success_jobs || 0} / ✗${usg.failed_jobs || 0}) • ${admFmtCredits(usg.total_recap_credits_consumed || 0)} Credit, ${admFmtSecs(Number(usg.total_voice_minutes_consumed || 0) * 60)} • ${escapeHtml(_admL("ပြန်အမ်း", "Refunds"))}: ${admFmtCredits(usg.refunded_recap_credits || 0)} Credit</div>
-            <div class="adm-cost-row mt-2"><span>${escapeHtml(t("adm_exp_lbl"))} · ${escapeHtml(_admL("၇ ရက်အတွင်း", "≤7d"))}: <b>${exp.expiring_7d_count || 0}</b></span><b>-${admFmtCredits(exp.expired_recap_credits || 0)} Credit · -${admFmtSecs(Number(exp.expired_voice_minutes || 0) * 60)}</b></div>
-            ${top ? `<div class="mt-2"><div class="text-xs font-bold">${escapeHtml(t("adm_top_pkg_lbl"))}</div>${topPkgsHtml}</div>` : ""}
-            <div class="mt-2">
-                <div class="text-xs font-bold">${escapeHtml(t("adm_infra_lbl"))}</div>
-                <div class="adm-cost-row"><span>Gemini · ${tokTotal.toLocaleString()} ${escapeHtml(_admL("တိုကင်", "tokens"))}</span><b>$${(c.gemini_text_usd || 0).toFixed(2)}</b></div>
-                <div class="adm-cost-row"><span>Gemini ${escapeHtml(_admL("အသံ", "TTS"))}</span><b>$${(c.gemini_tts_usd || 0).toFixed(2)}</b></div>
-                <div class="adm-cost-row"><span>VoxCPM · ${escapeHtml(admFmtSecs(tel.gpu_runtime_seconds || 0))}</span><b>$${(c.gpu_usd || 0).toFixed(2)}</b></div>
-                <div class="adm-cost-row"><span>${escapeHtml(_admL("သိုလှောင်မှု", "Storage"))} · ${(tel.storage_gb || 0).toFixed(2)} GB</span><b>$${((c.storage_usd || 0) + (c.bandwidth_usd || 0)).toFixed(2)}</b></div>
-            </div>`;
+        window._lastAdminAnalytics = d;
+        renderAdminAnalytics(d);
     } catch (e) { admStateError(body, `loadAdminAnalytics(${days})`); }
 }
 window.loadAdminAnalytics = loadAdminAnalytics;
@@ -4939,13 +4957,17 @@ function refreshAdminLanguageSurfaces() {
     if (Array.isArray(window._lastAdminUserJobs) && typeof renderAdminUserJobsList === "function") {
         renderAdminUserJobsList(window._lastAdminUserJobs);
     }
-    if (window._lastAdminGpuStatus && typeof renderAdminGpuStatus === "function") {
-        renderAdminGpuStatus(window._lastAdminGpuStatus);
+    if (window._lastAdminAnalytics && typeof renderAdminAnalytics === "function") {
+        renderAdminAnalytics(window._lastAdminAnalytics);
     }
     if (window._lastAdminGpuStatus && typeof renderAdminGpuStatus === "function") {
         renderAdminGpuStatus(window._lastAdminGpuStatus);
     }
     _syncAdminJobsFilterUi();
+    const incSheet = document.getElementById("income-detail-sheet");
+    if (incSheet && !incSheet.classList.contains("hidden") && window._lastIncomeDetailData && typeof renderIncomeDetailData === "function") {
+        renderIncomeDetailData(window._lastIncomeDetailData);
+    }
     const mediaModal = document.getElementById("admin-media-modal");
     if (mediaModal && !mediaModal.classList.contains("hidden") && window._lastAdminMediaModalState && typeof openAdminMediaModal === "function") {
         const ms = window._lastAdminMediaModalState;
@@ -5153,8 +5175,8 @@ function renderAdminFreeGpuOverflow(fg) {
         : _admL("တန်းစီ လွတ်နေ", "Queue empty");
     setTxt("adm-fg-queue-sub", flushPending ? `${waitTxt} · ⚡ ${_admL("လွှတ်ရန်တင်ထား", "Flush pending")}` : waitTxt);
 
-    const floorUsd = Number(bal.min_balance_usd ?? 3.0);
-    const balTxt = bal.balance_est_usd != null ? `$${Number(bal.balance_est_usd).toFixed(2)}` : "—";
+    const floorUsd = Math.round(Number(bal.min_balance_usd ?? 3.0) * 100) / 100;
+    const balTxt = bal.balance_est_usd != null ? `$${(Math.round(Number(bal.balance_est_usd) * 100) / 100).toFixed(2)}` : "—";
     setTxt("adm-fg-floor-val", `${balTxt} / $${floorUsd.toFixed(2)}`);
     setTxt(
         "adm-fg-floor-sub",
@@ -5196,24 +5218,47 @@ function renderAdminFreeGpuOverflow(fg) {
         pauseBtn.innerText = t(key);
     }
 
-    setVal("adm-fg-budget", cfg.free_gpu_daily_budget_usd);
-    setVal("adm-fg-max-batches", cfg.free_gpu_max_batches_per_day);
-    setVal("adm-fg-batch-size", cfg.free_gpu_batch_size);
-    setVal("adm-fg-backstop-wait", cfg.free_gpu_backstop_wait_s);
-    setVal("adm-fg-backstop-min", cfg.free_gpu_backstop_min_jobs);
-    setVal("adm-fg-min-balance", cfg.free_gpu_min_balance_usd);
-    setVal("adm-fg-per-user", cfg.free_gpu_max_jobs_per_user_per_day);
-    setVal("adm-fg-promote-resumes", cfg.free_gpu_promote_after_resumes);
+    const fmtUsd = (v) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? (Math.round(n * 100) / 100).toFixed(2) : "";
+    };
+    const setUsdVal = (id, v) => {
+        if (v === undefined || v === null) return;
+        const s = fmtUsd(v);
+        if (s !== "") setVal(id, s);
+    };
+    const setIntVal = (id, v) => {
+        if (v === undefined || v === null) return;
+        const n = Number(v);
+        if (Number.isFinite(n)) setVal(id, String(Math.round(n)));
+    };
+
+    setUsdVal("adm-fg-budget", cfg.free_gpu_daily_budget_usd);
+    setIntVal("adm-fg-max-batches", cfg.free_gpu_max_batches_per_day);
+    setIntVal("adm-fg-batch-size", cfg.free_gpu_batch_size);
+    setIntVal("adm-fg-backstop-wait", cfg.free_gpu_backstop_wait_s);
+    setIntVal("adm-fg-backstop-min", cfg.free_gpu_backstop_min_jobs);
+    setUsdVal("adm-fg-min-balance", cfg.free_gpu_min_balance_usd);
+    setIntVal("adm-fg-per-user", cfg.free_gpu_max_jobs_per_user_per_day);
+    setIntVal("adm-fg-promote-resumes", cfg.free_gpu_promote_after_resumes);
 
     const defPrefix = _admL("မူလ", "Default");
-    if (defs.free_gpu_daily_budget_usd != null) setTxt("adm-fg-budget-def", `${defPrefix} $${Number(defs.free_gpu_daily_budget_usd).toFixed(2)}`);
-    if (defs.free_gpu_max_batches_per_day != null) setTxt("adm-fg-max-batches-def", `${defPrefix} ${defs.free_gpu_max_batches_per_day}`);
-    if (defs.free_gpu_batch_size != null) setTxt("adm-fg-batch-size-def", `${defPrefix} ${defs.free_gpu_batch_size}`);
-    if (defs.free_gpu_backstop_wait_s != null) setTxt("adm-fg-backstop-wait-def", `${defPrefix} ${defs.free_gpu_backstop_wait_s}`);
-    if (defs.free_gpu_backstop_min_jobs != null) setTxt("adm-fg-backstop-min-def", `${defPrefix} ${defs.free_gpu_backstop_min_jobs}`);
-    if (defs.free_gpu_min_balance_usd != null) setTxt("adm-fg-min-balance-def", `${defPrefix} $${Number(defs.free_gpu_min_balance_usd).toFixed(2)}`);
-    if (defs.free_gpu_max_jobs_per_user_per_day != null) setTxt("adm-fg-per-user-def", `${defPrefix} ${defs.free_gpu_max_jobs_per_user_per_day}`);
-    if (defs.free_gpu_promote_after_resumes != null) setTxt("adm-fg-promote-resumes-def", `${defPrefix} ${defs.free_gpu_promote_after_resumes}`);
+    const setDefUsd = (id, v, fallback) => {
+        const s = fmtUsd(v != null ? v : fallback);
+        if (s !== "") setTxt(id, `${defPrefix} $${s}`);
+    };
+    const setDefInt = (id, v, fallback) => {
+        const n = Number(v != null ? v : fallback);
+        setTxt(id, `${defPrefix} ${Number.isFinite(n) ? Math.round(n) : fallback}`);
+    };
+    setDefUsd("adm-fg-budget-def", defs.free_gpu_daily_budget_usd, 0.50);
+    setDefInt("adm-fg-max-batches-def", defs.free_gpu_max_batches_per_day, 6);
+    setDefInt("adm-fg-batch-size-def", defs.free_gpu_batch_size, 10);
+    setDefInt("adm-fg-backstop-wait-def", defs.free_gpu_backstop_wait_s, 7200);
+    setDefInt("adm-fg-backstop-min-def", defs.free_gpu_backstop_min_jobs, 5);
+    setDefUsd("adm-fg-min-balance-def", defs.free_gpu_min_balance_usd, 3.00);
+    setDefInt("adm-fg-per-user-def", defs.free_gpu_max_jobs_per_user_per_day, 1);
+    setDefInt("adm-fg-promote-resumes-def", defs.free_gpu_promote_after_resumes, 6);
 }
 
 async function saveAdminFreeGpuSettings(btnEl) {

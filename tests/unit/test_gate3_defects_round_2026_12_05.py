@@ -285,3 +285,165 @@ def test_item5_empty_states_have_reactive_i18n_and_no_style_backdrop_regression(
     gate3_start = next(i for i, line in enumerate(style_lines) if "Gate 3 Round" in line)
     gate3_tail = "\n".join(style_lines[gate3_start:]).lower()
     assert "backdrop-filter" not in gate3_tail
+
+
+def test_item6_gpu_float32_formatting_and_consistent_defaults() -> None:
+    """#adm-acc-gpu formats float32 USD settings to 2 decimals, accepts cents step, and shows consistent defaults."""
+    html = _read(INDEX_HTML)
+    for id_attr in ('id="adm-fg-min-balance"', 'id="adm-fg-budget"'):
+        m = re.search(rf'<input[^>]*{re.escape(id_attr)}[^>]*>', html)
+        assert m, f"{id_attr} input not found"
+        assert 'step="0.01"' in m.group(0), f"Expected step=0.01 on {id_attr}: {m.group(0)}"
+    assert 'id="adm-fg-min-balance-def"><span data-i18n="adm_def_lbl">မူလ</span> $3.00</span>' in html
+    assert 'id="adm-fg-budget-def"><span data-i18n="adm_def_lbl">မူလ</span> $0.50</span>' in html
+
+    out = _node_eval(
+        f"""
+const fs = require('fs');
+const vm = require('vm');
+const i18nCode = fs.readFileSync({json.dumps(str(I18N_JS))}, 'utf8');
+const adminCode = fs.readFileSync({json.dumps(str(ADMIN_JS))}, 'utf8');
+const els = {{}};
+const mk = (id) => ({{
+  id, value: '', checked: false, innerText: '', textContent: '', innerHTML: '', disabled: false,
+  style: {{}}, dataset: {{}}, attrs: {{}},
+  setAttribute(k, v) {{ this.attrs[k] = v; }}, getAttribute(k) {{ return this.attrs[k] || null; }},
+  classList: {{ _s: new Set(), add(...a){{a.forEach(x=>this._s.add(x));}}, remove(...a){{a.forEach(x=>this._s.delete(x));}}, toggle(k,f){{}}, contains(){{return false;}} }},
+  querySelectorAll(){{return [];}}, querySelector(){{return null;}}, addEventListener(){{}},
+}});
+for (const id of [
+  'adm-gpu-bal-val','adm-gpu-bal-sub','adm-gpu-today-val','adm-gpu-today-sub',
+  'adm-gpu-workers-val','adm-gpu-workers-sub','adm-gpu-breaker-val','adm-gpu-breaker-sub',
+  'adm-gpu-mode-sel','adm-gpu-account-sel','adm-gpu-jobs-list','btn-adm-gpu-save',
+  'adm-fg-status-pill','adm-fg-spend-val','adm-fg-spend-sub','adm-fg-spend-bar',
+  'adm-fg-batches-val','adm-fg-batches-sub','adm-fg-queue-val','adm-fg-queue-sub',
+  'adm-fg-floor-val','adm-fg-floor-sub','adm-fg-block-val','adm-fg-block-sub',
+  'adm-fg-enabled-toggle','btn-adm-fg-flush','btn-adm-fg-pause','btn-adm-fg-save',
+  'adm-fg-budget','adm-fg-max-batches','adm-fg-batch-size','adm-fg-backstop-wait',
+  'adm-fg-backstop-min','adm-fg-min-balance','adm-fg-per-user','adm-fg-promote-resumes',
+  'adm-fg-budget-def','adm-fg-max-batches-def','adm-fg-batch-size-def','adm-fg-backstop-wait-def',
+  'adm-fg-backstop-min-def','adm-fg-min-balance-def','adm-fg-per-user-def','adm-fg-promote-resumes-def',
+]) els[id] = mk(id);
+
+const ctx = {{
+  Element: Object,
+  window: {{ addEventListener(){{}} }},
+  document: {{
+    documentElement: {{ lang: 'en', setAttribute(){{}} }},
+    body: {{ classList: {{ toggle(){{}}, add(){{}}, remove(){{}} }} }},
+    getElementById: (id) => els[id] || null,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener(){{}},
+  }},
+  localStorage: {{ getItem: () => 'en', setItem(){{}} }},
+  state: {{ user: {{ is_admin: true }} }},
+  escapeHtml: (s) => String(s ?? ''),
+  admFmtDate: () => '', admFmtYangon: () => '', getAuthHeaders: () => ({{}}),
+  haptic(){{}}, showStudioToast(){{}}, showStudioConfirm(){{}}, fetch: async () => ({{ ok: true, json: async () => ({{}}) }}),
+  fetchWithTimeout: async () => ({{ ok: true, json: async () => ({{}}) }}),
+  setTimeout, clearTimeout, Math, Number, String, Array, Object, Set, Map, JSON,
+}};
+ctx.window = Object.assign(ctx.window, ctx);
+vm.runInNewContext(i18nCode + '; ' + adminCode, ctx);
+ctx.setLanguage('en', {{ skipPersist: true }});
+ctx.renderAdminGpuStatus({{
+  configured: true, gpu_tier_mode: 'paid', balance: {{}}, health: {{ workers: {{}}, jobs: {{}} }}, breaker: {{}}, reconcile: {{}}, today: {{ jobs: [] }},
+  free_overflow: {{
+    enabled: false, paused: false, today: {{}}, queue: {{}},
+    balance: {{ balance_est_usd: 4.82, min_balance_usd: 0.10000000149011612, above_floor: true }},
+    settings: {{
+      free_gpu_daily_budget_usd: 0.10000000149011612,
+      free_gpu_max_batches_per_day: 6.000000001,
+      free_gpu_batch_size: 10,
+      free_gpu_backstop_wait_s: 7200,
+      free_gpu_backstop_min_jobs: 5,
+      free_gpu_min_balance_usd: 0.10000000149011612,
+      free_gpu_max_jobs_per_user_per_day: 1,
+      free_gpu_promote_after_resumes: 6,
+    }},
+    defaults: {{ free_gpu_daily_budget_usd: 0.50, free_gpu_min_balance_usd: 3.00 }},
+  }},
+}});
+console.log(JSON.stringify({{
+  minBal: els['adm-fg-min-balance'].value,
+  budget: els['adm-fg-budget'].value,
+  maxBatches: els['adm-fg-max-batches'].value,
+  minBalDef: els['adm-fg-min-balance-def'].innerText,
+  floorVal: els['adm-fg-floor-val'].innerText,
+}}));
+"""
+    )
+    res = json.loads(out)
+    assert res["minBal"] == "0.10"
+    assert res["budget"] == "0.10"
+    assert res["maxBatches"] == "6"
+    assert res["minBalDef"] == "Default $3.00"
+    assert res["floorVal"] == "$4.82 / $0.10"
+
+
+def test_item7_analytics_panel_refreshes_on_language_switch() -> None:
+    """Switching UI language synchronously re-renders #adm-analytics-body without leaving Overview."""
+    out = _node_eval(
+        f"""
+const fs = require('fs');
+const vm = require('vm');
+const i18nCode = fs.readFileSync({json.dumps(str(I18N_JS))}, 'utf8');
+const adminCode = fs.readFileSync({json.dumps(str(ADMIN_JS))}, 'utf8');
+const bodyEl = {{ id: 'adm-analytics-body', innerHTML: '' }};
+const ctx = {{
+  Element: Object,
+  window: {{ addEventListener(){{}} }},
+  document: {{
+    documentElement: {{ lang: 'my', setAttribute(){{}} }},
+    body: {{ classList: {{ toggle(){{}}, add(){{}}, remove(){{}} }} }},
+    getElementById: (id) => (id === 'adm-analytics-body' ? bodyEl : null),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener(){{}},
+  }},
+  localStorage: {{ getItem: () => 'my', setItem(){{}} }},
+  state: {{ user: {{ is_admin: true }} }},
+  escapeHtml: (s) => String(s ?? ''),
+  admFmtDate: () => '', admFmtYangon: () => '', getAuthHeaders: () => ({{}}),
+  haptic(){{}}, showStudioToast(){{}}, showStudioConfirm(){{}}, fetch: async () => ({{ ok: true, json: async () => ({{}}) }}),
+  fetchWithTimeout: async () => ({{ ok: true, json: async () => ({{
+    revenue: {{ top_package: {{ name: 'Pro Studio' }}, package_sales: [{{ name: 'Pro Studio', orders: 2, revenue_mmk: 70000 }}] }},
+    usage: {{ total_jobs: 10, success_jobs: 9, failed_jobs: 1, total_recap_credits_consumed: 5, total_voice_minutes_consumed: 12, refunded_recap_credits: 0 }},
+    costs: {{ estimated_gross_profit_mmk: 50000, total_cost_usd: 2.5, total_cost_mmk: 10000, arpu_mmk: 5000, avg_cost_job_mmk: 1000, gemini_text_usd: 1, gemini_tts_usd: 1, gpu_usd: 0.5, storage_usd: 0, bandwidth_usd: 0, telemetry_summary: {{ gemini_input_tokens: 1000, gemini_output_tokens: 500, gpu_runtime_seconds: 60, storage_gb: 1.2 }} }},
+    expiration: {{ expiring_7d_count: 1, expired_recap_credits: 2, expired_voice_minutes: 3 }},
+  }}) }}),
+  setTimeout, clearTimeout, Math, Number, String, Array, Object, Set, Map, JSON, encodeURIComponent,
+}};
+ctx.window = Object.assign(ctx.window, ctx);
+vm.runInNewContext(i18nCode + '; ' + adminCode, ctx);
+(async () => {{
+  ctx.setLanguage('my', {{ skipPersist: true }});
+  await ctx.loadAdminAnalytics(30);
+  const myHtml = bodyEl.innerHTML;
+  ctx.setLanguage('en', {{ skipPersist: true }});
+  const enHtml = bodyEl.innerHTML;
+  console.log(JSON.stringify({{ myHtml, enHtml }}));
+}})();
+"""
+    )
+    res = json.loads(out)
+    assert "အလုပ်စုစုပေါင်း" in res["myHtml"] and "ကျပ်" in res["myHtml"]
+    assert "Jobs:" in res["enHtml"] and "Refunds:" in res["enHtml"] and "tokens" in res["enHtml"]
+    assert not re.search(r"[\u1000-\u109F]", res["enHtml"])
+
+
+def test_item8_income_detail_sheet_viewport_fit_and_close_button_layout() -> None:
+    """Income detail sheet keeps close button in header, internal list scroller, and desktop centered viewport fit."""
+    monolith = _read(MONOLITH_SRC)
+    tail = _read(STYLE_CSS)[12600:]
+    for css_text in (monolith, tail):
+        assert "#income-detail-sheet .live-jobs-sheet-head .modal-close" in css_text
+        assert "position: static" in css_text
+        assert "#income-detail-sheet #income-detail-list" in css_text
+        assert "overflow-y: auto" in css_text
+        assert "calc(100dvh - 48px)" in css_text
+        assert "width: min(92vw, 560px)" in css_text
+    # Ensure opaque B2 surface rules remain intact
+    assert "background-color: #141417 !important;" in monolith
+    assert "background-color: #ffffff !important;" in monolith
