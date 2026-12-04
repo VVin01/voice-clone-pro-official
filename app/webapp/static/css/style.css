@@ -12451,3 +12451,86 @@ html[data-theme="dark"] #tab-admin .adm-fg-def-badge {
     color: var(--text-muted, #475569);
     overflow-wrap: break-word;
 }
+
+/* ── Mini App UI Round (2026-12-04): Light/Dark Notification Contrast, Dock Clearance & Empty Expiry Pill ── */
+.vcp-badge.hidden,
+#home-expiry-pill.hidden,
+#home-expiry-pill:empty {
+    display: none !important;
+}
+.sticky-cta-bar,
+.live-jobs-pill,
+#tab-admin .adm-settings-save-bar,
+.floating-alert-container {
+    bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 92px) !important;
+}
+.sticky-cta-bar,
+#tab-admin .adm-settings-save-bar {
+    z-index: 210 !important;
+}
+.live-jobs-pill {
+    z-index: 215 !important;
+}
+.floating-alert-container {
+    z-index: 220 !important;
+}
+#sticky-cta-recap:not(.hidden) ~ #live-jobs-pill:not(.hidden) {
+    bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 168px) !important;
+}
+html[data-theme="light"] .live-jobs-pill {
+    background: linear-gradient(180deg, #ffffff 0%, #f4f4f8 100%) !important;
+    border-color: rgba(9, 9, 11, 0.16) !important;
+    color: #09090b !important;
+    box-shadow: 0 14px 34px -10px rgba(9, 9, 11, 0.22) !important;
+}
+html[data-theme="light"] .live-jobs-pill .live-jobs-pill-main,
+html[data-theme="light"] .live-jobs-pill .live-jobs-pill-count {
+    color: #09090b !important;
+}
+html[data-theme="light"] .live-jobs-pill .live-jobs-pill-stage {
+    color: #18181b !important;
+}
+html[data-theme="light"] .live-jobs-pill .live-jobs-pill-dismiss {
+    color: #09090b !important;
+    background: rgba(9, 9, 11, 0.08) !important;
+    border-color: rgba(9, 9, 11, 0.14) !important;
+}
+html[data-theme="light"] .live-jobs-pill .live-jobs-pill-bar {
+    background: rgba(9, 9, 11, 0.12) !important;
+}
+html[data-theme="light"] .live-jobs-pill-fill {
+    background: #09090b !important;
+}
+html[data-theme="light"] .live-jobs-pill.is-failed {
+    background: linear-gradient(180deg, #ffffff 0%, #fef2f2 100%) !important;
+    border-color: rgba(220, 38, 38, 0.36) !important;
+}
+html[data-theme="light"] .live-jobs-pill.is-failed .live-jobs-pill-stage {
+    color: #b91c1c !important;
+}
+html[data-theme="light"] .studio-toast {
+    background: linear-gradient(180deg, #ffffff 0%, #f6f6f9 100%) !important;
+    color: #09090b !important;
+    border-color: rgba(9, 9, 11, 0.16) !important;
+}
+html[data-theme="light"] .studio-toast .toast-msg {
+    color: #09090b !important;
+}
+html[data-theme="light"] .studio-toast .toast-close {
+    color: #18181b !important;
+    background: rgba(9, 9, 11, 0.07) !important;
+}
+html[data-theme="dark"] .studio-toast .toast-close {
+    color: #d4d4d8 !important;
+}
+html[data-theme="light"] .floating-alert-card {
+    background: linear-gradient(180deg, #ffffff 0%, #f6f6f9 100%) !important;
+    color: #09090b !important;
+    border-color: rgba(9, 9, 11, 0.16) !important;
+}
+html[data-theme="light"] .floating-alert-desc {
+    color: #3f3f46 !important;
+}
+html[data-theme="light"] .floating-alert-close {
+    color: #18181b !important;
+}

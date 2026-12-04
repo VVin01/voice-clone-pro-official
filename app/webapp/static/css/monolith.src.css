@@ -1194,13 +1194,13 @@ body.monolith-admin-mode #adm-screen-settings details.adm-accordion > summary.ad
 
 /* Sticky settings save bar docked cleanly above Admin 4-tab dock */
 #adm-settings-save-bar {
-  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 68px) !important;
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 92px) !important;
   background: var(--m-glass-elevated) !important;
   border: 1px solid var(--m-bd-hi) !important;
   border-radius: 20px !important;
   box-shadow: var(--m-rim), 0 18px 36px -12px rgba(0, 0, 0, 0.92) !important;
   padding: 10px 12px !important;
-  z-index: 190 !important;
+  z-index: 210 !important;
 }
 
 /* ── MONOLITH PRICING-EDIT SLIDE-UP SHEET ── */
@@ -1236,22 +1236,26 @@ body.monolith-admin-mode #adm-screen-settings details.adm-accordion > summary.ad
 
 /* ── LIVE JOBS PILL & MODALS ── */
 .live-jobs-pill {
-  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 68px) !important;
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 92px) !important;
   background: var(--m-glass-elevated) !important;
   border: 1px solid var(--m-bd-hi) !important;
+  color: var(--m-text) !important;
   border-radius: 20px !important;
   box-shadow: var(--m-rim), 0 16px 36px -10px rgba(0, 0, 0, 0.9) !important;
+  z-index: 215 !important;
 }
 
 .live-jobs-pill-fill,
 .progress-bar-fill {
-  background: #fafafa !important;
+  background: var(--m-bar-active) !important;
 }
 
 .sticky-cta-bar {
-  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 68px) !important;
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 92px) !important;
+  padding: 2px 0 4px !important;
   background: transparent !important;
   box-shadow: none !important;
+  z-index: 210 !important;
 }
 
 .studio-toast,
@@ -5479,5 +5483,348 @@ html[data-theme="light"] body #tab-recap #recap-result-box #btn-recap-dl-audio,
 html[data-theme="light"] body #tab-recap #recap-result-box #btn-recap-dl-srt,
 html[data-theme="light"] body #tab-recap #recap-result-box #btn-recap-dl-script {
   border-color: rgba(9, 9, 11, 0.16) !important;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+ *  V22 — MINI APP UI ROUND (2026-12-04)
+ *  1) Hide empty/hidden .vcp-badge & #home-expiry-pill (beating A3 inline-flex)
+ *  2) High-contrast Alabaster light + Noir dark #live-jobs-pill, .studio-toast,
+ *     and .floating-alert-card (preserving Noir dark styling)
+ *  3) Clean dock clearance above 5-tab .bottom-nav & 4-tab #monolith-adm-dock
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+/* 1) Hidden & empty badges/pills must stay completely hidden */
+html[data-theme] body .hidden,
+html[data-theme] body .vcp-badge.hidden,
+html[data-theme] body #tab-home .vcp-badge.hidden,
+html[data-theme] body #tab-home #home-expiry-pill.hidden,
+html[data-theme] body #tab-home #home-expiry-pill:empty,
+html[lang="my"][data-theme] body .vcp-badge.hidden,
+html[lang="my"][data-theme] body #tab-home .vcp-badge.hidden,
+html[lang="my"][data-theme] body #tab-home #home-expiry-pill.hidden,
+html[lang="my"][data-theme] body #tab-home #home-expiry-pill:empty,
+html.lite[data-theme] body .vcp-badge.hidden,
+html.lite[data-theme] body #tab-home .vcp-badge.hidden,
+html.lite[data-theme] body #tab-home #home-expiry-pill.hidden,
+html.lite[data-theme] body #tab-home #home-expiry-pill:empty {
+  display: none !important;
+}
+
+html[data-theme="light"] body #tab-home #home-expiry-pill.exp-soon:not(.hidden) {
+  background: rgba(220, 38, 38, 0.12) !important;
+  color: #b91c1c !important;
+  border-color: rgba(220, 38, 38, 0.36) !important;
+}
+
+html[data-theme="dark"] body #tab-home #home-expiry-pill.exp-soon:not(.hidden) {
+  background: rgba(239, 68, 68, 0.18) !important;
+  color: #fca5a5 !important;
+  border-color: rgba(248, 113, 113, 0.42) !important;
+}
+
+/* 2) Floating CTAs, save bar, live jobs pill & alert clearance above bottom docks */
+html[data-theme] body #sticky-cta-recap.sticky-cta-bar,
+html[data-theme] body .sticky-cta-bar {
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 92px) !important;
+  padding: 2px 0 4px !important;
+  z-index: 210 !important;
+}
+
+html[data-theme] body #live-jobs-pill.live-jobs-pill,
+html[data-theme] body .live-jobs-pill {
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 92px) !important;
+  z-index: 215 !important;
+}
+
+html[data-theme] body #sticky-cta-recap:not(.hidden) ~ #live-jobs-pill:not(.hidden) {
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 168px) !important;
+}
+
+html[data-theme] body #adm-settings-save-bar {
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 92px) !important;
+  z-index: 210 !important;
+}
+
+html[data-theme="light"] body #adm-settings-save-bar {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.98) 0%, rgba(244, 244, 248, 0.98) 100%) !important;
+  border: 1px solid rgba(9, 9, 11, 0.16) !important;
+  box-shadow: inset 0 1px 0 #ffffff, 0 14px 32px -10px rgba(9, 9, 11, 0.22) !important;
+}
+
+html.lite[data-theme="light"] body #adm-settings-save-bar {
+  background: #ffffff !important;
+  background-image: none !important;
+  border-color: rgba(9, 9, 11, 0.18) !important;
+}
+
+html.lite[data-theme="dark"] body #adm-settings-save-bar {
+  background: #141418 !important;
+  background-image: none !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+}
+
+html[data-theme] body #tab-recap.tab-pane.active {
+  padding-bottom: 96px !important;
+}
+
+html[data-theme] body #floating-alert-container.floating-alert-container {
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 92px) !important;
+  z-index: 220 !important;
+}
+
+html[data-theme] body #sticky-cta-recap:not(.hidden) ~ #floating-alert-container:not(.hidden),
+html[data-theme] body #live-jobs-pill:not(.hidden) ~ #floating-alert-container:not(.hidden) {
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 168px) !important;
+}
+
+html[data-theme] body #sticky-cta-recap:not(.hidden) ~ #live-jobs-pill:not(.hidden) ~ #floating-alert-container:not(.hidden) {
+  bottom: calc(max(10px, env(safe-area-inset-bottom, 10px)) + 244px) !important;
+}
+
+/* 3) Live jobs pill & progress fill legibility (Noir dark preserved, Alabaster light hardened) */
+html[data-theme="dark"] body #live-jobs-pill.live-jobs-pill {
+  background: var(--m-glass-elevated) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  color: #fafafa !important;
+  box-shadow: var(--m-rim), 0 16px 36px -10px rgba(0, 0, 0, 0.9) !important;
+}
+
+html[data-theme="dark"] body #live-jobs-pill .live-jobs-pill-main,
+html[data-theme="dark"] body #live-jobs-pill .live-jobs-pill-count {
+  color: #fafafa !important;
+}
+
+html[data-theme="dark"] body #live-jobs-pill .live-jobs-pill-stage {
+  color: #e4e4e7 !important;
+}
+
+html[data-theme="dark"] body #live-jobs-pill .live-jobs-pill-dismiss {
+  color: #fafafa !important;
+  background: rgba(255, 255, 255, 0.12) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+}
+
+html[data-theme="dark"] body #live-jobs-pill .live-jobs-pill-bar {
+  background: rgba(255, 255, 255, 0.14) !important;
+}
+
+html[data-theme="dark"] body #live-jobs-pill.is-failed {
+  border-color: rgba(248, 113, 113, 0.45) !important;
+}
+
+html[data-theme="dark"] body #live-jobs-pill.is-failed .live-jobs-pill-stage {
+  color: #fca5a5 !important;
+}
+
+html[data-theme="light"] body #live-jobs-pill.live-jobs-pill {
+  background: linear-gradient(180deg, #ffffff 0%, #f4f4f8 100%) !important;
+  border: 1px solid rgba(9, 9, 11, 0.16) !important;
+  color: #09090b !important;
+  box-shadow: inset 0 1px 0 #ffffff, 0 14px 34px -10px rgba(9, 9, 11, 0.22) !important;
+}
+
+html[data-theme="light"] body #live-jobs-pill .live-jobs-pill-main,
+html[data-theme="light"] body #live-jobs-pill .live-jobs-pill-count {
+  color: #09090b !important;
+}
+
+html[data-theme="light"] body #live-jobs-pill .live-jobs-pill-stage {
+  color: #18181b !important;
+}
+
+html[data-theme="light"] body #live-jobs-pill .live-jobs-pill-dismiss {
+  color: #09090b !important;
+  background: rgba(9, 9, 11, 0.08) !important;
+  border: 1px solid rgba(9, 9, 11, 0.14) !important;
+}
+
+html[data-theme="light"] body #live-jobs-pill .live-jobs-pill-bar {
+  background: rgba(9, 9, 11, 0.12) !important;
+}
+
+html[data-theme="light"] body #live-jobs-pill.is-failed {
+  background: linear-gradient(180deg, #ffffff 0%, #fef2f2 100%) !important;
+  border-color: rgba(220, 38, 38, 0.36) !important;
+}
+
+html[data-theme="light"] body #live-jobs-pill.is-failed .live-jobs-pill-count {
+  color: #991b1b !important;
+}
+
+html[data-theme="light"] body #live-jobs-pill.is-failed .live-jobs-pill-stage {
+  color: #b91c1c !important;
+}
+
+html[data-theme="light"] body .live-jobs-pill-fill,
+html[data-theme="light"] body .progress-bar-fill {
+  background: #09090b !important;
+}
+
+html[data-theme] body .progress-bar-fill.is-waiting,
+html[data-theme] body .live-jobs-pill-fill.is-waiting,
+html[data-theme] body .live-job-row-fill.is-waiting {
+  background: linear-gradient(90deg, #d97706, #f59e0b) !important;
+}
+
+html[data-theme] body .progress-bar-fill.error,
+html[data-theme] body .live-jobs-pill-fill.error {
+  background: linear-gradient(90deg, #b91c1c, #dc2626) !important;
+}
+
+html.lite[data-theme="light"] body #live-jobs-pill.live-jobs-pill {
+  background: #ffffff !important;
+  background-image: none !important;
+  border-color: rgba(9, 9, 11, 0.18) !important;
+}
+
+html.lite[data-theme="dark"] body #live-jobs-pill.live-jobs-pill {
+  background: #141418 !important;
+  background-image: none !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
+}
+
+/* 4) Studio toast (all 4 types) + .floating-alert-card contrast & polish */
+html[data-theme="dark"] body #studio-toast-el.studio-toast .toast-close,
+html[data-theme="dark"] body .studio-toast .toast-close {
+  color: #d4d4d8 !important;
+  background: rgba(255, 255, 255, 0.08) !important;
+  border-radius: 999px !important;
+}
+
+html[data-theme="light"] body #studio-toast-el.studio-toast,
+html[data-theme="light"] body .studio-toast {
+  background: #ffffff !important;
+  background-image: linear-gradient(180deg, #ffffff 0%, #f6f6f9 100%) !important;
+  border: 1px solid rgba(9, 9, 11, 0.16) !important;
+  color: #09090b !important;
+  box-shadow: inset 0 1px 0 #ffffff, 0 16px 36px -10px rgba(9, 9, 11, 0.22) !important;
+}
+
+html[data-theme="light"] body #studio-toast-el.studio-toast .toast-msg,
+html[data-theme="light"] body .studio-toast .toast-msg {
+  color: #09090b !important;
+}
+
+html[data-theme="light"] body #studio-toast-el.studio-toast .toast-close,
+html[data-theme="light"] body .studio-toast .toast-close {
+  color: #18181b !important;
+  background: rgba(9, 9, 11, 0.07) !important;
+  border: 1px solid rgba(9, 9, 11, 0.12) !important;
+  border-radius: 999px !important;
+  opacity: 1 !important;
+}
+
+html[data-theme="light"] body .studio-toast.success {
+  border-color: rgba(11, 122, 85, 0.36) !important;
+}
+
+html[data-theme="light"] body .studio-toast.success .toast-icon {
+  background: rgba(11, 122, 85, 0.14) !important;
+  color: #065f46 !important;
+}
+
+html[data-theme="light"] body .studio-toast.success .toast-progress {
+  background: #0b7a55 !important;
+}
+
+html[data-theme="light"] body .studio-toast.error {
+  border-color: rgba(217, 45, 32, 0.36) !important;
+}
+
+html[data-theme="light"] body .studio-toast.error .toast-icon {
+  background: rgba(217, 45, 32, 0.12) !important;
+  color: #b91c1c !important;
+}
+
+html[data-theme="light"] body .studio-toast.error .toast-progress {
+  background: #dc2626 !important;
+}
+
+html[data-theme="light"] body .studio-toast.warning {
+  border-color: rgba(180, 110, 6, 0.42) !important;
+}
+
+html[data-theme="light"] body .studio-toast.warning .toast-icon {
+  background: rgba(217, 154, 6, 0.16) !important;
+  color: #92400e !important;
+}
+
+html[data-theme="light"] body .studio-toast.warning .toast-progress {
+  background: #b45309 !important;
+}
+
+html[data-theme="light"] body .studio-toast.info {
+  border-color: rgba(9, 9, 11, 0.18) !important;
+}
+
+html[data-theme="light"] body .studio-toast.info .toast-icon {
+  background: rgba(9, 9, 11, 0.08) !important;
+  color: #18181b !important;
+}
+
+html[data-theme="light"] body .studio-toast.info .toast-progress {
+  background: #09090b !important;
+}
+
+html.lite[data-theme="light"] body #studio-toast-el.studio-toast,
+html.lite[data-theme="light"] body .studio-toast {
+  background: #ffffff !important;
+  background-image: none !important;
+}
+
+html.lite[data-theme="dark"] body #studio-toast-el.studio-toast,
+html.lite[data-theme="dark"] body .studio-toast {
+  background: #16161a !important;
+  background-image: none !important;
+}
+
+html[data-theme="dark"] body .floating-alert-card {
+  background: var(--m-glass-elevated) !important;
+  border: 1px solid var(--m-bd-hi) !important;
+  color: #fafafa !important;
+  box-shadow: var(--m-rim), 0 18px 40px -10px rgba(0, 0, 0, 0.9) !important;
+}
+
+html[data-theme="dark"] body .floating-alert-card .floating-alert-title {
+  color: #fafafa !important;
+}
+
+html[data-theme="dark"] body .floating-alert-card .floating-alert-desc {
+  color: #d4d4d8 !important;
+}
+
+html[data-theme="dark"] body .floating-alert-card .floating-alert-close {
+  color: #e4e4e7 !important;
+}
+
+html[data-theme="dark"] body .floating-alert-card .floating-alert-action {
+  background: #fafafa !important;
+  color: #09090b !important;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35) !important;
+}
+
+html[data-theme="light"] body .floating-alert-card {
+  background: linear-gradient(180deg, #ffffff 0%, #f6f6f9 100%) !important;
+  border: 1px solid rgba(9, 9, 11, 0.16) !important;
+  color: #09090b !important;
+  box-shadow: inset 0 1px 0 #ffffff, 0 16px 36px -10px rgba(9, 9, 11, 0.22) !important;
+}
+
+html[data-theme="light"] body .floating-alert-card .floating-alert-title {
+  color: #09090b !important;
+}
+
+html[data-theme="light"] body .floating-alert-card .floating-alert-desc {
+  color: #3f3f46 !important;
+}
+
+html[data-theme="light"] body .floating-alert-card .floating-alert-close {
+  color: #18181b !important;
+}
+
+html[data-theme="light"] body .floating-alert-card .floating-alert-action {
+  background: #09090b !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 8px rgba(9, 9, 11, 0.18) !important;
 }
 
