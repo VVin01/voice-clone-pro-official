@@ -12690,3 +12690,236 @@ html[data-theme="dark"] #tab-admin .adm-def-badge {
 #tab-admin .adm-set-row .studio-input {
     min-height: 44px;
 }
+
+/* Gate 3 Round (2026-12-05): Item 1 — Keep Recap Step 2, History & Buy single-column inside 480px shell */
+@media (min-width: 768px) {
+    #tab-history .hub-history-list,
+    #tab-vip .packages-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+@media (min-width: 1024px) {
+    #tab-recap .vcp-step2-sticky-preview.is-ratio-9-16,
+    #tab-recap .vcp-step2-sticky-preview.is-portrait-stage {
+        position: relative;
+        top: auto;
+    }
+    #tab-recap #recap-step-2-body,
+    #tab-recap #recap-step-2-body .vcp-step2-split-shell,
+    #tab-recap .recap-step2-layout {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 12px;
+    }
+}
+#tab-recap .recap-step-card,
+#tab-recap .recap-step-body,
+#tab-recap .vcp-step2-split-shell,
+#tab-recap #recap-preview-controls-group,
+#tab-recap #recap-preview-stage,
+#tab-recap #recap-fine-body {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+}
+#tab-recap #tb-panel-seek .seek-presets-pills {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    margin-left: 0;
+}
+#tab-recap #tb-panel-seek .seek-pill-btn {
+    flex: 1 1 44px;
+    min-width: 40px;
+    padding: 6px 4px;
+    white-space: nowrap;
+}
+
+/* Gate 3 Round (2026-12-05): Item 2 — Inline SVG close & chevron alignment */
+.vcp-glyph-svg {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2.15;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+    display: inline-block;
+    vertical-align: middle;
+    transition: transform 0.2s ease;
+}
+.hub-chevron,
+.dd-acc-chevron,
+.vcp-accordion-chevron,
+.detail-toggle-chevron,
+.ref-notes-chevron,
+.recap-fine-chevron,
+.accordion-chevron,
+.plan-how-chevron,
+.adm-acc-chev,
+.home-status-chevron,
+.home-tut-chevron,
+.home-help-entry-chevron,
+.monolith-price-chev,
+.stage-arrow {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    line-height: 1;
+}
+.toast-close,
+.modal-close,
+.close-btn,
+.welcome-strip-x,
+.floating-alert-close,
+.live-jobs-pill-dismiss {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+#tab-history .hub-row.open .hub-chevron {
+    transform: rotate(-90deg);
+}
+#recap-fine-chevron.is-open,
+.accordion-chevron.is-open,
+#admp-np-toggle.is-open .vcp-glyph-svg {
+    transform: rotate(180deg);
+}
+
+/* Gate 3 Round (2026-12-05): Item 3(a) Myanmar word/syllable wrap + Item 3(c) Speed/Quality pills */
+html[lang="my"] .hub-row-title,
+html[lang="my"] .hub-row-meta,
+html[lang="my"] .history-item-body,
+html[lang="my"] .history-error-snippet,
+html[lang="my"] .vcp-badge,
+html[lang="my"] #tab-history .hub-row-badges .vcp-badge,
+html[lang="my"] #tab-home #home-hero-card #home-status-strip .vcp-badge,
+html[lang="my"] #tab-admin .queue-item .vcp-badge,
+html[lang="my"] .history-item-badge,
+html[lang="my"] .toast-msg,
+html[lang="my"] .adm-nav-btn,
+html[lang="my"] .adm-triage-title,
+html[lang="my"] .adm-set-head .input-label,
+html[lang="my"] .adm-set-hint,
+html[lang="my"] .ratio-name,
+html[lang="my"] .ratio-sub,
+html[lang="my"] .ratio-dims,
+html[lang="my"] .adm-user-sub,
+html[lang="my"] .adm-user-sub .adm-sub-seg,
+html[lang="my"] .adm-gpu-tile-lbl,
+html[lang="my"] .adm-gpu-tile-num,
+html[lang="my"] .adm-gpu-tile-sub,
+html[lang="my"] .live-job-row-title,
+html[lang="my"] .live-job-row-meta,
+html[lang="my"] .queue-item-body,
+html[lang="my"] .queue-item-error {
+    word-break: normal;
+    overflow-wrap: break-word;
+    line-break: strict;
+}
+html[lang="my"] #tab-voice #speed-selector .speed-seg.active,
+html[lang="my"] #tab-tts #tts-speed-picker .speed-seg.active {
+    flex: 1 0 auto;
+    min-width: max-content;
+    padding-left: 10px;
+    padding-right: 10px;
+    overflow: visible;
+}
+html[lang="my"] #tab-recap #recap-quality-picker {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+}
+html[lang="my"] #tab-recap #recap-quality-picker .pill-btn {
+    min-height: 48px;
+    height: auto;
+    padding: 8px 6px;
+    line-height: 1.65;
+    overflow: visible;
+}
+
+/* Gate 3 Round (2026-12-05): Item 4 — History card duration pill separation */
+#tab-history .hub-row-text {
+    gap: 6px;
+}
+#tab-history .hub-row-title {
+    line-height: 1.7;
+}
+#tab-history .hub-row.open .hub-row-title {
+    display: block;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+}
+#tab-history .hub-row-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px 8px;
+    margin-top: 2px;
+    line-height: 1.65;
+}
+#tab-history .hub-meta-voice:empty {
+    display: none;
+}
+#tab-history .hub-duration-pill {
+    position: static;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+    padding: 2px 9px;
+    line-height: 1.5;
+    white-space: nowrap;
+}
+
+/* Gate 3 Round (2026-12-05): Item 8 — Income Detail sheet viewport fit */
+#income-detail-sheet .live-jobs-sheet-head .modal-close,
+#live-jobs-sheet .live-jobs-sheet-head .modal-close {
+    position: static;
+    top: auto;
+    right: auto;
+    flex-shrink: 0;
+    margin-left: auto;
+}
+#income-detail-sheet .live-jobs-sheet-card {
+    max-height: min(84vh, calc(100dvh - 24px));
+    overflow: hidden;
+    gap: 10px;
+}
+#income-detail-sheet #income-detail-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-right: 2px;
+}
+#income-detail-sheet .income-detail-toggle-row {
+    min-height: 36px;
+    padding: 2px 0;
+}
+#income-detail-sheet .live-job-row {
+    padding: 8px 0;
+}
+@media (min-width: 768px) {
+    #income-detail-sheet.live-jobs-sheet {
+        align-items: center;
+        justify-content: center;
+        padding: 24px 16px;
+        box-sizing: border-box;
+    }
+    #income-detail-sheet .live-jobs-sheet-card {
+        width: min(92vw, 560px);
+        max-height: min(86vh, calc(100dvh - 48px));
+        border-radius: 24px;
+        padding: 16px 18px 18px;
+    }
+}
+
+
+
+

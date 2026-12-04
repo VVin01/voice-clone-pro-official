@@ -361,6 +361,30 @@ function setIncomeDetailPeriod(period) {
     loadIncomeDetail();
 }
 window.setIncomeDetailPeriod = setIncomeDetailPeriod;
+function renderIncomeDetailData(data) {
+    const list = document.getElementById("income-detail-list");
+    const totalEl = document.getElementById("income-detail-total");
+    if (!list || !data) return;
+    if (totalEl) {
+        totalEl.innerText = admFmtMmk(data.total_mmk || 0) + " · " +
+            tf("admin_income_count", { count: data.count || 0 });
+    }
+    const rows = data.payments || [];
+    if (!rows.length) {
+        list.innerHTML = `<p class="text-muted" data-i18n="admin_income_empty">${t("admin_income_empty")}</p>`;
+        return;
+    }
+    list.innerHTML = rows.map(p => `
+        <div class="live-job-row income-detail-row${p.is_test ? " is-test" : ""}">
+            <div class="live-job-row-main">
+                <div class="live-job-row-title">${escapeHtml(p.user_name || "")}${p.username ? " <span class='income-detail-username'>@" + escapeHtml(p.username) + "</span>" : ""}${p.is_test ? ` <span class="badge-test">${t("admin_income_test_badge")}</span>` : ""}</div>
+                <div class="live-job-row-meta">${escapeHtml(p.package_code || "")} · ${tf("admin_income_minutes", { minutes: p.minutes ?? 0 })} · ${admFmtYangon(p.paid_at)}</div>
+            </div>
+            <div class="income-detail-amount">${admFmtMmk(p.amount_mmk || 0)}</div>
+        </div>`).join("");
+}
+window.renderIncomeDetailData = renderIncomeDetailData;
+
 async function loadIncomeDetail() {
     const list = document.getElementById("income-detail-list");
     const totalEl = document.getElementById("income-detail-total");
@@ -377,23 +401,8 @@ async function loadIncomeDetail() {
         );
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Failed");
-        if (totalEl) {
-            totalEl.innerText = admFmtMmk(data.total_mmk || 0) + " · " +
-                tf("admin_income_count", { count: data.count || 0 });
-        }
-        const rows = data.payments || [];
-        if (!rows.length) {
-            list.innerHTML = `<p class="text-muted">${t("admin_income_empty")}</p>`;
-            return;
-        }
-        list.innerHTML = rows.map(p => `
-            <div class="live-job-row income-detail-row${p.is_test ? " is-test" : ""}">
-                <div class="live-job-row-main">
-                    <div class="live-job-row-title">${escapeHtml(p.user_name || "")}${p.username ? " <span class='income-detail-username'>@" + escapeHtml(p.username) + "</span>" : ""}${p.is_test ? ` <span class="badge-test">${t("admin_income_test_badge")}</span>` : ""}</div>
-                    <div class="live-job-row-meta">${escapeHtml(p.package_code || "")} · ${tf("admin_income_minutes", { minutes: p.minutes ?? 0 })} · ${admFmtYangon(p.paid_at)}</div>
-                </div>
-                <div class="income-detail-amount">${admFmtMmk(p.amount_mmk || 0)}</div>
-            </div>`).join("");
+        window._lastIncomeDetailData = data;
+        renderIncomeDetailData(data);
     } catch (e) {
         list.innerHTML = "";
         if (totalEl) totalEl.innerText = "—";
@@ -1066,7 +1075,7 @@ function openEditApproveModal(slip) {
     bd.setAttribute("role", "dialog");
     bd.setAttribute("aria-modal", "true");
     bd.innerHTML = `<div class="admp-modal">
-        <div class="admp-between mb-2"><strong>✏️ ${escapeHtml(_admL("ပမာဏ ပြင်ဆင်ပြီး အတည်ပြုရန်", "Edit & Approve Slip"))}</strong><button type="button" class="mini-chip" id="admp-es-close" aria-label="${escapeHtml(t("toast_close"))}">✕</button></div>
+        <div class="admp-between mb-2"><strong>✏️ ${escapeHtml(_admL("ပမာဏ ပြင်ဆင်ပြီး အတည်ပြုရန်", "Edit & Approve Slip"))}</strong><button type="button" class="mini-chip" id="admp-es-close" aria-label="${escapeHtml(t("toast_close"))}"><svg class="vcp-glyph-svg vcp-glyph-x" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
         <p class="text-xs text-muted">${escapeHtml(slip.user_name)} · ${escapeHtml(slip.package_name || slip.package_code)} (${escapeHtml(admFmtMmk(slip.amount_mmk || 0))})</p>
         <div class="admp-field mt-2">
             <label class="input-label text-xs">${escapeHtml(_admL("အပိုဆု ပရိုမို အမြန်ရွေးရန်", "Promo Bonus Presets"))}</label>
@@ -1175,7 +1184,7 @@ async function loadAdminOrders(status) {
         const data = await res.json();
         const rows = data.orders || [];
         if (!rows.length) {
-            listEl.innerHTML = `<p class="text-muted text-xs">${escapeHtml(_admL("မှတ်တမ်း မရှိပါ", "No orders match filter"))}</p>`;
+            listEl.innerHTML = `<p class="text-muted text-xs" data-adm-my="မှတ်တမ်း မရှိပါ" data-adm-en="No orders match filter">${escapeHtml(_admL("မှတ်တမ်း မရှိပါ", "No orders match filter"))}</p>`;
             return;
         }
         listEl.innerHTML = rows.map(o => {
@@ -1262,7 +1271,9 @@ async function loadExpiringWatchlist() {
         const data = await res.json();
         const rows = data.grants || [];
         if (!rows.length) {
-            box.innerHTML = `<p class="text-muted text-xs">✅ ${escapeHtml(_admL(`${_admProState.expDays} ရက်အတွင်း သက်တမ်းကုန်မည့် Package မရှိပါ`, `No paid lots expiring within ${_admProState.expDays} days`))}</p>`;
+            const myM = `${_admProState.expDays} ရက်အတွင်း သက်တမ်းကုန်မည့် Package မရှိပါ`;
+            const enM = `No paid lots expiring within ${_admProState.expDays} days`;
+            box.innerHTML = `<p class="text-muted text-xs" data-adm-my="✅ ${escapeHtml(myM)}" data-adm-en="✅ ${escapeHtml(enM)}">✅ ${escapeHtml(_admL(myM, enM))}</p>`;
             return;
         }
         box.innerHTML = rows.map(g => {
@@ -1309,7 +1320,7 @@ function openGrantExtendModal(meta, addDays, onDone) {
     bd.setAttribute("role", "dialog");
     bd.setAttribute("aria-modal", "true");
     bd.innerHTML = `<div class="admp-modal">
-        <div class="admp-between mb-2"><strong>⏳ ${escapeHtml(_admL("သက်တမ်း တိုးရန် အတည်ပြုချက်", "Confirm Grant Extension"))}</strong><button type="button" class="mini-chip" id="admp-ge-close" aria-label="${escapeHtml(t("toast_close"))}">✕</button></div>
+        <div class="admp-between mb-2"><strong>⏳ ${escapeHtml(_admL("သက်တမ်း တိုးရန် အတည်ပြုချက်", "Confirm Grant Extension"))}</strong><button type="button" class="mini-chip" id="admp-ge-close" aria-label="${escapeHtml(t("toast_close"))}"><svg class="vcp-glyph-svg vcp-glyph-x" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button></div>
         <p class="text-xs"><b>${escapeHtml(meta.userName || "")}</b> · ${escapeHtml(meta.pkgLabel || "")}</p>
         <p class="text-xs text-muted mt-1">+${addDays} ${_admL("ရက်", "d")} → <b>${escapeHtml(admFmtYangon(newExpIso))}</b></p>
         <label class="text-xs mt-2" style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="admp-ge-notify" checked> ${escapeHtml(_admL("သုံးစွဲသူထံ Telegram စာ ပို့ အသိပေးမည်", "Notify user via Telegram"))}</label>
@@ -1978,7 +1989,7 @@ function renderUserDetailGrantsCard(u) {
     if (!gEl) return;
     const grants = Array.isArray(u.wallet_grants) ? u.wallet_grants : [];
     if (!grants.length) {
-        gEl.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("vip_grants_empty"))}</p>`;
+        gEl.innerHTML = `<p class="text-muted text-xs" data-i18n="vip_grants_empty">${escapeHtml(t("vip_grants_empty"))}</p>`;
         return;
     }
     const uid = u.id;
@@ -2450,7 +2461,7 @@ async function loadBroadcastHistory() {
         window._bcHistoryLoaded = true;
         const list = data.campaigns || [];
         if (!list.length) {
-            box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(_admL("မှတ်တမ်း မရှိသေးပါ", "No past campaigns yet"))}</p>`;
+            box.innerHTML = `<p class="text-muted text-xs" data-adm-my="မှတ်တမ်း မရှိသေးပါ" data-adm-en="No past campaigns yet">${escapeHtml(_admL("မှတ်တမ်း မရှိသေးပါ", "No past campaigns yet"))}</p>`;
             return;
         }
         box.innerHTML = list.map(c => `<div class="admp-card-item">
@@ -3414,7 +3425,7 @@ function mountSettingsAuxUi() {
             <div id="admp-bank-form-wrap" class="hidden admp-card-item mt-2">
                 <div class="admp-between mb-2">
                     <strong class="text-xs" id="admp-bank-form-title">➕ ${escapeHtml(_admL("ငွေလက်ခံ အကောင့်အသစ်", "New Payment Account"))}</strong>
-                    <button type="button" class="mini-chip" id="admp-bank-form-close" aria-label="${escapeHtml(t("toast_close"))}">✕</button>
+                    <button type="button" class="mini-chip" id="admp-bank-form-close" aria-label="${escapeHtml(t("toast_close"))}"><svg class="vcp-glyph-svg vcp-glyph-x" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
                 </div>
                 <div class="admp-row mb-2" id="admp-bank-presets"></div>
                 <div class="admp-stack">
@@ -3453,7 +3464,7 @@ function mountSettingsAuxUi() {
         npWrap.innerHTML = `
             <div class="admp-between">
                 <strong class="text-xs">➕ ${escapeHtml(_admL("ပရိုမို / ပက်ကေ့ချ် အသစ် ဖန်တီးရန်", "Create New Promo Plan"))}</strong>
-                <button type="button" class="mini-chip" id="admp-np-toggle" aria-label="${escapeHtml(_admL("ဖွင့်/ပိတ်မည်", "Toggle"))}">▾</button>
+                <button type="button" class="mini-chip" id="admp-np-toggle" aria-label="${escapeHtml(_admL("ဖွင့်/ပိတ်မည်", "Toggle"))}"><svg class="vcp-glyph-svg vcp-glyph-down" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
             </div>
             <div id="admp-np-body" class="hidden admp-stack mt-2">
                 <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("ပက်ကေ့ချ် ကုဒ်", "Plan Code"))}</label><input type="text" id="admp-np-code" class="studio-input text-xs" placeholder="promo_newyear"></div>
@@ -3466,7 +3477,11 @@ function mountSettingsAuxUi() {
                 <div class="admp-field"><label class="input-label text-xs">${escapeHtml(_admL("တံဆိပ် · မထည့်လည်းရ", "Badge · Optional"))}</label><input type="text" id="admp-np-badge" class="studio-input text-xs" placeholder="${escapeHtml(_admL("အထူး 🔥", "Promo 🔥"))}"></div>
                 <button type="button" class="btn gold-btn" style="width:100%" id="admp-np-save">➕ ${escapeHtml(_admL("ပက်ကေ့ချ် အသစ် ထုတ်ဝေမည်", "Publish New Plan"))}</button>
             </div>`;
-        document.getElementById("admp-np-toggle").onclick = () => document.getElementById("admp-np-body").classList.toggle("hidden");
+        document.getElementById("admp-np-toggle").onclick = () => {
+            const body = document.getElementById("admp-np-body");
+            const isOpen = body ? !body.classList.toggle("hidden") : false;
+            document.getElementById("admp-np-toggle")?.classList.toggle("is-open", isOpen);
+        };
         document.getElementById("admp-np-save").onclick = () => {
             const payload = {
                 code: (document.getElementById("admp-np-code").value || "").trim(),
@@ -3580,7 +3595,7 @@ function renderBankAccountsList() {
     const box = document.getElementById("admp-banks-list");
     if (!box) return;
     if (!_admProState.accounts.length) {
-        box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(_admL("အကောင့် မရှိသေးပါ", "No accounts configured"))}</p>`;
+        box.innerHTML = `<p class="text-muted text-xs" data-adm-my="အကောင့် မရှိသေးပါ" data-adm-en="No accounts configured">${escapeHtml(_admL("အကောင့် မရှိသေးပါ", "No accounts configured"))}</p>`;
         return;
     }
     box.innerHTML = _admProState.accounts.map(acc => {
@@ -3945,6 +3960,36 @@ function openAdminGpuSettingsShortcut() {
 }
 window.openAdminGpuSettingsShortcut = openAdminGpuSettingsShortcut;
 
+function renderAdminAnalytics(d) {
+    const body = document.getElementById("adm-analytics-body");
+    if (!body || !d) return;
+    // Route all MMK amounts through admFmtMmk()
+    const rev = d.revenue || {}, usg = d.usage || {}, c = d.costs || {}, tel = c.telemetry_summary || {}, exp = d.expiration || {};
+    const top = rev.top_package;
+    const topPkgsHtml = (rev.package_sales || []).slice(0, 4).map(p =>
+        `<div class="adm-cost-row"><span>${escapeHtml(p.name)} × ${p.orders}</span><b>${escapeHtml(admFmtMmk(p.revenue_mmk || 0))}</b></div>`
+    ).join("");
+    const avgJobMmk = c.avg_cost_job_mmk ?? c.avg_cost_per_job_mmk ?? 0;
+    const tokTotal = (tel.gemini_input_tokens || 0) + (tel.gemini_output_tokens || 0);
+    body.innerHTML = `
+        <div class="adm-analytics-grid">
+            <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_profit_lbl"))}</span><span class="stat-num ${(c.estimated_gross_profit_mmk || 0) >= 0 ? "text-green" : "text-danger"}">${escapeHtml(admFmtMmk(c.estimated_gross_profit_mmk || 0))}</span></div>
+            <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_cost_lbl"))}</span><span class="stat-num">$${(c.total_cost_usd || 0).toFixed(2)} · ${escapeHtml(admFmtMmk(c.total_cost_mmk || 0))}</span></div>
+            <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_arpu_lbl"))}</span><span class="stat-num" style="font-size:13px;">${escapeHtml(admFmtMmk(c.arpu_mmk || 0))} / ${escapeHtml(admFmtMmk(avgJobMmk))}</span></div>
+        </div>
+        <div class="mt-2 text-xs text-muted">${escapeHtml(_admL("အလုပ်စုစုပေါင်း", "Jobs"))}: ${usg.total_jobs || 0} (✓${usg.success_jobs || 0} / ✗${usg.failed_jobs || 0}) • ${admFmtCredits(usg.total_recap_credits_consumed || 0)} Credit, ${admFmtSecs(Number(usg.total_voice_minutes_consumed || 0) * 60)} • ${escapeHtml(_admL("ပြန်အမ်း", "Refunds"))}: ${admFmtCredits(usg.refunded_recap_credits || 0)} Credit</div>
+        <div class="adm-cost-row mt-2"><span>${escapeHtml(t("adm_exp_lbl"))} · ${escapeHtml(_admL("၇ ရက်အတွင်း", "≤7d"))}: <b>${exp.expiring_7d_count || 0}</b></span><b>-${admFmtCredits(exp.expired_recap_credits || 0)} Credit · -${admFmtSecs(Number(exp.expired_voice_minutes || 0) * 60)}</b></div>
+        ${top ? `<div class="mt-2"><div class="text-xs font-bold">${escapeHtml(t("adm_top_pkg_lbl"))}</div>${topPkgsHtml}</div>` : ""}
+        <div class="mt-2">
+            <div class="text-xs font-bold">${escapeHtml(t("adm_infra_lbl"))}</div>
+            <div class="adm-cost-row"><span>Gemini · ${tokTotal.toLocaleString()} ${escapeHtml(_admL("တိုကင်", "tokens"))}</span><b>$${(c.gemini_text_usd || 0).toFixed(2)}</b></div>
+            <div class="adm-cost-row"><span>Gemini ${escapeHtml(_admL("အသံ", "TTS"))}</span><b>$${(c.gemini_tts_usd || 0).toFixed(2)}</b></div>
+            <div class="adm-cost-row"><span>VoxCPM · ${escapeHtml(admFmtSecs(tel.gpu_runtime_seconds || 0))}</span><b>$${(c.gpu_usd || 0).toFixed(2)}</b></div>
+            <div class="adm-cost-row"><span>${escapeHtml(_admL("သိုလှောင်မှု", "Storage"))} · ${(tel.storage_gb || 0).toFixed(2)} GB</span><b>$${((c.storage_usd || 0) + (c.bandwidth_usd || 0)).toFixed(2)}</b></div>
+        </div>`;
+}
+window.renderAdminAnalytics = renderAdminAnalytics;
+
 async function loadAdminAnalytics(days = 30) {
     window._admAnalyticsDays = Number(days);
     window._admAnalyticsLoadedAt = Date.now();
@@ -3958,29 +4003,8 @@ async function loadAdminAnalytics(days = 30) {
         const res = await fetchWithTimeout(`/api/admin/analytics?days=${encodeURIComponent(days)}`, { headers: getAuthHeaders() });
         if (!res.ok) { admStateError(body, `loadAdminAnalytics(${days})`); return; }
         const d = await res.json();
-        const rev = d.revenue || {}, usg = d.usage || {}, c = d.costs || {}, tel = c.telemetry_summary || {}, exp = d.expiration || {};
-        const top = rev.top_package;
-        const topPkgsHtml = (rev.package_sales || []).slice(0, 4).map(p =>
-            `<div class="adm-cost-row"><span>${escapeHtml(p.name)} × ${p.orders}</span><b>${escapeHtml(admFmtMmk(p.revenue_mmk || 0))}</b></div>`
-        ).join("");
-        const avgJobMmk = c.avg_cost_job_mmk ?? c.avg_cost_per_job_mmk ?? 0;
-        const tokTotal = (tel.gemini_input_tokens || 0) + (tel.gemini_output_tokens || 0);
-        body.innerHTML = `
-            <div class="adm-analytics-grid">
-                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_profit_lbl"))}</span><span class="stat-num ${(c.estimated_gross_profit_mmk || 0) >= 0 ? "text-green" : "text-danger"}">${escapeHtml(admFmtMmk(c.estimated_gross_profit_mmk || 0))}</span></div>
-                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_cost_lbl"))}</span><span class="stat-num">$${(c.total_cost_usd || 0).toFixed(2)} · ${escapeHtml(admFmtMmk(c.total_cost_mmk || 0))}</span></div>
-                <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_arpu_lbl"))}</span><span class="stat-num" style="font-size:13px;">${escapeHtml(admFmtMmk(c.arpu_mmk || 0))} / ${escapeHtml(admFmtMmk(avgJobMmk))}</span></div>
-            </div>
-            <div class="mt-2 text-xs text-muted">${escapeHtml(_admL("အလုပ်စုစုပေါင်း", "Jobs"))}: ${usg.total_jobs || 0} (✓${usg.success_jobs || 0} / ✗${usg.failed_jobs || 0}) • ${admFmtCredits(usg.total_recap_credits_consumed || 0)} Credit, ${admFmtSecs(Number(usg.total_voice_minutes_consumed || 0) * 60)} • ${escapeHtml(_admL("ပြန်အမ်း", "Refunds"))}: ${admFmtCredits(usg.refunded_recap_credits || 0)} Credit</div>
-            <div class="adm-cost-row mt-2"><span>${escapeHtml(t("adm_exp_lbl"))} · ${escapeHtml(_admL("၇ ရက်အတွင်း", "≤7d"))}: <b>${exp.expiring_7d_count || 0}</b></span><b>-${admFmtCredits(exp.expired_recap_credits || 0)} Credit · -${admFmtSecs(Number(exp.expired_voice_minutes || 0) * 60)}</b></div>
-            ${top ? `<div class="mt-2"><div class="text-xs font-bold">${escapeHtml(t("adm_top_pkg_lbl"))}</div>${topPkgsHtml}</div>` : ""}
-            <div class="mt-2">
-                <div class="text-xs font-bold">${escapeHtml(t("adm_infra_lbl"))}</div>
-                <div class="adm-cost-row"><span>Gemini · ${tokTotal.toLocaleString()} ${escapeHtml(_admL("တိုကင်", "tokens"))}</span><b>$${(c.gemini_text_usd || 0).toFixed(2)}</b></div>
-                <div class="adm-cost-row"><span>Gemini ${escapeHtml(_admL("အသံ", "TTS"))}</span><b>$${(c.gemini_tts_usd || 0).toFixed(2)}</b></div>
-                <div class="adm-cost-row"><span>VoxCPM · ${escapeHtml(admFmtSecs(tel.gpu_runtime_seconds || 0))}</span><b>$${(c.gpu_usd || 0).toFixed(2)}</b></div>
-                <div class="adm-cost-row"><span>${escapeHtml(_admL("သိုလှောင်မှု", "Storage"))} · ${(tel.storage_gb || 0).toFixed(2)} GB</span><b>$${((c.storage_usd || 0) + (c.bandwidth_usd || 0)).toFixed(2)}</b></div>
-            </div>`;
+        window._lastAdminAnalytics = d;
+        renderAdminAnalytics(d);
     } catch (e) { admStateError(body, `loadAdminAnalytics(${days})`); }
 }
 window.loadAdminAnalytics = loadAdminAnalytics;
@@ -3996,7 +4020,7 @@ async function loadAdminRefunds() {
             <div class="vcp-tx-row">
                 <div><b>${escapeHtml(_admL("အသုံးပြုသူ", "User"))} ${rf.user_id}</b> • ${escapeHtml(rf.reference_id || "")}<br><span class="text-xs text-muted">${escapeHtml(rf.note || "")} • ${admFmtDate(rf.created_at)}</span></div>
                 <b>+${admFmtCredits(rf.recap_credits_refunded)} Credit · +${admFmtSecs(Number(rf.voice_minutes_refunded || 0) * 60)}</b>
-            </div>`).join("") : `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+            </div>`).join("") : `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
     } catch (e) { admStateError(el, "loadAdminRefunds()"); }
 }
 window.loadAdminRefunds = loadAdminRefunds;
@@ -4933,13 +4957,17 @@ function refreshAdminLanguageSurfaces() {
     if (Array.isArray(window._lastAdminUserJobs) && typeof renderAdminUserJobsList === "function") {
         renderAdminUserJobsList(window._lastAdminUserJobs);
     }
-    if (window._lastAdminGpuStatus && typeof renderAdminGpuStatus === "function") {
-        renderAdminGpuStatus(window._lastAdminGpuStatus);
+    if (window._lastAdminAnalytics && typeof renderAdminAnalytics === "function") {
+        renderAdminAnalytics(window._lastAdminAnalytics);
     }
     if (window._lastAdminGpuStatus && typeof renderAdminGpuStatus === "function") {
         renderAdminGpuStatus(window._lastAdminGpuStatus);
     }
     _syncAdminJobsFilterUi();
+    const incSheet = document.getElementById("income-detail-sheet");
+    if (incSheet && !incSheet.classList.contains("hidden") && window._lastIncomeDetailData && typeof renderIncomeDetailData === "function") {
+        renderIncomeDetailData(window._lastIncomeDetailData);
+    }
     const mediaModal = document.getElementById("admin-media-modal");
     if (mediaModal && !mediaModal.classList.contains("hidden") && window._lastAdminMediaModalState && typeof openAdminMediaModal === "function") {
         const ms = window._lastAdminMediaModalState;
@@ -4947,6 +4975,11 @@ function refreshAdminLanguageSurfaces() {
     }
     _syncBroadcastSubtitle();
     mountSettingsAuxUi();
+    if (typeof document !== "undefined" && document.querySelectorAll) {
+        document.querySelectorAll("[data-adm-my][data-adm-en]").forEach(el => {
+            el.textContent = _admL(el.getAttribute("data-adm-my") || "", el.getAttribute("data-adm-en") || "");
+        });
+    }
 }
 window.refreshAdminLanguageSurfaces = refreshAdminLanguageSurfaces;
 window.rerenderAdminLocaleSurfaces = refreshAdminLanguageSurfaces;
@@ -5048,7 +5081,7 @@ function renderAdminGpuStatus(d) {
     if (jobsEl) {
         const items = Array.isArray(td.jobs) ? td.jobs : [];
         if (!items.length) {
-            jobsEl.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+            jobsEl.innerHTML = `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
         } else {
             jobsEl.innerHTML = items.map(it => `
                 <div class="vcp-tx-row">
@@ -5142,8 +5175,8 @@ function renderAdminFreeGpuOverflow(fg) {
         : _admL("တန်းစီ လွတ်နေ", "Queue empty");
     setTxt("adm-fg-queue-sub", flushPending ? `${waitTxt} · ⚡ ${_admL("လွှတ်ရန်တင်ထား", "Flush pending")}` : waitTxt);
 
-    const floorUsd = Number(bal.min_balance_usd ?? 3.0);
-    const balTxt = bal.balance_est_usd != null ? `$${Number(bal.balance_est_usd).toFixed(2)}` : "—";
+    const floorUsd = Math.round(Number(bal.min_balance_usd ?? 3.0) * 100) / 100;
+    const balTxt = bal.balance_est_usd != null ? `$${(Math.round(Number(bal.balance_est_usd) * 100) / 100).toFixed(2)}` : "—";
     setTxt("adm-fg-floor-val", `${balTxt} / $${floorUsd.toFixed(2)}`);
     setTxt(
         "adm-fg-floor-sub",
@@ -5185,24 +5218,47 @@ function renderAdminFreeGpuOverflow(fg) {
         pauseBtn.innerText = t(key);
     }
 
-    setVal("adm-fg-budget", cfg.free_gpu_daily_budget_usd);
-    setVal("adm-fg-max-batches", cfg.free_gpu_max_batches_per_day);
-    setVal("adm-fg-batch-size", cfg.free_gpu_batch_size);
-    setVal("adm-fg-backstop-wait", cfg.free_gpu_backstop_wait_s);
-    setVal("adm-fg-backstop-min", cfg.free_gpu_backstop_min_jobs);
-    setVal("adm-fg-min-balance", cfg.free_gpu_min_balance_usd);
-    setVal("adm-fg-per-user", cfg.free_gpu_max_jobs_per_user_per_day);
-    setVal("adm-fg-promote-resumes", cfg.free_gpu_promote_after_resumes);
+    const fmtUsd = (v) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? (Math.round(n * 100) / 100).toFixed(2) : "";
+    };
+    const setUsdVal = (id, v) => {
+        if (v === undefined || v === null) return;
+        const s = fmtUsd(v);
+        if (s !== "") setVal(id, s);
+    };
+    const setIntVal = (id, v) => {
+        if (v === undefined || v === null) return;
+        const n = Number(v);
+        if (Number.isFinite(n)) setVal(id, String(Math.round(n)));
+    };
+
+    setUsdVal("adm-fg-budget", cfg.free_gpu_daily_budget_usd);
+    setIntVal("adm-fg-max-batches", cfg.free_gpu_max_batches_per_day);
+    setIntVal("adm-fg-batch-size", cfg.free_gpu_batch_size);
+    setIntVal("adm-fg-backstop-wait", cfg.free_gpu_backstop_wait_s);
+    setIntVal("adm-fg-backstop-min", cfg.free_gpu_backstop_min_jobs);
+    setUsdVal("adm-fg-min-balance", cfg.free_gpu_min_balance_usd);
+    setIntVal("adm-fg-per-user", cfg.free_gpu_max_jobs_per_user_per_day);
+    setIntVal("adm-fg-promote-resumes", cfg.free_gpu_promote_after_resumes);
 
     const defPrefix = _admL("မူလ", "Default");
-    if (defs.free_gpu_daily_budget_usd != null) setTxt("adm-fg-budget-def", `${defPrefix} $${Number(defs.free_gpu_daily_budget_usd).toFixed(2)}`);
-    if (defs.free_gpu_max_batches_per_day != null) setTxt("adm-fg-max-batches-def", `${defPrefix} ${defs.free_gpu_max_batches_per_day}`);
-    if (defs.free_gpu_batch_size != null) setTxt("adm-fg-batch-size-def", `${defPrefix} ${defs.free_gpu_batch_size}`);
-    if (defs.free_gpu_backstop_wait_s != null) setTxt("adm-fg-backstop-wait-def", `${defPrefix} ${defs.free_gpu_backstop_wait_s}`);
-    if (defs.free_gpu_backstop_min_jobs != null) setTxt("adm-fg-backstop-min-def", `${defPrefix} ${defs.free_gpu_backstop_min_jobs}`);
-    if (defs.free_gpu_min_balance_usd != null) setTxt("adm-fg-min-balance-def", `${defPrefix} $${Number(defs.free_gpu_min_balance_usd).toFixed(2)}`);
-    if (defs.free_gpu_max_jobs_per_user_per_day != null) setTxt("adm-fg-per-user-def", `${defPrefix} ${defs.free_gpu_max_jobs_per_user_per_day}`);
-    if (defs.free_gpu_promote_after_resumes != null) setTxt("adm-fg-promote-resumes-def", `${defPrefix} ${defs.free_gpu_promote_after_resumes}`);
+    const setDefUsd = (id, v, fallback) => {
+        const s = fmtUsd(v != null ? v : fallback);
+        if (s !== "") setTxt(id, `${defPrefix} $${s}`);
+    };
+    const setDefInt = (id, v, fallback) => {
+        const n = Number(v != null ? v : fallback);
+        setTxt(id, `${defPrefix} ${Number.isFinite(n) ? Math.round(n) : fallback}`);
+    };
+    setDefUsd("adm-fg-budget-def", defs.free_gpu_daily_budget_usd, 0.50);
+    setDefInt("adm-fg-max-batches-def", defs.free_gpu_max_batches_per_day, 6);
+    setDefInt("adm-fg-batch-size-def", defs.free_gpu_batch_size, 10);
+    setDefInt("adm-fg-backstop-wait-def", defs.free_gpu_backstop_wait_s, 7200);
+    setDefInt("adm-fg-backstop-min-def", defs.free_gpu_backstop_min_jobs, 5);
+    setDefUsd("adm-fg-min-balance-def", defs.free_gpu_min_balance_usd, 3.00);
+    setDefInt("adm-fg-per-user-def", defs.free_gpu_max_jobs_per_user_per_day, 1);
+    setDefInt("adm-fg-promote-resumes-def", defs.free_gpu_promote_after_resumes, 6);
 }
 
 async function saveAdminFreeGpuSettings(btnEl) {
@@ -5485,7 +5541,11 @@ function _monolithRenderSparkline(dailyMap) {
     }));
     if (!_monolithSparkDays.length) {
         barsEl.innerHTML = "";
-        if (capEl) capEl.textContent = _admL("၇ ရက်အတွင်း ဝင်ငွေမှတ်တမ်း မရှိသေးပါ", "No 7-day revenue data yet");
+        if (capEl) {
+            capEl.setAttribute("data-adm-my", "၇ ရက်အတွင်း ဝင်ငွေမှတ်တမ်း မရှိသေးပါ");
+            capEl.setAttribute("data-adm-en", "No 7-day revenue data yet");
+            capEl.textContent = _admL("၇ ရက်အတွင်း ဝင်ငွေမှတ်တမ်း မရှိသေးပါ", "No 7-day revenue data yet");
+        }
         return;
     }
     if (_monolithSparkSel < 0 || _monolithSparkSel >= _monolithSparkDays.length) {
@@ -5573,7 +5633,7 @@ function _monolithRenderPricingSummary(plans) {
     if (!box) return;
     const list = Array.isArray(plans) ? plans : [];
     if (!list.length) {
-        box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+        box.innerHTML = `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
         return;
     }
     const filtered = _monolithPricingFilter === "all" ? list : list.filter(p => {
@@ -5581,7 +5641,7 @@ function _monolithRenderPricingSummary(plans) {
         return g === _monolithPricingFilter;
     });
     if (!filtered.length) {
-        box.innerHTML = `<p class="text-muted text-xs">${escapeHtml(t("admin_empty"))}</p>`;
+        box.innerHTML = `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
         return;
     }
     box.innerHTML = filtered.map(p => {
@@ -5597,7 +5657,7 @@ function _monolithRenderPricingSummary(plans) {
                 <span class="monolith-price-name">${escapeHtml(title)}</span>
                 <span class="monolith-price-meta tabular">${escapeHtml(code)} · ${escapeHtml(vLabel)}${escapeHtml(offTag)}</span>
             </span>
-            <span class="monolith-price-right tabular">${escapeHtml(admFmtMmk(p.price_mmk || 0))} <span class="monolith-price-chev" aria-hidden="true">›</span></span>
+            <span class="monolith-price-right tabular">${escapeHtml(admFmtMmk(p.price_mmk || 0))} <span class="monolith-price-chev" aria-hidden="true"><svg class="vcp-glyph-svg vcp-glyph-right" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></span></span>
         </button>`;
     }).join("");
 }
