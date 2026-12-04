@@ -215,6 +215,7 @@ def _default_free_state(day: str | None = None) -> dict[str, Any]:
         "last_block_reason": "",
         "last_block_ts": 0.0,
         "cap_alerted_day": "",
+        "breaker": {"open_until": 0.0, "reason": "", "opened_at": 0.0},
     }
 
 
@@ -236,6 +237,19 @@ def _normalize_free_state(raw: Mapping[str, Any] | None, *, now: float | None = 
     except (TypeError, ValueError):
         base["last_block_ts"] = 0.0
     base["cap_alerted_day"] = str(raw.get("cap_alerted_day") or "")[:16]
+
+    raw_br = raw.get("breaker")
+    if isinstance(raw_br, Mapping):
+        br = base["breaker"]
+        try:
+            br["open_until"] = max(0.0, float(raw_br.get("open_until") or 0.0))
+        except (TypeError, ValueError):
+            br["open_until"] = 0.0
+        br["reason"] = str(raw_br.get("reason") or "")[:64]
+        try:
+            br["opened_at"] = max(0.0, float(raw_br.get("opened_at") or 0.0))
+        except (TypeError, ValueError):
+            br["opened_at"] = 0.0
 
     raw_ut = raw.get("user_text_ts")
     if isinstance(raw_ut, Mapping):
@@ -408,6 +422,65 @@ def record_free_block_reason(reason: str, *, now: float | None = None) -> None:
         logger.debug("free_gpu: record_free_block_reason failed", exc_info=True)
 
 
+def free_breaker_open(
+    free_state: Mapping[str, Any] | None = None,
+    *,
+    now: float | None = None,
+) -> bool:
+    """Return True when the free-lane circuit breaker in ``aj_gpu:free_state`` is open."""
+    ts = time.time() if now is None else float(now)
+    st = _normalize_free_state(free_state, now=ts) if free_state is not None else load_free_state(now=ts)
+    try:
+        return float((st.get("breaker") or {}).get("open_until") or 0.0) > ts
+    except (TypeError, ValueError):
+        return False
+
+
+def trip_free_breaker(
+    reason: str,
+    *,
+    cooldown_s: float | None = None,
+    now: float | None = None,
+) -> None:
+    """Trip the free-lane circuit breaker in ``aj_gpu:free_state`` (isolated from paid ``aj_gpu:state``)."""
+    from app.services import gpu_runpod as _gpu_mod
+
+    ts = time.time() if now is None else float(now)
+    dur = _gpu_mod.breaker_cooldown_s() if cooldown_s is None else max(1.0, float(cooldown_s))
+
+    def _mut(st: dict[str, Any]) -> None:
+        br = st.setdefault("breaker", {"open_until": 0.0, "reason": "", "opened_at": 0.0})
+        was_open = float(br.get("open_until") or 0.0) > ts
+        br["open_until"] = max(float(br.get("open_until") or 0.0), ts + dur)
+        br["reason"] = str(reason or "")[:64]
+        if not was_open:
+            br["opened_at"] = ts
+            logger.warning("free_gpu_breaker transition=open reason=%s cooldown_s=%.0f", reason, dur)
+
+    try:
+        update_free_state(_mut, now=ts)
+    except Exception:
+        logger.debug("free_gpu: trip_free_breaker failed", exc_info=True)
+
+
+def clear_free_breaker(*, only_if_reason: str | None = None) -> None:
+    """Clear the free-lane circuit breaker in ``aj_gpu:free_state`` (optionally matching reason)."""
+    def _mut(st: dict[str, Any]) -> None:
+        br = st.setdefault("breaker", {"open_until": 0.0, "reason": "", "opened_at": 0.0})
+        cur_reason = str(br.get("reason") or "")
+        if only_if_reason is not None and cur_reason != str(only_if_reason):
+            return
+        if float(br.get("open_until") or 0.0) > time.time():
+            logger.info("free_gpu_breaker transition=closed reason=%s", only_if_reason or "manual_clear")
+        br["open_until"] = 0.0
+        br["reason"] = ""
+
+    try:
+        update_free_state(_mut)
+    except Exception:
+        logger.debug("free_gpu: clear_free_breaker failed", exc_info=True)
+
+
 def record_free_gpu_promotion(
     user_id: int,
     text: str | None,
@@ -572,12 +645,32 @@ def project_free_job_exec_s(
     return round(max(FREE_PROJECTION_IO_S_PER_SLICE, exec_s), 3)
 
 
+def _resolve_free_account_name(
+    account_name: str | None = None,
+    *,
+    configured: bool | None = None,
+    has_reserve_state: bool = False,
+) -> str:
+    """Resolve whether the free lane is backed by ``reserve`` or falls back to ``primary``."""
+    from app.services import gpu_runpod as _gpu_mod
+
+    if account_name is not None:
+        return str(account_name).strip().lower() or "primary"
+    if configured is True:
+        return "reserve" if (has_reserve_state or _gpu_mod.reserve_env_configured()) else "primary"
+    if configured is False:
+        return "primary"
+    acct = _gpu_mod.resolve_reserve_account()
+    return acct.name if acct is not None else "primary"
+
+
 def project_free_batch_cost_usd(
     job_specs: Sequence[Mapping[str, Any]],
     *,
     cold_start_s: float = FREE_PROJECTION_COLD_START_S,
     cost_per_s: float | None = None,
     k: float | None = None,
+    account_name: str | None = None,
 ) -> float:
     """Project reconciled USD cost for a batch of free jobs sharing ONE cold start."""
     if not job_specs:
@@ -585,7 +678,12 @@ def project_free_batch_cost_usd(
     from app.services import gpu_runpod as _gpu_mod
 
     rate = _gpu_mod.cost_per_s_usd() if cost_per_s is None else max(0.0, float(cost_per_s))
-    mult_k = _gpu_mod.reconcile_k() if k is None else max(0.1, float(k))
+    if k is None:
+        acct_name = _resolve_free_account_name(account_name)
+        wallet_st = _gpu_mod.load_reserve_state() if acct_name == "reserve" else _gpu_mod.load_state()
+        mult_k = _gpu_mod.reconcile_k(wallet_st)
+    else:
+        mult_k = max(0.1, float(k))
     exec_total = 0.0
     for spec in job_specs:
         exec_total += project_free_job_exec_s(
@@ -607,6 +705,7 @@ def trim_batch_to_budget(
     cold_start_s: float = FREE_PROJECTION_COLD_START_S,
     cost_per_s: float | None = None,
     k: float | None = None,
+    account_name: str | None = None,
 ) -> tuple[list[dict[str, Any]], float, str]:
     """Return ``(fitted_specs, projected_usd, block_reason)`` by trimming from the tail.
 
@@ -633,7 +732,7 @@ def trim_batch_to_budget(
     for n in range(len(specs), 0, -1):
         prefix = specs[:n]
         proj = project_free_batch_cost_usd(
-            prefix, cold_start_s=cold_start_s, cost_per_s=cost_per_s, k=k
+            prefix, cold_start_s=cold_start_s, cost_per_s=cost_per_s, k=k, account_name=account_name
         )
         fits_floor = (bal - FREE_BALANCE_SAFETY_MULT * proj) >= floor - 1e-9
         fits_budget = (spent + proj) <= budget + 1e-9
@@ -681,6 +780,7 @@ def check_promotion_guards(
     text: str | None,
     *,
     free_state: Mapping[str, Any] | None = None,
+    reserve_state: Mapping[str, Any] | None = None,
     now: float | None = None,
     enabled: bool | None = None,
     max_per_user_day: int | None = None,
@@ -688,6 +788,7 @@ def check_promotion_guards(
     """Evaluate promotion eligibility for Trigger A / Trigger B.
 
     - Flag OFF -> refused (`disabled`) — legacy park expiry / fail-fast runs byte-identically.
+    - Depleted reserve -> refused (`reserve_depleted`) — fail/expire normally without parking onto an empty reserve.
     - Queue paused does NOT block promotion (§4 Round 2).
     - Enforces per-user/Yangon-day cap, per-user 24 h text-hash dedup, and
       cross-account same-text anti-Sybil cap (>= 2 accounts/day).
@@ -698,6 +799,18 @@ def check_promotion_guards(
 
     ts = time.time() if now is None else float(now)
     st = _normalize_free_state(free_state, now=ts) if free_state is not None else load_free_state(now=ts)
+
+    from app.services import gpu_runpod as _gpu_mod
+
+    br = st.get("breaker") or {}
+    br_reason = str(br.get("reason") or "")
+    if free_breaker_open(st, now=ts) and br_reason in ("submit_insufficient_funds", "balance_zero"):
+        return GuardDecision(False, "reserve_depleted")
+    rst = reserve_state if reserve_state is not None else _gpu_mod.load_reserve_state()
+    res_bal, _res_fresh = _gpu_mod.balance_estimate(rst, now=ts)
+    if res_bal is not None and res_bal <= 0.0:
+        return GuardDecision(False, "reserve_depleted")
+
     uid_s = str(int(user_id))
     cap_u = free_gpu_max_jobs_per_user_per_day() if max_per_user_day is None else max(0, int(max_per_user_day))
 
@@ -724,6 +837,8 @@ def check_pre_dispatch_guards(
     *,
     free_state: Mapping[str, Any] | None = None,
     gpu_state: Mapping[str, Any] | None = None,
+    reserve_state: Mapping[str, Any] | None = None,
+    account_name: str | None = None,
     now: float | None = None,
     queued_paid: bool = False,
     active_paid_gpu: int = 0,
@@ -743,20 +858,32 @@ def check_pre_dispatch_guards(
     if free_gpu_queue_paused():
         return GuardDecision(False, "paused")
 
-    is_cfg = _gpu_mod.gpu_configured() if configured is None else bool(configured)
+    is_cfg = _gpu_mod.free_gpu_configured() if configured is None else bool(configured)
     if not is_cfg:
         return GuardDecision(False, "not_configured")
 
     ts = time.time() if now is None else float(now)
     fst = _normalize_free_state(free_state, now=ts) if free_state is not None else load_free_state(now=ts)
-    gst = gpu_state if gpu_state is not None else _gpu_mod.load_state()
+    acct_name = _resolve_free_account_name(
+        account_name,
+        configured=configured,
+        has_reserve_state=(reserve_state is not None),
+    )
 
-    if _gpu_mod.breaker_open(gst, now=ts):
-        return GuardDecision(False, "breaker")
-
-    bal_est, fresh = _gpu_mod.balance_estimate(gst, now=ts)
-    if bal_est is None or (not fresh) or bal_est < free_gpu_min_balance_usd():
-        return GuardDecision(False, "floor")
+    if acct_name == "reserve":
+        if free_breaker_open(fst, now=ts):
+            return GuardDecision(False, "breaker")
+        rst = reserve_state if reserve_state is not None else _gpu_mod.load_reserve_state()
+        bal_est, fresh = _gpu_mod.balance_estimate(rst, now=ts)
+        if bal_est is None or (not fresh) or bal_est <= 0.0 or bal_est < free_gpu_min_balance_usd():
+            return GuardDecision(False, "floor")
+    else:
+        gst = gpu_state if gpu_state is not None else _gpu_mod.load_state()
+        if _gpu_mod.breaker_open(gst, now=ts):
+            return GuardDecision(False, "breaker")
+        bal_est, fresh = _gpu_mod.balance_estimate(gst, now=ts)
+        if bal_est is None or (not fresh) or bal_est < free_gpu_min_balance_usd():
+            return GuardDecision(False, "floor")
 
     max_batches = free_gpu_max_batches_per_day()
     if max_batches <= 0 or int(fst.get("batches_dispatched") or 0) >= max_batches:
@@ -828,6 +955,9 @@ __all__ = [
     "record_free_spend",
     "record_paid_gpu_finished_ts",
     "record_free_block_reason",
+    "free_breaker_open",
+    "trip_free_breaker",
+    "clear_free_breaker",
     "record_free_gpu_promotion",
     "record_free_gpu_rescue",
     "release_free_gpu_promotion_on_cancel",

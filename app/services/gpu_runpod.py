@@ -54,6 +54,7 @@ logger = logging.getLogger(__name__)
 # ── Constants ────────────────────────────────────────────────────────
 
 GPU_STATE_STORE_KEY = "aj_gpu:state"
+RESERVE_GPU_STATE_STORE_KEY = "aj_gpu:reserve_state"
 GPU_MODES = ("off", "admin", "canary", "paid")
 
 RUNPOD_API_BASE = "https://api.runpod.ai/v2"
@@ -687,6 +688,46 @@ def gpu_configured() -> bool:
     return resolve_account() is not None
 
 
+_FREE_RESERVE_FALLBACK_LOGGED = False
+_FREE_RESERVE_LOG_LOCK = threading.Lock()
+
+
+def _reserve_env_pair() -> tuple[str, str]:
+    key = (os.environ.get("RUNPOD_API_KEY_RESERVE") or "").strip()
+    ep = (os.environ.get("RUNPOD_ENDPOINT_ID_RESERVE") or "").strip()
+    return key, ep
+
+
+def reserve_env_configured() -> bool:
+    """True when both ``RUNPOD_API_KEY_RESERVE`` and ``RUNPOD_ENDPOINT_ID_RESERVE`` are set."""
+    key, ep = _reserve_env_pair()
+    return bool(key and ep)
+
+
+def resolve_reserve_account() -> Optional[RunPodAccount]:
+    """Resolve the reserve RunPod account for Free GPU Batch Overflow.
+
+    Uses the ``_RESERVE`` env pair when both values are present; otherwise falls
+    back through ``resolve_account()`` (D10-style) and logs once per process.
+    """
+    global _FREE_RESERVE_FALLBACK_LOGGED
+    key, ep = _reserve_env_pair()
+    if key and ep:
+        return RunPodAccount("reserve", key, ep)
+    with _FREE_RESERVE_LOG_LOCK:
+        if not _FREE_RESERVE_FALLBACK_LOGGED:
+            _FREE_RESERVE_FALLBACK_LOGGED = True
+            logger.warning(
+                "gpu_account: free reserve RunPod key/endpoint is not provisioned; "
+                "using resolve_account()"
+            )
+    return resolve_account()
+
+
+def free_gpu_configured() -> bool:
+    return resolve_reserve_account() is not None
+
+
 # ── aj_gpu:state ────────────────────────────────────────────────────
 
 _STATE_LOCK = threading.Lock()
@@ -788,6 +829,107 @@ def update_state(mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
     return state
 
 
+# ── aj_gpu:reserve_state (isolated reserve balance & reconcile) ─────
+
+_RESERVE_STATE_LOCK = threading.Lock()
+_MEM_RESERVE_STATE: dict[str, Any] = {}
+_RESERVE_STATE_CACHE: tuple[float, dict[str, Any]] | None = None
+
+
+def _default_reserve_state() -> dict[str, Any]:
+    return {
+        "balance": {
+            "usd": None,
+            "ts": 0.0,
+            "account": "reserve",
+            "spend_per_hr_usd": 0.0,
+            "prev_usd": None,
+        },
+        "health": {
+            "ts": 0.0,
+            "workers": {},
+            "jobs": {},
+        },
+        "spend_since_snapshot_usd": 0.0,
+        "reconcile": {
+            "k": DEFAULT_RECONCILE_K,
+            "day": "",
+            "est_sum_usd": 0.0,
+            "raw_sum_usd": 0.0,
+            "actual_delta_usd": None,
+            "ts": 0.0,
+            "day_start_balance": None,
+        },
+        "last_check_ts": 0.0,
+    }
+
+
+def _merge_reserve_defaults(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    base = _default_reserve_state()
+    if not isinstance(raw, Mapping):
+        return base
+    for key, val in raw.items():
+        if isinstance(base.get(key), dict) and isinstance(val, Mapping):
+            merged = dict(base[key])
+            merged.update(dict(val))
+            base[key] = merged
+        else:
+            base[key] = val
+    return base
+
+
+def load_reserve_state(*, force: bool = False) -> dict[str, Any]:
+    """Read ``aj_gpu:reserve_state`` (5 s in-process cache; in-memory fallback)."""
+    global _RESERVE_STATE_CACHE
+    now = time.time()
+    if (
+        not force
+        and _RESERVE_STATE_CACHE is not None
+        and (now - _RESERVE_STATE_CACHE[0]) < STATE_CACHE_TTL_S
+    ):
+        return json.loads(json.dumps(_RESERVE_STATE_CACHE[1]))
+    raw = None
+    try:
+        raw = botsetting_sync_read(RESERVE_GPU_STATE_STORE_KEY)
+    except Exception:
+        raw = None
+    parsed: Any = None
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = None
+    with _RESERVE_STATE_LOCK:
+        if parsed is None:
+            parsed = dict(_MEM_RESERVE_STATE) if _MEM_RESERVE_STATE else None
+        state = _merge_reserve_defaults(parsed)
+        _RESERVE_STATE_CACHE = (now, json.loads(json.dumps(state)))
+    return state
+
+
+def save_reserve_state(state: Mapping[str, Any]) -> bool:
+    global _RESERVE_STATE_CACHE, _MEM_RESERVE_STATE
+    clean = _merge_reserve_defaults(state)
+    try:
+        payload = json.dumps(clean, separators=(",", ":"))
+    except Exception:
+        return False
+    with _RESERVE_STATE_LOCK:
+        _MEM_RESERVE_STATE = json.loads(payload)
+        _RESERVE_STATE_CACHE = (time.time(), json.loads(payload))
+    try:
+        return bool(botsetting_sync_write(RESERVE_GPU_STATE_STORE_KEY, payload))
+    except Exception:
+        return False
+
+
+def update_reserve_state(mutator: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
+    state = load_reserve_state(force=True)
+    mutator(state)
+    save_reserve_state(state)
+    return state
+
+
 _REROUTE_LOCK = threading.Lock()
 _REROUTED_JOBS: dict[str, dict[str, Any]] = {}
 
@@ -877,11 +1019,15 @@ def dump_gpu_route_state(state: Mapping[str, Any]) -> str:
 
 
 def reset_gpu_state_for_tests() -> None:
-    global _STATE_CACHE, _MEM_STATE, _RESERVE_FALLBACK_LOGGED
+    global _STATE_CACHE, _MEM_STATE, _RESERVE_FALLBACK_LOGGED, _FREE_RESERVE_FALLBACK_LOGGED
+    global _MEM_RESERVE_STATE, _RESERVE_STATE_CACHE
     global _MEM_RECAP_STATE, _RECAP_STATE_CACHE, _RECAP_GPU_ACTIVE_SLOTS
     with _STATE_LOCK:
         _MEM_STATE = {}
         _STATE_CACHE = None
+    with _RESERVE_STATE_LOCK:
+        _MEM_RESERVE_STATE = {}
+        _RESERVE_STATE_CACHE = None
     with _RECAP_STATE_LOCK:
         _MEM_RECAP_STATE = {}
         _RECAP_STATE_CACHE = None
@@ -891,6 +1037,7 @@ def reset_gpu_state_for_tests() -> None:
     with _REROUTE_LOCK:
         _REROUTED_JOBS.clear()
     _RESERVE_FALLBACK_LOGGED = False
+    _FREE_RESERVE_FALLBACK_LOGGED = False
     try:
         from app.services import free_gpu_overflow as _free_gpu
 
@@ -991,6 +1138,20 @@ def job_cost_estimate_usd(
     return round(cost_per_s_usd() * secs * reconcile_k(state), 6)
 
 
+def _accumulate_spend_in_state(
+    st: dict[str, Any],
+    *,
+    amt: float,
+    raw_usd: float | None = None,
+) -> None:
+    st["spend_since_snapshot_usd"] = round(float(st.get("spend_since_snapshot_usd") or 0.0) + amt, 6)
+    rec = st.setdefault("reconcile", {})
+    cur_k = reconcile_k(st)
+    eff_raw = max(0.0, float(raw_usd)) if raw_usd is not None else (amt / cur_k if cur_k > 0 else amt)
+    rec["est_sum_usd"] = round(float(rec.get("est_sum_usd") or 0.0) + amt, 6)
+    rec["raw_sum_usd"] = round(float(rec.get("raw_sum_usd") or 0.0) + eff_raw, 6)
+
+
 def record_spend(
     cost_usd: float,
     *,
@@ -999,29 +1160,29 @@ def record_spend(
     gpu_s: float = 0.0,
     cold_s: float = 0.0,
     now: float | None = None,
+    account_name: str | None = None,
 ) -> None:
-    """Accumulate a slice/job cost estimate against the shared RunPod balance snapshot.
+    """Accumulate a slice/job cost estimate against the matching RunPod account state.
 
-    Both paid (``provider="runpod"``) and free overflow (``provider="runpod_free"``)
-    slices MUST call this so ``spend_since_snapshot_usd`` and ``reconcile.raw_sum_usd``
-    stay matched to the single RunPod account ``clientBalance`` (preventing reconcile
-    factor ``k`` drift). When ``provider="runpod_free"``, free daily spend is also
-    ledgered separately in ``aj_gpu:free_state``.
+    When ``account_name == "reserve"``, updates ``aj_gpu:reserve_state`` and
+    leaves ``aj_gpu:state`` (primary balance & reconcile ``k``) untouched.
+    When ``account_name is None`` (or any non-reserve account), updates
+    ``aj_gpu:state`` as before. When ``provider="runpod_free"``, free daily
+    spend is also ledgered separately in ``aj_gpu:free_state``.
     """
     amt = max(0.0, float(cost_usd or 0.0))
     if amt <= 0:
         return
 
     def _mut(st: dict[str, Any]) -> None:
-        st["spend_since_snapshot_usd"] = round(float(st.get("spend_since_snapshot_usd") or 0.0) + amt, 6)
-        rec = st.setdefault("reconcile", {})
-        cur_k = reconcile_k(st)
-        eff_raw = max(0.0, float(raw_usd)) if raw_usd is not None else (amt / cur_k if cur_k > 0 else amt)
-        rec["est_sum_usd"] = round(float(rec.get("est_sum_usd") or 0.0) + amt, 6)
-        rec["raw_sum_usd"] = round(float(rec.get("raw_sum_usd") or 0.0) + eff_raw, 6)
+        _accumulate_spend_in_state(st, amt=amt, raw_usd=raw_usd)
 
+    acct_norm = str(account_name).strip().lower() if account_name is not None else ""
     try:
-        update_state(_mut)
+        if acct_norm == "reserve":
+            update_reserve_state(_mut)
+        else:
+            update_state(_mut)
     except Exception:
         logger.debug("gpu: record_spend failed", exc_info=True)
 
@@ -1194,6 +1355,8 @@ class RunPodClient:
         http: Any = None,
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
+        breaker_scope: str | None = None,
+        trip_breaker_fn: Optional[Callable[..., None]] = None,
     ) -> None:
         self.account = account
         self._own_http = http is None
@@ -1204,6 +1367,19 @@ class RunPodClient:
         self.http = http
         self._sleep = sleep
         self._mono = monotonic
+        self._breaker_scope = breaker_scope
+        self._trip_breaker_fn = trip_breaker_fn
+
+    def _trip_breaker(self, reason: str, *, cooldown_s: float | None = None) -> None:
+        if self._trip_breaker_fn is not None:
+            self._trip_breaker_fn(reason, cooldown_s=cooldown_s)
+            return
+        if self._breaker_scope == "free":
+            from app.services import free_gpu_overflow as _free_gpu
+
+            _free_gpu.trip_free_breaker(reason, cooldown_s=cooldown_s)
+            return
+        trip_breaker(reason, cooldown_s=cooldown_s)
 
     # -- plumbing --
     @property
@@ -1261,7 +1437,7 @@ class RunPodClient:
             pending = GpuUnavailableError(f"submit_{last_word}", "submit failed after retries")
             if attempt < SUBMIT_TRANSIENT_RETRIES:
                 self._sleep(SUBMIT_RETRY_BACKOFF_S[min(attempt, len(SUBMIT_RETRY_BACKOFF_S) - 1)])
-        trip_breaker(
+        self._trip_breaker(
             f"submit_{last_word}",
             cooldown_s=(breaker_cooldown_s() * 6) if last_code == 402 else None,
         )
@@ -1407,7 +1583,7 @@ class RunPodClient:
                         throttled_since = throttled_since if throttled_since is not None else now
                         if (now - throttled_since) >= THROTTLED_EMPTY_SUSTAIN_S:
                             self.cancel(job_id)
-                            trip_breaker("throttled_empty")
+                            self._trip_breaker("throttled_empty")
                             pending = GpuUnavailableError("throttled", "endpoint throttled with no workers")
                             break
                     else:
@@ -1507,13 +1683,28 @@ def health_throttled_empty(hp: Mapping[str, Any]) -> bool:
 _CLIENT_FACTORY: Optional[Callable[[RunPodAccount], RunPodClient]] = None
 
 
-def make_client(account: Optional[RunPodAccount] = None) -> Optional[RunPodClient]:
+def make_client(
+    account: Optional[RunPodAccount] = None,
+    *,
+    breaker_scope: str | None = None,
+    trip_breaker_fn: Optional[Callable[..., None]] = None,
+) -> Optional[RunPodClient]:
     acct = account or resolve_account()
     if acct is None:
         return None
     if _CLIENT_FACTORY is not None:
-        return _CLIENT_FACTORY(acct)
-    return RunPodClient(acct)
+        cl = _CLIENT_FACTORY(acct)
+        if cl is not None:
+            if breaker_scope is not None:
+                cl._breaker_scope = breaker_scope
+            if trip_breaker_fn is not None:
+                cl._trip_breaker_fn = trip_breaker_fn
+        return cl
+    return RunPodClient(
+        acct,
+        breaker_scope=breaker_scope,
+        trip_breaker_fn=trip_breaker_fn,
+    )
 
 
 def set_client_factory_for_tests(factory: Optional[Callable[[RunPodAccount], RunPodClient]]) -> None:
@@ -1654,6 +1845,74 @@ def _yangon_day(ts: float) -> str:
     return time.strftime("%Y-%m-%d", time.gmtime(ts + 6.5 * 3600))
 
 
+def _apply_balance_and_reconcile(
+    st: dict[str, Any],
+    *,
+    bal: Optional[BalanceResult],
+    spend_per_hr_usd: float,
+    account_name: str,
+    ts: float,
+) -> Optional[float]:
+    """Update balance snapshot and reconcile factor ``k`` in a GPU account state dict."""
+    rec = st.setdefault("reconcile", {})
+    day = _yangon_day(ts)
+    prev_bal = st.get("balance") or {}
+    prev_usd = prev_bal.get("usd")
+    prev_account = str(prev_bal.get("account") or "")
+    same_account = (not prev_account) or (prev_account == account_name)
+    prev_tick_usd: Optional[float] = (
+        float(prev_usd) if (prev_usd is not None and same_account) else None
+    )
+    if bal is not None:
+        est_since = float(st.get("spend_since_snapshot_usd") or 0.0)
+        # Reconcile `k` against measured balance delta (`actual_delta_usd / raw_sum_usd`
+        # since `day_start_balance`, idempotent across intra-day snapshots + day rollover).
+        if prev_usd is not None and float(bal) > float(prev_usd) + 0.01:
+            # Account top-up or account switch: re-anchor day baseline cleanly.
+            rec["day"] = day
+            rec["day_start_balance"] = float(bal)
+            rec["est_sum_usd"] = 0.0
+            rec["raw_sum_usd"] = 0.0
+            rec["actual_delta_usd"] = 0.0
+            rec["ts"] = ts
+        else:
+            if rec.get("day_start_balance") is not None:
+                actual = max(0.0, float(rec["day_start_balance"]) - float(bal))
+                est_sum = float(rec.get("est_sum_usd") or 0.0)
+                raw_sum = float(rec.get("raw_sum_usd") or 0.0)
+                if raw_sum <= 0.0 and est_sum > 0.0:
+                    raw_sum = est_sum / max(0.01, float(rec.get("k") or DEFAULT_RECONCILE_K))
+                rec["actual_delta_usd"] = round(actual, 6)
+                if raw_sum >= RECONCILE_MIN_SAMPLE_USD and actual > 0:
+                    k_old = float(rec.get("k") or DEFAULT_RECONCILE_K)
+                    k_new = min(RECONCILE_K_MAX, max(RECONCILE_K_MIN, actual / raw_sum))
+                    rec["k"] = round(k_new, 4)
+                    rec["ts"] = ts
+                    if abs(k_new - k_old) >= 0.0005:
+                        logger.info(
+                            "gpu_reconcile account=%s day=%s est_sum_usd=%.4f raw_sum_usd=%.4f actual_delta_usd=%.4f k_old=%.3f k_new=%.3f",
+                            account_name, rec.get("day") or day, est_sum, raw_sum, actual, k_old, k_new,
+                        )
+            if rec.get("day") != day:
+                rec["day"] = day
+                rec["day_start_balance"] = float(bal)
+                rec["est_sum_usd"] = 0.0
+                rec["raw_sum_usd"] = 0.0
+                rec["ts"] = ts
+        del est_since
+        st["balance"] = {
+            "usd": float(bal),
+            "ts": ts,
+            "account": account_name,
+            "spend_per_hr_usd": spend_per_hr_usd,
+            "prev_usd": prev_tick_usd,
+        }
+        st["spend_since_snapshot_usd"] = 0.0
+    else:
+        st.setdefault("balance", {})["spend_per_hr_usd"] = 0.0
+    return prev_tick_usd
+
+
 def guard_tick(
     *,
     client: Optional[RunPodClient] = None,
@@ -1696,61 +1955,15 @@ def guard_tick(
 
     def _mut(st: dict[str, Any]) -> None:
         st["last_check_ts"] = ts
-        rec = st.setdefault("reconcile", {})
-        day = _yangon_day(ts)
-        prev_bal = st.get("balance") or {}
-        prev_usd = prev_bal.get("usd")
-        prev_account = str(prev_bal.get("account") or "")
-        same_account = (not prev_account) or (prev_account == cl.account.name)
-        prev_tick_usd: Optional[float] = (
-            float(prev_usd) if (prev_usd is not None and same_account) else None
-        )
         prev_no_jobs = bool((st.get("health") or {}).get("prev_no_jobs", False))
+        prev_tick_usd = _apply_balance_and_reconcile(
+            st,
+            bal=bal,
+            spend_per_hr_usd=spend_per_hr_usd,
+            account_name=cl.account.name,
+            ts=ts,
+        )
         if bal is not None:
-            est_since = float(st.get("spend_since_snapshot_usd") or 0.0)
-            # Reconcile `k` against measured balance delta (`actual_delta_usd / raw_sum_usd`
-            # since `day_start_balance`, idempotent across intra-day snapshots + day rollover).
-            if prev_usd is not None and float(bal) > float(prev_usd) + 0.01:
-                # Account top-up or reserve account switch: re-anchor day baseline cleanly.
-                rec["day"] = day
-                rec["day_start_balance"] = float(bal)
-                rec["est_sum_usd"] = 0.0
-                rec["raw_sum_usd"] = 0.0
-                rec["actual_delta_usd"] = 0.0
-                rec["ts"] = ts
-            else:
-                if rec.get("day_start_balance") is not None:
-                    actual = max(0.0, float(rec["day_start_balance"]) - float(bal))
-                    est_sum = float(rec.get("est_sum_usd") or 0.0)
-                    raw_sum = float(rec.get("raw_sum_usd") or 0.0)
-                    if raw_sum <= 0.0 and est_sum > 0.0:
-                        raw_sum = est_sum / max(0.01, float(rec.get("k") or DEFAULT_RECONCILE_K))
-                    rec["actual_delta_usd"] = round(actual, 6)
-                    if raw_sum >= RECONCILE_MIN_SAMPLE_USD and actual > 0:
-                        k_old = float(rec.get("k") or DEFAULT_RECONCILE_K)
-                        k_new = min(RECONCILE_K_MAX, max(RECONCILE_K_MIN, actual / raw_sum))
-                        rec["k"] = round(k_new, 4)
-                        rec["ts"] = ts
-                        if abs(k_new - k_old) >= 0.0005:
-                            logger.info(
-                                "gpu_reconcile day=%s est_sum_usd=%.4f raw_sum_usd=%.4f actual_delta_usd=%.4f k_old=%.3f k_new=%.3f",
-                                rec.get("day") or day, est_sum, raw_sum, actual, k_old, k_new,
-                            )
-                if rec.get("day") != day:
-                    rec["day"] = day
-                    rec["day_start_balance"] = float(bal)
-                    rec["est_sum_usd"] = 0.0
-                    rec["raw_sum_usd"] = 0.0
-                    rec["ts"] = ts
-            del est_since
-            st["balance"] = {
-                "usd": float(bal),
-                "ts": ts,
-                "account": cl.account.name,
-                "spend_per_hr_usd": spend_per_hr_usd,
-                "prev_usd": prev_tick_usd,
-            }
-            st["spend_since_snapshot_usd"] = 0.0
             al = st.setdefault("alerts", {})
             if float(bal) <= alert_balance_usd():
                 if not al.get("low_balance_alerted"):
@@ -1923,8 +2136,111 @@ async def run_gpu_guard_tick(
     return summary
 
 
+def reserve_guard_tick(
+    *,
+    client: Optional[RunPodClient] = None,
+    now: float | None = None,
+    min_interval_s: float | None = None,
+) -> dict[str, Any]:
+    """Refresh ``aj_gpu:reserve_state`` silently when ``_RESERVE`` env vars exist.
+
+    Never mutates ``aj_gpu:state`` and never emits low-balance owner DMs.
+    """
+    if client is None and not reserve_env_configured():
+        return {"skipped": True, "reason": "not_configured"}
+    ts = time.time() if now is None else float(now)
+    interval = balance_check_interval_s() if min_interval_s is None else float(min_interval_s)
+    st0 = load_reserve_state(force=True)
+    if (ts - float(st0.get("last_check_ts") or 0.0)) < max(0.0, interval * 0.8):
+        return {"skipped": True, "reason": "recent_check"}
+
+    own_client = client is None
+    cl = client
+    if cl is None:
+        acct = resolve_reserve_account()
+        if acct is None or acct.name != "reserve":
+            return {"skipped": True, "reason": "not_configured"}
+        cl = make_client(acct, breaker_scope="free")
+    if cl is None:
+        return {"skipped": True, "reason": "not_configured"}
+
+    try:
+        bal = cl.balance()
+        hp = cl.health()
+    finally:
+        if own_client:
+            cl.close()
+
+    bal_usd: Optional[float] = None
+    spend_per_hr_usd: float = 0.0
+    if bal is not None:
+        bal_usd = float(bal)
+        try:
+            raw_sp = float(getattr(bal, "spend_per_hr_usd", 0.0) or 0.0)
+            if math.isfinite(raw_sp) and raw_sp > 0.0:
+                spend_per_hr_usd = raw_sp
+        except (TypeError, ValueError):
+            spend_per_hr_usd = 0.0
+
+    def _mut(st: dict[str, Any]) -> None:
+        st["last_check_ts"] = ts
+        _apply_balance_and_reconcile(
+            st,
+            bal=bal,
+            spend_per_hr_usd=spend_per_hr_usd,
+            account_name="reserve",
+            ts=ts,
+        )
+        if hp is not None:
+            h = st.setdefault("health", {})
+            h["ts"] = ts
+            h["workers"] = dict(hp.get("workers") or {})
+            h["jobs"] = dict(hp.get("jobs") or {})
+
+    st = update_reserve_state(_mut)
+    if bal_usd is not None:
+        try:
+            from app.services import free_gpu_overflow as _free_gpu
+
+            if bal_usd <= 0.0:
+                _free_gpu.trip_free_breaker(
+                    "balance_zero", cooldown_s=breaker_cooldown_s() * 6, now=ts
+                )
+            else:
+                _free_gpu.clear_free_breaker(only_if_reason="balance_zero")
+        except Exception:
+            logger.debug("reserve_guard_tick: free breaker sync failed", exc_info=True)
+    est, _fresh = balance_estimate(st, now=ts)
+    return {
+        "skipped": False,
+        "account": "reserve",
+        "balance_usd": bal_usd,
+        "spend_per_hr_usd": spend_per_hr_usd,
+        "balance_est_usd": est,
+        "health_ok": hp is not None,
+    }
+
+
+async def run_reserve_guard_tick(
+    *,
+    client: Optional[RunPodClient] = None,
+    now: float | None = None,
+    min_interval_s: float | None = None,
+) -> dict[str, Any]:
+    """Async wrapper for ``reserve_guard_tick`` (silent snapshot; zero DMs)."""
+    import asyncio as _aio
+
+    return await _aio.to_thread(
+        reserve_guard_tick,
+        client=client,
+        now=now,
+        min_interval_s=min_interval_s,
+    )
+
+
 __all__ = [
     "GPU_STATE_STORE_KEY",
+    "RESERVE_GPU_STATE_STORE_KEY",
     "GPU_MODES",
     "GpuUnavailableError",
     "GpuJobError",
@@ -1939,11 +2255,17 @@ __all__ = [
     "gpu_route_for_user",
     "midjob_route_allowed",
     "resolve_account",
+    "resolve_reserve_account",
+    "reserve_env_configured",
     "gpu_configured",
+    "free_gpu_configured",
     "make_client",
     "load_state",
     "save_state",
     "update_state",
+    "load_reserve_state",
+    "save_reserve_state",
+    "update_reserve_state",
     "breaker_open",
     "trip_breaker",
     "clear_breaker",
@@ -1978,4 +2300,6 @@ __all__ = [
     "current_active_recap_gpu_slots",
     "guard_tick",
     "run_gpu_guard_tick",
+    "reserve_guard_tick",
+    "run_reserve_guard_tick",
 ]

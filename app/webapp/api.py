@@ -16106,12 +16106,18 @@ async def get_admin_gpu_status(
     from app.services.dynamic_settings import refresh_dynamic_settings_if_changed
 
     await refresh_dynamic_settings_if_changed(db)
-    if refresh and _gpu_mod.gpu_configured():
+    if refresh and (_gpu_mod.gpu_configured() or _gpu_mod.reserve_env_configured()):
         await _end_clean_readonly_txn(db)
-        try:
-            await _gpu_mod.run_gpu_guard_tick(min_interval_s=0.0)
-        except Exception:
-            logger.debug("On-demand admin GPU guard refresh failed", exc_info=True)
+        if _gpu_mod.gpu_configured():
+            try:
+                await _gpu_mod.run_gpu_guard_tick(min_interval_s=0.0)
+            except Exception:
+                logger.debug("On-demand admin GPU guard refresh failed", exc_info=True)
+        if _gpu_mod.reserve_env_configured():
+            try:
+                await _gpu_mod.run_reserve_guard_tick(min_interval_s=0.0)
+            except Exception:
+                logger.debug("On-demand admin reserve GPU guard refresh failed", exc_info=True)
 
     y_tz = _get_yangon_tz()
     now_ts = time.time()
@@ -16218,7 +16224,15 @@ async def get_admin_gpu_status(
         fg_budget_pct = min(100.0, round((fg_spend_usd / fg_budget_usd) * 100.0, 1))
     else:
         fg_budget_pct = 100.0 if fg_spend_usd > 0.0 else 0.0
-    fg_bal_above_floor = bool(bal_est is not None and bal_est >= fg_floor_usd)
+
+    fg_acct = _gpu_mod.resolve_reserve_account()
+    fg_acct_name = fg_acct.name if fg_acct is not None else "primary"
+    if fg_acct is not None and fg_acct.name == "reserve":
+        fg_rst = _gpu_mod.load_reserve_state(force=True)
+        fg_bal_est, _fg_bal_fresh = _gpu_mod.balance_estimate(fg_rst, now=now_ts)
+    else:
+        fg_bal_est = bal_est
+    fg_bal_above_floor = bool(fg_bal_est is not None and fg_bal_est >= fg_floor_usd)
 
     raw_block_reason = str(fg_st.get("last_block_reason") or "").strip()
     if not fg_enabled:
@@ -16227,7 +16241,7 @@ async def get_admin_gpu_status(
         fg_last_block_reason = "paused"
     elif raw_block_reason:
         fg_last_block_reason = raw_block_reason
-    elif bal_est is not None and bal_est < fg_floor_usd:
+    elif fg_bal_est is not None and fg_bal_est < fg_floor_usd:
         fg_last_block_reason = "floor"
     else:
         fg_last_block_reason = ""
@@ -16277,6 +16291,7 @@ async def get_admin_gpu_status(
         "free_overflow": {
             "enabled": fg_enabled,
             "paused": fg_paused,
+            "account": fg_acct_name,
             "flush_requested_at": _fg.free_gpu_flush_requested_at(),
             "today": {
                 "spend_usd": round(fg_spend_usd, 6),
@@ -16294,7 +16309,7 @@ async def get_admin_gpu_status(
                 "oldest_wait_s": round(fg_oldest_wait_s, 1),
             },
             "balance": {
-                "balance_est_usd": bal_est,
+                "balance_est_usd": fg_bal_est,
                 "min_balance_usd": round(fg_floor_usd, 4),
                 "above_floor": fg_bal_above_floor,
             },

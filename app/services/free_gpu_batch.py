@@ -978,11 +978,19 @@ async def sweep_free_gpu_queue(
 
         # Pre-dispatch guards (incl. optional RunPod /health check when configured)
         fst = _free_gpu.load_free_state(force=True, now=ts)
-        gst = _gpu_mod.load_state(force=True)
+        acct = getattr(client, "account", None) if client is not None else _gpu_mod.resolve_reserve_account()
+        acct_name = getattr(acct, "name", None) if acct is not None else None
+        is_reserve = acct_name == "reserve"
+        breaker_scope = "free" if is_reserve else None
+        rst = _gpu_mod.load_reserve_state(force=True) if is_reserve else None
+        gst = None if is_reserve else _gpu_mod.load_state(force=True)
+        wallet_state = rst if is_reserve else gst
 
         hp: Optional[dict[str, Any]] = None
         if probe_health and not queued_paid and active_paid_gpu == 0:
-            probe_cl = client or _gpu_mod.make_client()
+            probe_cl = client or (
+                _gpu_mod.make_client(acct, breaker_scope=breaker_scope) if acct is not None else None
+            )
             if probe_cl is not None:
                 try:
                     hp = await asyncio.to_thread(probe_cl.health)
@@ -995,6 +1003,8 @@ async def sweep_free_gpu_queue(
         g_dec = _free_gpu.check_pre_dispatch_guards(
             free_state=fst,
             gpu_state=gst,
+            reserve_state=rst,
+            account_name=acct_name,
             now=ts,
             queued_paid=queued_paid,
             active_paid_gpu=active_paid_gpu,
@@ -1028,14 +1038,15 @@ async def sweep_free_gpu_queue(
                 }
             )
 
-        bal_est, _fresh = _gpu_mod.balance_estimate(gst, now=ts)
+        bal_est, _fresh = _gpu_mod.balance_estimate(wallet_state, now=ts)
         fitted_specs, proj_usd, trim_reason = _free_gpu.trim_batch_to_budget(
             specs,
             today_spend_usd=float(fst.get("spend_usd") or 0.0),
             daily_budget_usd=_free_gpu.free_gpu_daily_budget_usd(),
             balance_est_usd=bal_est,
             min_balance_usd=_free_gpu.free_gpu_min_balance_usd(),
-            k=_gpu_mod.reconcile_k(gst),
+            k=_gpu_mod.reconcile_k(wallet_state),
+            account_name=acct_name,
         )
         if not fitted_specs:
             _free_gpu.record_free_block_reason(trim_reason, now=ts)
@@ -1080,7 +1091,9 @@ async def sweep_free_gpu_queue(
 
         # Phase 2: Pipelined serial slice stream (strict concurrency=1 on ONE RunPodClient)
         own_client = client is None
-        rp_client = client or _gpu_mod.make_client()
+        rp_client = client or (
+            _gpu_mod.make_client(acct, breaker_scope=breaker_scope) if acct is not None else None
+        )
         if rp_client is None:
             for stg in staged_jobs:
                 await _return_job_to_gpu_queue(maker, stg, increment_attempts=False)
@@ -1221,12 +1234,19 @@ async def sweep_free_gpu_queue(
                                 batch_seen_cold_workers.add(wk_key)
                                 attr_cold_s = raw_cold_s
 
-                        slice_cost_usd = _gpu_mod.job_cost_estimate_usd(sl_res.execution_s, attr_cold_s)
+                        slice_cost_usd = _gpu_mod.job_cost_estimate_usd(
+                            sl_res.execution_s, attr_cold_s, state=wallet_state
+                        )
+                        rp_acct = getattr(rp_client, "account", None)
+                        rp_acct_name = (
+                            getattr(rp_acct, "name", None) if rp_acct is not None else acct_name
+                        )
                         _gpu_mod.record_spend(
                             slice_cost_usd,
                             provider=_free_gpu.FREE_GPU_PROVIDER,
                             gpu_s=sl_res.execution_s,
                             cold_s=attr_cold_s,
+                            account_name=rp_acct_name,
                         )
 
                         staged.exec_s_total = round(staged.exec_s_total + sl_res.execution_s, 3)

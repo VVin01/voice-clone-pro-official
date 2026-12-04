@@ -822,6 +822,8 @@ async def lifespan(app: FastAPI):
             try:
                 if _gpu_mod.gpu_configured():
                     await _gpu_mod.run_gpu_guard_tick()
+                if _gpu_mod.reserve_env_configured():
+                    await _gpu_mod.run_reserve_guard_tick()
             except Exception:
                 _log.warning("GPU guard loop cycle failed", exc_info=True)
             interval = _gpu_mod.balance_check_interval_s()

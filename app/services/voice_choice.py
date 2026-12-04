@@ -1038,9 +1038,13 @@ async def _sweep_one(
 
     from app.services import free_gpu_overflow as _free_gpu
 
+    fg_enabled = _free_gpu.free_gpu_overflow_enabled()
+
     # Free GPU batch overflow: jobs already promoted into the GPU backup queue are
-    # owned exclusively by `_free_gpu_batch_loop` (skip HF resume and HF expiry).
-    if _free_gpu.is_free_gpu_queued(state):
+    # owned exclusively by `_free_gpu_batch_loop` (skip HF resume and HF expiry)
+    # while overflow is enabled. If overflow is later disabled, let normal HF
+    # sweep/expiry handle them instead of stranding them in PARKED.
+    if fg_enabled and _free_gpu.is_free_gpu_queued(state):
         counts["still_parked"] += 1
         if sweep_ctx is not None:
             sweep_ctx["still_parked_free"] += 1
@@ -1170,6 +1174,8 @@ async def _sweep_one(
         and token_ok
         and await asyncio.to_thread(_probe_capacity_compat, needed_gpu_s)
     ):
+        if not fg_enabled:
+            state.pop("gpu_overflow", None)
         if await _flip_to_queued(session, job, state):
             counts["resumed"] += 1
             if sweep_ctx is not None:

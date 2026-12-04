@@ -56,8 +56,10 @@ async def recover_stale_running_jobs(
     # to 24h. Recap rows are owned by the recap reset + the
     # SCRIPT_READY expiry sweep. Same exclusion predicate as the
     # voice claim query in app/services/queue.py.
+    from app.services import gpu_runpod as _gpu_mod
+
     candidate_stmt = (
-        select(Job.id)
+        select(Job.id, Job.gpu_route_state)
         .where(
             Job.status == JobStatus.RUNNING.value,
             Job.started_at <= cutoff,
@@ -68,7 +70,11 @@ async def recover_stale_running_jobs(
         .order_by(Job.started_at)
     )
     res = await session.execute(candidate_stmt)
-    candidate_ids: Sequence[str] = res.scalars().all()
+    candidate_ids: list[str] = [
+        str(jid)
+        for jid, gr_raw in res.all()
+        if not _gpu_mod.is_free_batch_gpu_route(gr_raw)
+    ]
 
     recovered_ids: list[str] = []
 
