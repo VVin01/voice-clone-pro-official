@@ -3673,6 +3673,10 @@ def _serialize_voice_choice_meta(raw_state: Any, lang: str = "my") -> Optional[d
     is_fg_overflow = _fg.is_free_gpu_queued(st)
     if is_fg_overflow:
         eta = ""
+    elif st.get("park_reason") == "gpu_congestion":
+        from app.services import hf_pool_ledger as _hf_ledger
+
+        eta = _hf_ledger.congestion_resume_eta_label(state={})
     elif _voice_choice.is_free_choice_state(st):
         from app.services import hf_pool_ledger as _hf_ledger
 
@@ -8728,6 +8732,79 @@ def _recap_voice_outcome_from_state(
     return {}
 
 
+def _read_recap_gpu_telemetry(
+    job_dir,
+    *,
+    fallback_telemetries: Optional[list[dict]] = None,
+) -> dict[str, Any]:
+    """Aggregate GPU vs HF segment telemetry across single-part and segmented recaps."""
+    rows: list[dict] = []
+    try:
+        import json as _json
+
+        root = Path(job_dir) if job_dir else None
+        if root is not None and root.is_dir():
+            plan_files = sorted(root.rglob("smart_sync_plan_edge_tts.json"))
+            if not plan_files:
+                plan_files = sorted(root.rglob("smart_sync_plan*.json"))
+            for pf in plan_files:
+                try:
+                    data = _json.loads(pf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(data, dict) and isinstance(data.get("gpu_telemetry"), dict):
+                    rows.append(data["gpu_telemetry"])
+    except Exception:
+        rows = []
+    if not rows and fallback_telemetries:
+        rows = [dict(r) for r in fallback_telemetries if isinstance(r, dict)]
+    if not rows:
+        return {}
+    agg = {
+        "gpu_segments_count": 0,
+        "hf_segments_count": 0,
+        "gpu_execution_s": 0.0,
+        "gpu_cold_start_s": 0.0,
+        "gpu_seconds_total": 0.0,
+        "gpu_calls_count": 0,
+        "gpu_audio_seconds": 0.0,
+        "hf_audio_seconds": 0.0,
+        "recap_gpu_full_mode_used": False,
+    }
+    for r in rows:
+        agg["gpu_segments_count"] += int(r.get("gpu_segments_count") or 0)
+        agg["hf_segments_count"] += int(r.get("hf_segments_count") or 0)
+        agg["gpu_execution_s"] += float(r.get("gpu_execution_s") or 0.0)
+        agg["gpu_cold_start_s"] += float(r.get("gpu_cold_start_s") or 0.0)
+        agg["gpu_seconds_total"] += float(r.get("gpu_seconds_total") or 0.0)
+        agg["gpu_calls_count"] += int(r.get("gpu_calls_count") or 0)
+        agg["gpu_audio_seconds"] += float(r.get("gpu_audio_seconds") or 0.0)
+        agg["hf_audio_seconds"] += float(r.get("hf_audio_seconds") or 0.0)
+        agg["recap_gpu_full_mode_used"] = bool(
+            agg["recap_gpu_full_mode_used"] or r.get("recap_gpu_full_mode_used")
+        )
+    for k in ("gpu_execution_s", "gpu_cold_start_s", "gpu_seconds_total", "gpu_audio_seconds", "hf_audio_seconds"):
+        agg[k] = round(agg[k], 3)
+    return agg
+
+
+def _recap_full_gpu_active_for_user(
+    *, is_paid: bool, is_admin: bool, user_id: int | None
+) -> bool:
+    if not is_paid:
+        return False
+    try:
+        from app.services import gpu_runpod as _gpu_mod
+
+        if not _gpu_mod.recap_full_gpu_mode_covers_user(
+            is_paid=is_paid, is_admin=is_admin, user_id=user_id
+        ):
+            return False
+        return _gpu_mod.recap_gpu_daily_cap_remaining_s() > 0.0
+    except Exception:
+        return False
+
+
 def _recap_fallback_info(job_dir) -> tuple[bool, list]:
     """Read fallback transparency fields written by the recap engine.
 
@@ -9900,7 +9977,19 @@ async def _execute_recap_background_job(
     _recap_set_entry_label(entry, "📥 Downloading source video from URL...", stage="download")
 
     job_dir = settings.storage_root / "recap_output" / job_id
-    if phase in ("full", "render") and str(getattr(req, "tts_engine", "")).lower() == "voxcpm" and voice_choice_mode is None:
+    _is_paid_recap_exec = bool(is_vip or settings.is_admin(user_id))
+    _full_gpu_skip_hf_ledger = (
+        phase in ("full", "render")
+        and str(getattr(req, "tts_engine", "")).lower() == "voxcpm"
+        and voice_choice_mode is None
+        and _recap_full_gpu_active_for_user(
+            is_paid=_is_paid_recap_exec,
+            is_admin=bool(settings.is_admin(user_id)),
+            user_id=user_id,
+        )
+    )
+    _acquired_hf_in_flight = False
+    if phase in ("full", "render") and str(getattr(req, "tts_engine", "")).lower() == "voxcpm" and voice_choice_mode is None and not _full_gpu_skip_hf_ledger:
         _est_u, _est_g, _est_gpu_s = await asyncio.to_thread(
             _hf_ledger.estimate_voxcpm_units_and_budget,
             kind="recap",
@@ -9908,6 +9997,7 @@ async def _execute_recap_background_job(
             duration_seconds=float(entry.get("source_duration_seconds") or req.duration_seconds or 60.0),
         )
         await asyncio.to_thread(_hf_ledger.acquire_in_flight_gpu, job_id, _est_gpu_s)
+        _acquired_hf_in_flight = True
     try:
         from app.services.downloader import MediaDownloader
         from app.db.session import AsyncSessionLocal
@@ -10281,6 +10371,23 @@ async def _execute_recap_background_job(
                 _recap_needed_gpu_s = float(_vc_existing["needed_gpu_s"])
             elif "_est_gpu_s" in locals() and _est_gpu_s:
                 _recap_needed_gpu_s = float(_est_gpu_s)
+            elif _full_gpu_skip_hf_ledger:
+                _est_segs_full = int(entry.get("segments_count") or 0)
+                if _est_segs_full > 0:
+                    _recap_needed_gpu_s = round(_est_segs_full * 60.0 * 1.20, 2)
+                else:
+                    _dur_full = float(
+                        entry.get("probed_duration_seconds")
+                        or entry.get("source_duration_seconds")
+                        or getattr(req, "duration_seconds", None)
+                        or 0.0
+                    )
+                    if _dur_full > 0.0:
+                        _recap_needed_gpu_s = round(
+                            max(1, int(math.ceil(_dur_full / 12.0))) * 60.0 * 1.20, 2
+                        )
+                    else:
+                        _recap_needed_gpu_s = None
             else:
                 try:
                     _, _, _calc_gpu_s = await asyncio.to_thread(
@@ -10379,6 +10486,7 @@ async def _execute_recap_background_job(
         first_part_dest: Optional[str] = None
         _cg_outcomes: list[dict] = []
         _seg_voice_outcomes: list[dict] = []
+        _seg_gpu_telemetries: list[dict] = []
         _seg_media_records: list[tuple[int, Optional[str], Optional[str], Optional[float]]] = []
         _seg_stage_timings: list[dict] = []
         _seg_planner_models: list[dict] = []
@@ -10447,6 +10555,8 @@ async def _execute_recap_background_job(
                         _cg_outcomes.append(seg_res["gemini_route"])
                     if isinstance(seg_res.get("voice_outcome"), dict) and seg_res["voice_outcome"]:
                         _seg_voice_outcomes.append(seg_res["voice_outcome"])
+                    if isinstance(seg_res.get("gpu_telemetry"), dict) and seg_res["gpu_telemetry"]:
+                        _seg_gpu_telemetries.append(seg_res["gpu_telemetry"])
                     if isinstance(seg_res.get("stage_timings"), dict):
                         _seg_stage_timings.append(seg_res["stage_timings"])
                     if isinstance(seg_res.get("planner_models"), dict) and seg_res["planner_models"]:
@@ -10525,6 +10635,8 @@ async def _execute_recap_background_job(
                 _cg_outcomes.append(recap_res["gemini_route"])
             if isinstance(recap_res.get("voice_outcome"), dict) and recap_res["voice_outcome"]:
                 _seg_voice_outcomes.append(recap_res["voice_outcome"])
+            if isinstance(recap_res.get("gpu_telemetry"), dict) and recap_res["gpu_telemetry"]:
+                _seg_gpu_telemetries.append(recap_res["gpu_telemetry"])
             _su = recap_res.get("api_usage") or {}
             if isinstance(_su, dict):
                 _seg_api_usage["requests"] += int(_su.get("requests") or 0)
@@ -10965,6 +11077,15 @@ async def _execute_recap_background_job(
                         and int(_voice_outcome.get("total_segments") or 0) > 0
                         and int(_voice_outcome.get("fallback_count") or 0) >= int(_voice_outcome.get("total_segments") or 0)
                     )
+                    _gpu_tel = (
+                        _read_recap_gpu_telemetry(
+                            job_dir, fallback_telemetries=_seg_gpu_telemetries
+                        )
+                        if (_tel_provider in ("voxcpm", "voxcpm+edge_fallback") and not _tel_all_fb)
+                        else {}
+                    )
+                    _gpu_segs_tel = int(_gpu_tel.get("gpu_segments_count") or 0)
+                    _hf_segs_tel = int(_gpu_tel.get("hf_segments_count") or 0)
                     if _tel_provider == "subtitle_only":
                         pass
                     elif _tel_provider in ("gemini", "gemini+persona_fallback") and not _tel_all_fb:
@@ -10987,17 +11108,60 @@ async def _execute_recap_background_job(
                             audio_seconds=float(_real_seconds or 0.0),
                             runtime_seconds=float(_total_tts_runtime),
                         )
-                    elif _tel_provider in ("voxcpm", "voxcpm+edge_fallback") and not _tel_all_fb and _actual_voice_seconds > 0:
-                        await record_cost_telemetry(
-                            session,
-                            job_id=job_id,
-                            user_id=user_id,
-                            provider="voxcpm",
-                            model_name="VoxCPM",
-                            requests_count=max(1, len(_seg_media_records)),
-                            audio_seconds=float(_actual_voice_seconds),
-                            runtime_seconds=float(_total_tts_runtime),
-                        )
+                    elif (
+                        _tel_provider in ("voxcpm", "voxcpm+edge_fallback")
+                        and not _tel_all_fb
+                        and (_actual_voice_seconds > 0 or _gpu_segs_tel > 0)
+                    ):
+                        if _gpu_segs_tel > 0:
+                            from app.services import gpu_runpod as _gpu_mod_tel
+
+                            _gpu_exec_tel = max(0.0, float(_gpu_tel.get("gpu_execution_s") or 0.0))
+                            _gpu_cold_tel = max(0.0, float(_gpu_tel.get("gpu_cold_start_s") or 0.0))
+                            _gpu_rt_tel = round(_gpu_exec_tel + _gpu_cold_tel, 3)
+                            _gpu_cost_tel = _gpu_mod_tel.job_cost_estimate_usd(
+                                _gpu_exec_tel, _gpu_cold_tel
+                            )
+                            _gpu_aud_tel = float(_gpu_tel.get("gpu_audio_seconds") or 0.0)
+                            if _gpu_aud_tel <= 0.0 and _hf_segs_tel <= 0:
+                                _gpu_aud_tel = float(_actual_voice_seconds)
+                            await record_cost_telemetry(
+                                session,
+                                job_id=job_id,
+                                user_id=user_id,
+                                provider="runpod",
+                                model_name="VoxCPM",
+                                requests_count=max(1, int(_gpu_tel.get("gpu_calls_count") or _gpu_segs_tel)),
+                                audio_seconds=round(_gpu_aud_tel, 3),
+                                runtime_seconds=_gpu_rt_tel,
+                                usd_override=float(_gpu_cost_tel),
+                                cost_basis="runpod_reconciled",
+                            )
+                            if _hf_segs_tel > 0 and _actual_voice_seconds > 0:
+                                _hf_aud_tel = float(_gpu_tel.get("hf_audio_seconds") or 0.0)
+                                if _hf_aud_tel <= 0.0:
+                                    _hf_aud_tel = max(0.0, float(_actual_voice_seconds) - _gpu_aud_tel)
+                                await record_cost_telemetry(
+                                    session,
+                                    job_id=job_id,
+                                    user_id=user_id,
+                                    provider="voxcpm",
+                                    model_name="VoxCPM",
+                                    requests_count=max(1, _hf_segs_tel),
+                                    audio_seconds=round(_hf_aud_tel, 3),
+                                    runtime_seconds=round(max(0.0, float(_total_tts_runtime) - _gpu_rt_tel), 3),
+                                )
+                        elif _actual_voice_seconds > 0:
+                            await record_cost_telemetry(
+                                session,
+                                job_id=job_id,
+                                user_id=user_id,
+                                provider="voxcpm",
+                                model_name="VoxCPM",
+                                requests_count=max(1, len(_seg_media_records)),
+                                audio_seconds=float(_actual_voice_seconds),
+                                runtime_seconds=float(_total_tts_runtime),
+                            )
                     elif _tel_provider in ("edge", "edge_tts", "gemini+persona_fallback", "voxcpm+edge_fallback") or _fb_used:
                         await record_cost_telemetry(
                             session,
@@ -11156,7 +11320,9 @@ async def _execute_recap_background_job(
         # Paid jobs OR Free jobs hitting Space/queue/healthy-pool congestion
         # PARK (`WAITING_CHOICE`) — reservation held, 0 settled, completed
         # segments preserved in workspace checkpoint.
-        await _release_in_flight_gpu_async(job_id)
+        if _acquired_hf_in_flight:
+            await _release_in_flight_gpu_async(job_id)
+            _acquired_hf_in_flight = False
         _done_u = int(getattr(park_req, "completed_units", 0) or 0)
         _tot_u = max(
             1,
@@ -11167,7 +11333,11 @@ async def _execute_recap_background_job(
             ),
         )
         _pinned_sp = getattr(park_req, "pinned_space", None)
-        _gate_s = await asyncio.to_thread(_hf_ledger.get_space_gate, _pinned_sp)
+        _park_reason_tag = getattr(park_req, "reason_tag", None)
+        if _park_reason_tag == "gpu_congestion":
+            _gate_s = 60.0
+        else:
+            _gate_s = await asyncio.to_thread(_hf_ledger.get_space_gate, _pinned_sp)
         _next_door_s = max(
             45.0,
             float(
@@ -11204,6 +11374,7 @@ async def _execute_recap_background_job(
                 needed_gpu_s=_rem_gpu_s,
                 pinned_space=_pinned_sp,
                 worker_host=_voice_choice.current_worker_host(),
+                park_reason="gpu_congestion" if _park_reason_tag == "gpu_congestion" else None,
             )
         )
         try:
@@ -11255,6 +11426,8 @@ async def _execute_recap_background_job(
                         _dp_state["needed_gpu_s"] = _rem_gpu_s
                         _dp_state["pinned_space"] = str(_pinned_sp) if _pinned_sp else None
                         _dp_state["worker_host"] = _voice_choice.current_worker_host()
+                        if _park_reason_tag == "gpu_congestion":
+                            _dp_state["park_reason"] = "gpu_congestion"
                         _dp_repark = True
                     _dp_res = await session.execute(
                         update(Job)
@@ -11438,7 +11611,9 @@ async def _execute_recap_background_job(
             logger.warning(f"Recap job {job_id}: cancelled-job media strip failed: {strip_err}")
         raise
     except Exception as e:
-        await _release_in_flight_gpu_async(job_id)
+        if _acquired_hf_in_flight:
+            await _release_in_flight_gpu_async(job_id)
+            _acquired_hf_in_flight = False
         logger.error(f"Background recap job {job_id} error: {e}", exc_info=True)
         entry["status"] = "FAILED"
 
@@ -11582,7 +11757,8 @@ async def _execute_recap_background_job(
         except Exception as strip_err:
             logger.warning(f"Recap job {job_id}: failed-job media strip failed: {strip_err}")
     finally:
-        await _release_in_flight_gpu_async(job_id)
+        if _acquired_hf_in_flight:
+            await _release_in_flight_gpu_async(job_id)
 
 
 def _sweep_expired_download_dirs(cutoff: datetime) -> int:
@@ -12431,7 +12607,12 @@ async def create_recap_job(
 
     _recap_submit_park = False
     _recap_submit_dp_state: Optional[dict] = None
-    if req.tts_engine == "voxcpm" and not req.script_review:
+    _submit_full_gpu = _recap_full_gpu_active_for_user(
+        is_paid=bool(is_vip or is_admin_user),
+        is_admin=bool(is_admin_user),
+        user_id=user.id,
+    )
+    if req.tts_engine == "voxcpm" and not req.script_review and not _submit_full_gpu:
         _est_vox_units, _est_vox_gate, _est_vox_needed_s = await asyncio.to_thread(
             _hf_ledger.estimate_voxcpm_units_and_budget,
             kind="recap",
@@ -13147,7 +13328,17 @@ async def render_recap_job(
     req = RecapConfigRequest(**snapshot)
     _clamp_recap_render_quality(req, user=user, user_id=user.id)
 
-    if str(getattr(req, "tts_engine", "")).lower() == "voxcpm":
+    _render_is_paid = bool(
+        entry.get("is_vip")
+        or user.account_category == AccountCategory.PURCHASED.value
+        or settings.is_admin(user.id)
+    )
+    _render_full_gpu = _recap_full_gpu_active_for_user(
+        is_paid=_render_is_paid,
+        is_admin=bool(settings.is_admin(user.id)),
+        user_id=user.id,
+    )
+    if str(getattr(req, "tts_engine", "")).lower() == "voxcpm" and not _render_full_gpu:
         _exact_segs = int(entry.get("segments_count") or 0)
         if _exact_segs <= 0:
             try:
@@ -16246,6 +16437,14 @@ async def get_admin_gpu_status(
     else:
         fg_last_block_reason = ""
 
+    recap_st = _gpu_mod.load_recap_gpu_state(force=True, now=now_ts)
+    recap_cap_s = _gpu_mod.recap_gpu_daily_cap_s()
+    recap_total_gpu_s = round(float(recap_st.get("gpu_s") or 0.0), 2)
+    recap_full_gpu_s = round(float(recap_st.get("full_mode_gpu_s") or 0.0), 2)
+    recap_cap_remaining_s = round(
+        max(0.0, float(recap_cap_s) - float(recap_st.get("gpu_s") or 0.0)), 2
+    )
+
     return {
         "configured": acct is not None,
         "active_account": acct.name if acct is not None else str(getattr(settings, "gpu_active_account", "primary") or "primary"),
@@ -16339,6 +16538,16 @@ async def get_admin_gpu_status(
                 "free_gpu_promote_after_resumes": 6,
                 "free_gpu_queue_paused": False,
             },
+        },
+        "recap_full_gpu": {
+            "mode": _gpu_mod.recap_gpu_full_mode(),
+            "day": str(recap_st.get("day") or ""),
+            "jobs_routed": int(recap_st.get("full_mode_jobs") or 0),
+            "segments_served": int(recap_st.get("full_mode_segments") or 0),
+            "gpu_seconds_used": recap_full_gpu_s,
+            "total_recap_gpu_seconds_used": recap_total_gpu_s,
+            "daily_cap_s": recap_cap_s,
+            "daily_cap_remaining_s": recap_cap_remaining_s,
         },
     }
 
@@ -17847,6 +18056,8 @@ class AdminSettingsPayload(BaseModel):
     gpu_tier_mode: Optional[str] = None
     gpu_active_account: Optional[str] = None
     gpu_canary_user_ids: Optional[str] = None
+    recap_gpu_full_mode: Optional[str] = None
+    recap_gpu_daily_cap_s: Optional[int] = None
     free_gpu_overflow_enabled: Optional[bool] = None
     free_gpu_daily_budget_usd: Optional[float] = None
     free_gpu_max_batches_per_day: Optional[int] = None
@@ -17948,6 +18159,8 @@ async def get_admin_settings(
         "gpu_tier_mode": str(getattr(settings, "gpu_tier_mode", "off") or "off"),
         "gpu_active_account": str(getattr(settings, "gpu_active_account", "primary") or "primary"),
         "gpu_canary_user_ids": str(getattr(settings, "gpu_canary_user_ids", "") or ""),
+        "recap_gpu_full_mode": str(getattr(settings, "recap_gpu_full_mode", "off") or "off"),
+        "recap_gpu_daily_cap_s": int(getattr(settings, "recap_gpu_daily_cap_s", 7200) or 0),
         "free_gpu_overflow_enabled": bool(getattr(settings, "free_gpu_overflow_enabled", False)),
         "free_gpu_daily_budget_usd": float(getattr(settings, "free_gpu_daily_budget_usd", 0.50)),
         "free_gpu_max_batches_per_day": int(getattr(settings, "free_gpu_max_batches_per_day", 6)),
@@ -18341,6 +18554,19 @@ def _validate_admin_settings_updates(updates: dict) -> dict:
             if g_mode not in ("off", "admin", "canary", "paid"):
                 raise HTTPException(status_code=400, detail="gpu_tier_mode must be off, admin, canary, or paid")
             cleaned[key] = g_mode
+        elif key == "recap_gpu_full_mode":
+            rf_mode = str(value).strip().lower()
+            if rf_mode not in ("off", "admin", "paid"):
+                raise HTTPException(status_code=400, detail="recap_gpu_full_mode must be off, admin, or paid")
+            cleaned[key] = rf_mode
+        elif key == "recap_gpu_daily_cap_s":
+            try:
+                v = int(value)
+            except (TypeError, ValueError):
+                v = -1
+            if v < 0 or v > 86400:
+                raise HTTPException(status_code=400, detail="recap_gpu_daily_cap_s must be between 0 and 86400")
+            cleaned[key] = v
         elif key == "gpu_active_account":
             g_acc = str(value).strip().lower()
             if g_acc not in ("primary", "reserve"):

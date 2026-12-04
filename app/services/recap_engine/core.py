@@ -8519,6 +8519,9 @@ class EdgeSmartSync:
             seg_provider = "edge_tts"
             seg_route = "hf"
             seg_gpu_s = 0.0
+            seg_gpu_exec_s = 0.0
+            seg_gpu_cold_s = 0.0
+            seg_gpu_calls = 0
             if use_gemini and self.voice_choice_mode is None:
                 if gem_engine is not None:
                     self.progress(idx - 1, total_segments, f"Gemini TTS {idx}/{total_segments}")
@@ -8559,7 +8562,6 @@ class EdgeSmartSync:
                         f"VoxCPM clone engine unavailable at segment {idx}"
                     )
                 self.progress(idx - 1, total_segments, f"VoxCPM 2 {idx}/{total_segments}")
-                self.log(f"🎙️ [{idx}/{total_segments}] {base} generate via VoxCPM 2 Cloud AI")
                 ctrl_prompt = (
                     self.overlays.get("voxcpm_control")
                     or (
@@ -8568,93 +8570,124 @@ class EdgeSmartSync:
                         else "A clear, natural, emotionally expressive Burmese movie recap narrator with warm tone and fluent pronunciation"
                     )
                 )
-                _seg_cap_s = _VOX_SEG_CAP_PAID_S if self.paid_tier else _VOX_SEG_CAP_FREE_S
-                _raw_budget = vox_failover_budget(
-                    float(seg["video_end"]) - float(seg["video_start"]), len(speak),
-                    paid=self.paid_tier,
-                )
-                # Part C3: Paid jobs get the full 240 s failover budget (`_VOX_SEG_CAP_PAID_S`);
-                # Free jobs keep `min(_raw_budget, 120 s)`.
-                _eff_seg_budget = (
-                    _seg_cap_s if self.paid_tier else min(_raw_budget, _seg_cap_s)
-                )
                 seg_route = "hf"
                 seg_gpu_s = 0.0
-                _esc_enabled = self._is_recap_gpu_escalation_enabled()
-                _escalate_after_s: float | None = None
-                _esc_info: dict[str, Any] = {}
-                if _esc_enabled:
-                    _esc_pre_ok, _ = self._can_escalate_to_gpu(
+                if self._should_use_full_gpu_mode(checkpoint=checkpoint):
+                    self.log(f"🚀 [{idx}/{total_segments}] {base} generate via VoxCPM 2 GPU (full mode)")
+                    (
+                        produced,
+                        seg_gpu_s,
+                        seg_gpu_exec_s,
+                        seg_gpu_cold_s,
+                        seg_gpu_calls,
+                    ) = self._synthesize_paid_segment_full_gpu(
+                        idx=idx,
                         total_segments=total_segments,
+                        vox_engine=vox_engine,
                         checkpoint=checkpoint,
-                        log_block=False,
+                        speak=speak,
+                        dst=dst,
+                        ctrl_prompt=ctrl_prompt,
+                        persona_ref_wav=persona_ref_wav,
+                        persona_ref_text=persona_ref_text,
+                        preset_v=preset_v,
+                        speed_float=voxcpm_speed_float,
                     )
-                    if _esc_pre_ok:
-                        _escalate_after_s = self._get_recap_gpu_escalate_after_s()
-                _hf_t0 = time.monotonic()
-                produced, vox_err = self._vox_synthesize_with_retry(
-                    vox_engine,
-                    speak=speak,
-                    dst=dst,
-                    ctrl_prompt=ctrl_prompt,
-                    persona_ref_wav=persona_ref_wav,
-                    persona_ref_text=persona_ref_text,
-                    preset_v=preset_v,
-                    speed_float=voxcpm_speed_float,
-                    budget_seconds=_eff_seg_budget,
-                    escalate_after_s=_escalate_after_s,
-                    escalation_info=_esc_info,
-                )
-                _hf_elapsed_s = max(0.0, time.monotonic() - _hf_t0)
-                _job_sp_tos = getattr(vox_engine, "space_timeouts", None)
-                if callable(_job_sp_tos):
-                    _job_sp_tos = _job_sp_tos()
-                if vox_err is not None:
-                    _q_refusals = int(getattr(vox_engine, "quota_refusals", 0) or 0)
-                    _q_wall = float(getattr(vox_engine, "refusal_wall_s", 0.0) or 0.0)
-                    _c_skips = int(getattr(vox_engine, "ceiling_skips", 0) or 0)
-                    _mf_jumps = int(getattr(vox_engine, "max_fit_jumps", 0) or 0)
-                    _sg_skips = int(getattr(vox_engine, "sub_gate_skips", 0) or 0)
-                    _adm_gates = list(getattr(vox_engine, "adm_gates_s", None) or [])
-                    _obs_doors = list(getattr(vox_engine, "observed_doors_s", None) or [])
-                    _ref_toks = int(getattr(vox_engine, "refused_tokens", 0) or 0)
-                    _ref_by_sp = dict(getattr(vox_engine, "refusals_by_space", None) or {})
-                    _ref_drifts = list(getattr(vox_engine, "refusal_drift_deltas_s", None) or [])
-                    _ts_skips = int(getattr(vox_engine, "truth_skip_debits", 0) or 0)
-                    if isinstance(_job_sp_tos, dict) and _job_sp_tos:
-                        self.log(f"📊 VoxCPM 2 per-job Space timeouts so far: {_job_sp_tos}")
-                    if _q_refusals or _c_skips or _mf_jumps or _sg_skips or _ts_skips or (isinstance(_job_sp_tos, dict) and _job_sp_tos):
-                        self.log(
-                            f"recap_voxcpm_tts_summary status=aborted quota_refusals={_q_refusals} "
-                            f"refusal_wall_s={_q_wall:.2f} ceiling_skips={_c_skips} "
-                            f"max_fit_jumps={_mf_jumps} space_timeouts={dict(_job_sp_tos or {})} "
-                            f"sub_gate_skips={_sg_skips} adm_gates_s={_adm_gates} "
-                            f"observed_doors_s={_obs_doors} refused_tokens={_ref_toks} "
-                            f"refusals_by_space={_ref_by_sp} refusal_drift_deltas_s={_ref_drifts} "
-                            f"truth_skip_debits={_ts_skips}"
-                        )
+                    seg_route = "gpu"
+                    vox_err = None
+                    _job_sp_tos = None
+                else:
+                    with self._get_gpu_cap_lock():
+                        self._hf_segments_attempted = True
+                    self.log(f"🎙️ [{idx}/{total_segments}] {base} generate via VoxCPM 2 Cloud AI")
+                    _seg_cap_s = _VOX_SEG_CAP_PAID_S if self.paid_tier else _VOX_SEG_CAP_FREE_S
+                    _raw_budget = vox_failover_budget(
+                        float(seg["video_end"]) - float(seg["video_start"]), len(speak),
+                        paid=self.paid_tier,
+                    )
+                    # Part C3: Paid jobs get the full 240 s failover budget (`_VOX_SEG_CAP_PAID_S`);
+                    # Free jobs keep `min(_raw_budget, 120 s)`.
+                    _eff_seg_budget = (
+                        _seg_cap_s if self.paid_tier else min(_raw_budget, _seg_cap_s)
+                    )
+                    _esc_enabled = self._is_recap_gpu_escalation_enabled()
+                    _escalate_after_s: float | None = None
+                    _esc_info: dict[str, Any] = {}
                     if _esc_enabled:
-                        _gpu_produced, _gpu_delta_s, _gpu_handled = self._maybe_escalate_paid_segment_to_gpu(
-                            idx=idx,
+                        _esc_pre_ok, _ = self._can_escalate_to_gpu(
                             total_segments=total_segments,
-                            vox_engine=vox_engine,
-                            vox_err=vox_err,
-                            hf_elapsed_s=_hf_elapsed_s,
-                            escalation_info=_esc_info,
                             checkpoint=checkpoint,
-                            speak=speak,
-                            dst=dst,
-                            ctrl_prompt=ctrl_prompt,
-                            persona_ref_wav=persona_ref_wav,
-                            persona_ref_text=persona_ref_text,
-                            preset_v=preset_v,
-                            speed_float=voxcpm_speed_float,
+                            log_block=False,
                         )
-                        if _gpu_handled:
-                            produced = _gpu_produced
-                            vox_err = None
-                            seg_route = "gpu"
-                            seg_gpu_s = round(_gpu_delta_s, 3)
+                        if _esc_pre_ok:
+                            _escalate_after_s = self._get_recap_gpu_escalate_after_s()
+                    _hf_t0 = time.monotonic()
+                    produced, vox_err = self._vox_synthesize_with_retry(
+                        vox_engine,
+                        speak=speak,
+                        dst=dst,
+                        ctrl_prompt=ctrl_prompt,
+                        persona_ref_wav=persona_ref_wav,
+                        persona_ref_text=persona_ref_text,
+                        preset_v=preset_v,
+                        speed_float=voxcpm_speed_float,
+                        budget_seconds=_eff_seg_budget,
+                        escalate_after_s=_escalate_after_s,
+                        escalation_info=_esc_info,
+                    )
+                    _hf_elapsed_s = max(0.0, time.monotonic() - _hf_t0)
+                    _job_sp_tos = getattr(vox_engine, "space_timeouts", None)
+                    if callable(_job_sp_tos):
+                        _job_sp_tos = _job_sp_tos()
+                    if vox_err is not None:
+                        _q_refusals = int(getattr(vox_engine, "quota_refusals", 0) or 0)
+                        _q_wall = float(getattr(vox_engine, "refusal_wall_s", 0.0) or 0.0)
+                        _c_skips = int(getattr(vox_engine, "ceiling_skips", 0) or 0)
+                        _mf_jumps = int(getattr(vox_engine, "max_fit_jumps", 0) or 0)
+                        _sg_skips = int(getattr(vox_engine, "sub_gate_skips", 0) or 0)
+                        _adm_gates = list(getattr(vox_engine, "adm_gates_s", None) or [])
+                        _obs_doors = list(getattr(vox_engine, "observed_doors_s", None) or [])
+                        _ref_toks = int(getattr(vox_engine, "refused_tokens", 0) or 0)
+                        _ref_by_sp = dict(getattr(vox_engine, "refusals_by_space", None) or {})
+                        _ref_drifts = list(getattr(vox_engine, "refusal_drift_deltas_s", None) or [])
+                        _ts_skips = int(getattr(vox_engine, "truth_skip_debits", 0) or 0)
+                        if isinstance(_job_sp_tos, dict) and _job_sp_tos:
+                            self.log(f"📊 VoxCPM 2 per-job Space timeouts so far: {_job_sp_tos}")
+                        if _q_refusals or _c_skips or _mf_jumps or _sg_skips or _ts_skips or (isinstance(_job_sp_tos, dict) and _job_sp_tos):
+                            self.log(
+                                f"recap_voxcpm_tts_summary status=aborted quota_refusals={_q_refusals} "
+                                f"refusal_wall_s={_q_wall:.2f} ceiling_skips={_c_skips} "
+                                f"max_fit_jumps={_mf_jumps} space_timeouts={dict(_job_sp_tos or {})} "
+                                f"sub_gate_skips={_sg_skips} adm_gates_s={_adm_gates} "
+                                f"observed_doors_s={_obs_doors} refused_tokens={_ref_toks} "
+                                f"refusals_by_space={_ref_by_sp} refusal_drift_deltas_s={_ref_drifts} "
+                                f"truth_skip_debits={_ts_skips}"
+                            )
+                        if _esc_enabled:
+                            _gpu_produced, _gpu_delta_s, _gpu_handled = self._maybe_escalate_paid_segment_to_gpu(
+                                idx=idx,
+                                total_segments=total_segments,
+                                vox_engine=vox_engine,
+                                vox_err=vox_err,
+                                hf_elapsed_s=_hf_elapsed_s,
+                                escalation_info=_esc_info,
+                                checkpoint=checkpoint,
+                                speak=speak,
+                                dst=dst,
+                                ctrl_prompt=ctrl_prompt,
+                                persona_ref_wav=persona_ref_wav,
+                                persona_ref_text=persona_ref_text,
+                                preset_v=preset_v,
+                                speed_float=voxcpm_speed_float,
+                            )
+                            if _gpu_handled:
+                                produced = _gpu_produced
+                                vox_err = None
+                                seg_route = "gpu"
+                                seg_gpu_s = round(_gpu_delta_s, 3)
+                                seg_gpu_exec_s, seg_gpu_cold_s, seg_gpu_calls = self._pop_esc_gpu_metrics(
+                                    str(dst), fallback_gpu_s=seg_gpu_s
+                                )
                 if vox_err is not None:
                     _done_units = len(checkpoint.get("audio") or {})
                     _pinned_sp = getattr(vox_engine, "pinned_space", None)
@@ -8810,6 +8843,10 @@ class EdgeSmartSync:
             if use_voxcpm and not use_gemini and self.voice_choice_mode is None:
                 record["route"] = seg_route
                 record["gpu_s"] = round(float(seg_gpu_s or 0.0), 3)
+                if seg_route == "gpu":
+                    record["gpu_exec_s"] = round(float(seg_gpu_exec_s or seg_gpu_s or 0.0), 3)
+                    record["gpu_cold_s"] = round(float(seg_gpu_cold_s or 0.0), 3)
+                    record["gpu_calls"] = max(1, int(seg_gpu_calls or 1))
             if _seg_word_timings:
                 record["word_timings"] = _seg_word_timings
             self.log(f"✅ {base}.wav = {duration:.2f}s")
@@ -8939,13 +8976,17 @@ class EdgeSmartSync:
         except Exception:
             return 75.0
 
-    def _effective_job_gpu_cap_s(self, total_segments: int = 1) -> float:
+    def _effective_job_gpu_cap_s(
+        self, total_segments: int = 1, *, allow_hf_ledger: bool = True
+    ) -> float:
         explicit = getattr(self, "needed_gpu_s", None)
         if explicit is not None:
             try:
                 return max(0.0, float(explicit))
             except (TypeError, ValueError):
                 pass
+        if not allow_hf_ledger:
+            return round(max(1, int(total_segments or 1)) * 60.0 * 1.20, 2)
         try:
             from app.services import hf_pool_ledger as _hf_ledger
 
@@ -8957,14 +8998,335 @@ class EdgeSmartSync:
         except Exception:
             return round(max(1, int(total_segments or 1)) * 45.0 * 1.5, 2)
 
-    def _build_gpu_route_ctx(self, *, job_cap_s: float) -> dict[str, Any]:
-        return {
+    def _build_gpu_route_ctx(
+        self, *, job_cap_s: float, full_mode: bool = False
+    ) -> dict[str, Any]:
+        ctx: dict[str, Any] = {
             "job_id": getattr(self, "job_id", None) or "recap",
             "user_id": getattr(self, "user_id", None),
             "is_paid": bool(getattr(self, "paid_tier", False)),
             "is_admin": bool(getattr(self, "is_admin", False)),
             "needed_gpu_s": float(job_cap_s),
         }
+        if full_mode:
+            ctx["recap_full_mode"] = True
+        return ctx
+
+    def _full_mode_job_key(self) -> str:
+        return str(getattr(self, "job_id", None) or getattr(self, "job_dir", "") or "recap")
+
+    def _store_esc_gpu_metrics(
+        self, dst_key: str, *, exec_s: float, cold_s: float, calls: int
+    ) -> None:
+        with self._get_gpu_cap_lock():
+            mp = getattr(self, "_esc_gpu_metrics_by_dst", None)
+            if mp is None:
+                mp = {}
+                self._esc_gpu_metrics_by_dst = mp
+            mp[dst_key] = (max(0.0, float(exec_s)), max(0.0, float(cold_s)), max(1, int(calls)))
+
+    def _pop_esc_gpu_metrics(
+        self, dst_key: str, *, fallback_gpu_s: float = 0.0
+    ) -> tuple[float, float, int]:
+        with self._get_gpu_cap_lock():
+            mp = getattr(self, "_esc_gpu_metrics_by_dst", None) or {}
+            val = mp.pop(dst_key, None)
+        if val is not None:
+            return val
+        return max(0.0, float(fallback_gpu_s or 0.0)), 0.0, 1
+
+    def _should_use_full_gpu_mode(
+        self, *, checkpoint: dict[str, Any] | None = None
+    ) -> bool:
+        """Decide whether this paid VoxCPM recap runs every segment on GPU (§2–§4).
+
+        - Precedence: full mode beats escalation for eligible jobs.
+        - Start-of-job daily cap exhaustion falls back to today's HF-first behavior.
+        - Once committed to full-GPU (or resuming a full-GPU checkpoint), NEVER
+          silently falls back to HF mid-job.
+        """
+        if not getattr(self, "paid_tier", False) or self.voice_choice_mode is not None:
+            return False
+        try:
+            from app.services import gpu_runpod as _gpu_mod
+        except Exception:
+            return False
+        with self._get_gpu_cap_lock():
+            if getattr(self, "_full_gpu_committed", False):
+                return True
+            if getattr(self, "_hf_segments_attempted", False):
+                return False
+            prior_recs = [
+                r
+                for r in ((checkpoint or {}).get("audio") or {}).values()
+                if isinstance(r, dict)
+            ]
+            if prior_recs and bool((checkpoint or {}).get("recap_gpu_full_mode_used")):
+                self._full_gpu_committed = True
+                return True
+            if prior_recs and any(
+                str(r.get("provider") or "") == "voxcpm"
+                and str(r.get("route") or "hf") == "hf"
+                for r in prior_recs
+            ):
+                self._hf_segments_attempted = True
+                return False
+            if not _gpu_mod.recap_full_gpu_mode_covers_user(
+                is_paid=bool(getattr(self, "paid_tier", False)),
+                is_admin=bool(getattr(self, "is_admin", False)),
+                user_id=getattr(self, "user_id", None),
+            ):
+                return False
+            daily_cap_s = _gpu_mod.recap_gpu_daily_cap_s()
+            daily_used_s = _gpu_mod.get_recap_gpu_daily_used_s()
+            if daily_cap_s <= 0 or daily_used_s >= float(daily_cap_s):
+                logging.getLogger(__name__).warning(
+                    "Recap job %s full-GPU mode daily cap exhausted at start (used=%.2fs >= cap=%ds) — falling back to HF behavior",
+                    getattr(self, "job_id", None) or "unknown",
+                    daily_used_s,
+                    daily_cap_s,
+                )
+                self.log(
+                    f"⚠️ Recap full-GPU daily cap reached ({daily_used_s:.1f}s >= {daily_cap_s}s) — using standard HF route"
+                )
+                self._hf_segments_attempted = True
+                return False
+            self._full_gpu_committed = True
+            return True
+
+    def _can_run_full_gpu_segment(
+        self,
+        *,
+        total_segments: int = 1,
+        checkpoint: dict[str, Any] | None = None,
+        log_block: bool = True,
+    ) -> tuple[bool, str]:
+        if not getattr(self, "paid_tier", False):
+            return False, "not_paid"
+        try:
+            from app.services import gpu_runpod as _gpu_mod
+        except Exception:
+            return False, "gpu_module_unavailable"
+        chk = _gpu_mod.recap_full_gpu_route_for_user(
+            getattr(self, "user_id", None),
+            is_paid=bool(getattr(self, "paid_tier", False)),
+            is_admin=bool(getattr(self, "is_admin", False)),
+        )
+        if not chk.allowed:
+            if log_block:
+                logging.getLogger(__name__).warning(
+                    "Recap job %s full-GPU segment blocked (%s) — parking paid job",
+                    getattr(self, "job_id", None) or "unknown",
+                    chk.reason,
+                )
+            return False, str(chk.reason or "route_disallowed")
+        job_cap_s = self._effective_job_gpu_cap_s(
+            total_segments=total_segments, allow_hf_ledger=False
+        )
+        used_job_s = self._get_job_gpu_s_used(checkpoint=checkpoint)
+        if used_job_s >= job_cap_s:
+            if log_block:
+                logging.getLogger(__name__).warning(
+                    "Recap job %s full-GPU per-job cap exceeded (used=%.2fs >= needed_gpu_s=%.2fs) — parking paid job",
+                    getattr(self, "job_id", None) or "unknown",
+                    used_job_s,
+                    job_cap_s,
+                )
+                self.log(
+                    f"⚠️ Recap full-GPU paused: per-job cap reached ({used_job_s:.1f}s >= {job_cap_s:.1f}s)"
+                )
+            return False, "job_gpu_cap_exceeded"
+        daily_cap_s = _gpu_mod.recap_gpu_daily_cap_s()
+        daily_used_s = _gpu_mod.get_recap_gpu_daily_used_s()
+        if daily_cap_s <= 0 or daily_used_s >= float(daily_cap_s):
+            if log_block:
+                logging.getLogger(__name__).warning(
+                    "Recap job %s full-GPU daily cap reached mid-job (used=%.2fs >= cap=%ds) — parking paid job",
+                    getattr(self, "job_id", None) or "unknown",
+                    daily_used_s,
+                    daily_cap_s,
+                )
+                self.log(
+                    f"⚠️ Recap full-GPU paused mid-job: daily cap reached ({daily_used_s:.1f}s >= {daily_cap_s}s)"
+                )
+            return False, "daily_gpu_cap_exceeded"
+        return True, "ok"
+
+    def _synthesize_paid_segment_full_gpu(
+        self,
+        *,
+        idx: int,
+        total_segments: int,
+        vox_engine: Any,
+        checkpoint: dict[str, Any],
+        speak: str,
+        dst: Path,
+        ctrl_prompt: str,
+        persona_ref_wav: Any,
+        persona_ref_text: str,
+        preset_v: Any,
+        speed_float: float,
+    ) -> tuple[Any, float, float, float, int]:
+        """Synthesize a paid recap segment directly on RunPod GPU from segment 1.
+
+        Zero HF Spaces calls and zero HF pool ledger reads. Any GPU error, breaker,
+        low balance, timeout, or mid-job cap exhaustion raises ``RecapParkRequested``
+        (never silently falling back to HF or failing the paid job).
+        """
+        from app.services import gpu_runpod as _gpu_mod
+
+        ok, block_reason = self._can_run_full_gpu_segment(
+            total_segments=total_segments,
+            checkpoint=checkpoint,
+            log_block=True,
+        )
+        if not ok:
+            raise RecapParkRequested(
+                f"VoxCPM full-GPU route unavailable at segment {idx} ({block_reason}); "
+                "parking the paid job cleanly",
+                completed_units=len(checkpoint.get("audio") or {}),
+                total_units=total_segments,
+                pinned_space=None,
+                reason_tag="gpu_congestion",
+            )
+
+        job_cap_s = self._effective_job_gpu_cap_s(
+            total_segments=total_segments, allow_hf_ledger=False
+        )
+        route_ctx = self._build_gpu_route_ctx(job_cap_s=job_cap_s, full_mode=True)
+        norm_speak = normalize_numbers_for_speech(speak)
+        attempts = 2
+        try:
+            with _gpu_mod.recap_gpu_slot():
+                ok_in_slot, slot_block = self._can_run_full_gpu_segment(
+                    total_segments=total_segments,
+                    checkpoint=checkpoint,
+                    log_block=True,
+                )
+                if not ok_in_slot:
+                    raise RecapParkRequested(
+                        f"VoxCPM full-GPU route blocked at segment {idx} ({slot_block}); parking paid job",
+                        completed_units=len(checkpoint.get("audio") or {}),
+                        total_units=total_segments,
+                        pinned_space=None,
+                        reason_tag="gpu_congestion",
+                    )
+                _before_exec = float(getattr(vox_engine, "gpu_execution_s_total", 0.0) or 0.0)
+                _before_cold = float(getattr(vox_engine, "gpu_cold_start_s_total", 0.0) or 0.0)
+                _before_rep = float(getattr(vox_engine, "gpu_reported_s_total", 0.0) or 0.0)
+                _before_calls = int(getattr(vox_engine, "gpu_slice_calls_made", 0) or 0)
+                _gpu_t0 = time.monotonic()
+                gpu_out = None
+                last_gpu_err: Exception | None = None
+                calls_attempted = 0
+                for attempt in range(attempts):
+                    if self.should_stop():
+                        raise InterruptedError(
+                            "STOP requested — လက်ရှိပြီးထားတာတွေ checkpoint ထဲသိမ်းထားပါတယ်။"
+                        )
+                    calls_attempted += 1
+                    try:
+                        gpu_out = vox_engine.synthesize(
+                            text=norm_speak,
+                            output_wav=dst,
+                            control_instruction=ctrl_prompt,
+                            reference_wav=persona_ref_wav,
+                            prompt_text=persona_ref_text,
+                            preset_voice=preset_v,
+                            speed=speed_float,
+                            allow_fallback=False,
+                            tier="paid",
+                            route="gpu",
+                            gpu_route_ctx=route_ctx,
+                            gpu_cancel_check=self.should_stop,
+                        )
+                        last_gpu_err = None
+                        break
+                    except InterruptedError:
+                        raise
+                    except Exception as attempt_exc:
+                        if self.should_stop():
+                            raise InterruptedError(
+                                "STOP requested — လက်ရှိပြီးထားတာတွေ checkpoint ထဲသိမ်းထားပါတယ်။"
+                            ) from attempt_exc
+                        last_gpu_err = attempt_exc
+                        if isinstance(attempt_exc, _gpu_mod.GpuUnavailableError):
+                            break
+                        if attempt + 1 < attempts:
+                            ok_retry, _ = self._can_run_full_gpu_segment(
+                                total_segments=total_segments,
+                                checkpoint=checkpoint,
+                                log_block=False,
+                            )
+                            if not ok_retry:
+                                break
+                            if _VOX_TRANSIENT_BACKOFF_S > 0:
+                                time.sleep(_VOX_TRANSIENT_BACKOFF_S)
+                if last_gpu_err is not None:
+                    raise last_gpu_err
+                _gpu_wall = max(0.0, time.monotonic() - _gpu_t0)
+                _after_exec = float(getattr(vox_engine, "gpu_execution_s_total", 0.0) or 0.0)
+                _after_cold = float(getattr(vox_engine, "gpu_cold_start_s_total", 0.0) or 0.0)
+                _after_rep = float(getattr(vox_engine, "gpu_reported_s_total", 0.0) or 0.0)
+                _after_calls = int(getattr(vox_engine, "gpu_slice_calls_made", 0) or 0)
+                _delta_exec_s = max(0.0, _after_exec - _before_exec)
+                _delta_cold_s = max(0.0, _after_cold - _before_cold)
+                _delta_gpu_s = _delta_exec_s + _delta_cold_s
+                if _delta_gpu_s <= 0.0:
+                    _delta_gpu_s = max(0.0, _after_rep - _before_rep)
+                if _delta_gpu_s <= 0.0 and getattr(vox_engine, "last_gpu_seconds", None):
+                    try:
+                        _delta_gpu_s = max(0.0, float(vox_engine.last_gpu_seconds or 0.0))
+                    except (TypeError, ValueError):
+                        _delta_gpu_s = 0.0
+                if _delta_gpu_s <= 0.0:
+                    _delta_gpu_s = _gpu_wall
+                if _delta_exec_s + _delta_cold_s <= 0.0 and _delta_gpu_s > 0.0:
+                    _delta_exec_s = _delta_gpu_s
+                _delta_calls = max(calls_attempted, _after_calls - _before_calls, 1)
+                if not gpu_out or not Path(gpu_out).is_file():
+                    raise RuntimeError("GPU full-mode synthesis produced empty/missing audio file")
+                new_job_total = self._add_job_gpu_s_used(_delta_gpu_s)
+                with self._get_gpu_cap_lock():
+                    checkpoint["recap_gpu_full_mode_used"] = True
+                _gpu_mod.record_recap_gpu_seconds(
+                    _delta_gpu_s,
+                    segments=1,
+                    full_mode=True,
+                    job_id=self._full_mode_job_key(),
+                )
+                self.log(
+                    f"✅ [{idx}/{total_segments}] GPU full-mode segment completed "
+                    f"(gpu_s={_delta_gpu_s:.2f}s, job_gpu_s={new_job_total:.2f}s/{job_cap_s:.1f}s)"
+                )
+                return (
+                    gpu_out,
+                    round(_delta_gpu_s, 3),
+                    round(_delta_exec_s, 3),
+                    round(_delta_cold_s, 3),
+                    int(_delta_calls),
+                )
+        except (RecapParkRequested, InterruptedError):
+            raise
+        except Exception as gpu_exc:
+            logging.getLogger(__name__).warning(
+                "Recap job %s segment %d/%d full-GPU synthesis failed (%s) — parking paid job (0 extra user charge)",
+                getattr(self, "job_id", None) or "unknown",
+                idx,
+                total_segments,
+                gpu_exc,
+            )
+            self.log(
+                f"⚠️ [{idx}/{total_segments}] GPU full-mode unavailable/failed ({gpu_exc}) — parking paid job safely"
+            )
+            raise RecapParkRequested(
+                f"VoxCPM full-GPU synthesis unavailable at segment {idx} ({gpu_exc}); "
+                "parking the paid job cleanly",
+                completed_units=len(checkpoint.get("audio") or {}),
+                total_units=total_segments,
+                pinned_space=None,
+                reason_tag="gpu_congestion",
+            ) from gpu_exc
 
     def _can_escalate_to_gpu(
         self,
@@ -9110,6 +9472,7 @@ class EdgeSmartSync:
                 _before_exec = float(getattr(vox_engine, "gpu_execution_s_total", 0.0) or 0.0)
                 _before_cold = float(getattr(vox_engine, "gpu_cold_start_s_total", 0.0) or 0.0)
                 _before_rep = float(getattr(vox_engine, "gpu_reported_s_total", 0.0) or 0.0)
+                _before_calls = int(getattr(vox_engine, "gpu_slice_calls_made", 0) or 0)
                 _gpu_t0 = time.monotonic()
                 gpu_out = vox_engine.synthesize(
                     text=norm_speak,
@@ -9128,9 +9491,10 @@ class EdgeSmartSync:
                 _after_exec = float(getattr(vox_engine, "gpu_execution_s_total", 0.0) or 0.0)
                 _after_cold = float(getattr(vox_engine, "gpu_cold_start_s_total", 0.0) or 0.0)
                 _after_rep = float(getattr(vox_engine, "gpu_reported_s_total", 0.0) or 0.0)
-                _delta_gpu_s = max(
-                    0.0, (_after_exec + _after_cold) - (_before_exec + _before_cold)
-                )
+                _after_calls = int(getattr(vox_engine, "gpu_slice_calls_made", 0) or 0)
+                _delta_exec_s = max(0.0, _after_exec - _before_exec)
+                _delta_cold_s = max(0.0, _after_cold - _before_cold)
+                _delta_gpu_s = _delta_exec_s + _delta_cold_s
                 if _delta_gpu_s <= 0.0:
                     _delta_gpu_s = max(0.0, _after_rep - _before_rep)
                 if _delta_gpu_s <= 0.0 and getattr(vox_engine, "last_gpu_seconds", None):
@@ -9140,8 +9504,14 @@ class EdgeSmartSync:
                         _delta_gpu_s = 0.0
                 if _delta_gpu_s <= 0.0:
                     _delta_gpu_s = _gpu_wall
+                if _delta_exec_s + _delta_cold_s <= 0.0 and _delta_gpu_s > 0.0:
+                    _delta_exec_s = _delta_gpu_s
+                _delta_calls = max(1, _after_calls - _before_calls)
                 if not gpu_out or not Path(gpu_out).is_file():
                     raise RuntimeError("GPU escalation produced empty/missing audio file")
+                self._store_esc_gpu_metrics(
+                    str(dst), exec_s=_delta_exec_s, cold_s=_delta_cold_s, calls=_delta_calls
+                )
                 new_job_total = self._add_job_gpu_s_used(_delta_gpu_s)
                 _gpu_mod.record_recap_gpu_seconds(_delta_gpu_s, segments=1)
                 self.log(
@@ -10456,8 +10826,53 @@ class EdgeSmartSync:
             "total_segments": len(segments),
             "tts_voice": str(self.voice),
         }
+        _gpu_segs_cnt = 0
+        _hf_segs_cnt = 0
+        _gpu_exec_sum = 0.0
+        _gpu_cold_sum = 0.0
+        _gpu_calls_sum = 0
+        _gpu_audio_sum = 0.0
+        _hf_audio_sum = 0.0
+        _audio_ckpt_map = checkpoint.get("audio") or {}
+        for _seg_it in segments:
+            _ar = _audio_ckpt_map.get(segment_basename(_seg_it))
+            if not isinstance(_ar, dict):
+                continue
+            if str(_ar.get("provider") or "") != "voxcpm":
+                continue
+            _ar_dur = max(0.0, float(_ar.get("duration") or 0.0))
+            if str(_ar.get("route") or "hf") == "gpu":
+                _gpu_segs_cnt += 1
+                _ar_tot = max(0.0, float(_ar.get("gpu_s") or 0.0))
+                _ar_ex = (
+                    max(0.0, float(_ar.get("gpu_exec_s") or 0.0))
+                    if "gpu_exec_s" in _ar
+                    else _ar_tot
+                )
+                _ar_cd = max(0.0, float(_ar.get("gpu_cold_s") or 0.0))
+                if _ar_ex + _ar_cd <= 0.0 and _ar_tot > 0.0:
+                    _ar_ex = _ar_tot
+                _gpu_exec_sum += _ar_ex
+                _gpu_cold_sum += _ar_cd
+                _gpu_calls_sum += max(1, int(_ar.get("gpu_calls") or 1))
+                _gpu_audio_sum += _ar_dur
+            else:
+                _hf_segs_cnt += 1
+                _hf_audio_sum += _ar_dur
+        _gpu_telemetry: dict[str, Any] = {
+            "gpu_segments_count": int(_gpu_segs_cnt),
+            "hf_segments_count": int(_hf_segs_cnt),
+            "gpu_execution_s": round(_gpu_exec_sum, 3),
+            "gpu_cold_start_s": round(_gpu_cold_sum, 3),
+            "gpu_seconds_total": round(_gpu_exec_sum + _gpu_cold_sum, 3),
+            "gpu_calls_count": int(_gpu_calls_sum),
+            "gpu_audio_seconds": round(_gpu_audio_sum, 3),
+            "hf_audio_seconds": round(_hf_audio_sum, 3),
+            "recap_gpu_full_mode_used": bool(checkpoint.get("recap_gpu_full_mode_used")),
+        }
         checkpoint["actual_voice"] = _actual_voice
         checkpoint["total_segments"] = len(segments)
+        checkpoint["gpu_telemetry"] = dict(_gpu_telemetry)
 
         out_plan = dict(plan)
         out_plan["segments"] = [dict(seg) for seg in plan.get("segments", [])]
@@ -10470,6 +10885,7 @@ class EdgeSmartSync:
         out_plan["reference_trimmed"] = bool(reference_trimmed)
         out_plan["tts_voice"] = self.voice
         out_plan["actual_audio_duration"] = round(final_audio_duration, 3)
+        out_plan["gpu_telemetry"] = dict(_gpu_telemetry)
         out_plan["tts_timing_segments"] = timing
         out_plan["sync_segments"] = sync_segments
         out_plan["subtitle_segments"] = [
@@ -10585,6 +11001,7 @@ class EdgeSmartSync:
                 "segments": len(timing),
                 "stage_timings": dict(_stage_timings),
                 "voice_outcome": dict(_voice_outcome),
+                "gpu_telemetry": dict(_gpu_telemetry),
             }
 
         self.log("🎬 Smart Sync video parts render စမယ်...")
@@ -10865,6 +11282,7 @@ class EdgeSmartSync:
             # Batch CG: BYOK route outcome (None for non-routed runs).
             "gemini_route": self._gemini_outcome,
             "voice_outcome": dict(_voice_outcome),
+            "gpu_telemetry": dict(_gpu_telemetry),
             "stage_timings": dict(_stage_timings),
             "protection_strong_baked": bool(overlays_active and self.overlays.get("protection_strong")),
         }

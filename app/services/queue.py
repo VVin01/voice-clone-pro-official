@@ -1401,7 +1401,17 @@ async def claim_next_queued_job(
                 )
                 continue
 
-        if is_vox and not is_gpu_claim:
+        _recap_full_gpu_claim = (
+            is_recap
+            and is_paid_map.get(candidate_id, False)
+            and _gpu_mod.recap_full_gpu_mode_covers_user(
+                is_paid=True,
+                is_admin=settings.is_admin(cand.user_id),
+                user_id=cand.user_id,
+            )
+            and _gpu_mod.recap_gpu_daily_cap_remaining_s() > 0.0
+        )
+        if is_vox and not is_gpu_claim and not _recap_full_gpu_claim:
             adm = _hf_ledger.evaluate_voxcpm_admission(
                 kind="recap" if is_recap else "clone",
                 is_paid=is_paid_map.get(candidate_id, False),

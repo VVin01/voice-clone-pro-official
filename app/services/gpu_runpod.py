@@ -321,8 +321,40 @@ def recap_gpu_escalate_after_s() -> float:
     return max(0.0, _float_setting("recap_gpu_escalate_after_s", 75.0))
 
 
+RECAP_GPU_FULL_MODES = ("off", "admin", "paid")
+
+
 def recap_gpu_daily_cap_s() -> int:
     return max(0, _int_setting("recap_gpu_daily_cap_s", 7200))
+
+
+def recap_gpu_full_mode() -> str:
+    raw = str(_setting("recap_gpu_full_mode", "off") or "off").strip().lower()
+    return raw if raw in RECAP_GPU_FULL_MODES else "off"
+
+
+def recap_full_gpu_mode_covers_user(
+    *,
+    is_paid: bool,
+    is_admin: bool = False,
+    user_id: int | None = None,
+) -> bool:
+    """True when ``recap_gpu_full_mode`` covers this paid recap job.
+
+    Free jobs (``is_paid=False``) are unconditionally excluded.
+    """
+    mode = recap_gpu_full_mode()
+    if mode == "off" or not is_paid:
+        return False
+    eff_admin = bool(is_admin)
+    if not eff_admin and user_id is not None:
+        try:
+            eff_admin = bool(settings.is_admin(int(user_id)))
+        except Exception:
+            eff_admin = False
+    if mode == "admin":
+        return eff_admin
+    return mode == "paid"
 
 
 # ── Paid recap daily GPU budget + concurrency gate (2026-12-03) ──────
@@ -346,6 +378,10 @@ def _default_recap_gpu_state(day: str | None = None) -> dict[str, Any]:
         "day": day or _recap_yangon_day(),
         "gpu_s": 0.0,
         "segments": 0,
+        "full_mode_jobs": 0,
+        "full_mode_job_ids": [],
+        "full_mode_segments": 0,
+        "full_mode_gpu_s": 0.0,
         "last_updated_ts": 0.0,
     }
 
@@ -367,6 +403,29 @@ def _normalize_recap_gpu_state(
         base["segments"] = max(0, int(raw.get("segments") or 0))
     except (TypeError, ValueError):
         base["segments"] = 0
+    raw_ids = raw.get("full_mode_job_ids")
+    seen_ids: list[str] = []
+    if isinstance(raw_ids, list):
+        for item in raw_ids:
+            s_id = str(item or "").strip()
+            if s_id and s_id not in seen_ids:
+                seen_ids.append(s_id)
+    base["full_mode_job_ids"] = seen_ids[-500:]
+    try:
+        base["full_mode_jobs"] = max(
+            len(base["full_mode_job_ids"]),
+            int(raw.get("full_mode_jobs") or 0),
+        )
+    except (TypeError, ValueError):
+        base["full_mode_jobs"] = len(base["full_mode_job_ids"])
+    try:
+        base["full_mode_segments"] = max(0, int(raw.get("full_mode_segments") or 0))
+    except (TypeError, ValueError):
+        base["full_mode_segments"] = 0
+    try:
+        base["full_mode_gpu_s"] = round(max(0.0, float(raw.get("full_mode_gpu_s") or 0.0)), 3)
+    except (TypeError, ValueError):
+        base["full_mode_gpu_s"] = 0.0
     try:
         base["last_updated_ts"] = max(0.0, float(raw.get("last_updated_ts") or 0.0))
     except (TypeError, ValueError):
@@ -425,6 +484,8 @@ def record_recap_gpu_seconds(
     seconds: float,
     *,
     segments: int = 1,
+    full_mode: bool = False,
+    job_id: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Accumulate metered RunPod GPU seconds for today's paid-recap daily cap."""
@@ -432,6 +493,7 @@ def record_recap_gpu_seconds(
     ts = time.time() if now is None else float(now)
     add_s = max(0.0, float(seconds or 0.0))
     add_segs = max(0, int(segments or 0))
+    jid_clean = str(job_id or "").strip()
     with _RECAP_STATE_LOCK:
         raw = None
         try:
@@ -449,6 +511,14 @@ def record_recap_gpu_seconds(
         st = _normalize_recap_gpu_state(parsed, now=ts)
         st["gpu_s"] = round(float(st.get("gpu_s") or 0.0) + add_s, 3)
         st["segments"] = int(st.get("segments") or 0) + add_segs
+        if full_mode:
+            st["full_mode_gpu_s"] = round(float(st.get("full_mode_gpu_s") or 0.0) + add_s, 3)
+            st["full_mode_segments"] = int(st.get("full_mode_segments") or 0) + add_segs
+            ids_list = list(st.get("full_mode_job_ids") or [])
+            if jid_clean and jid_clean not in ids_list:
+                ids_list.append(jid_clean)
+                st["full_mode_job_ids"] = ids_list[-500:]
+                st["full_mode_jobs"] = int(st.get("full_mode_jobs") or 0) + 1
         st["last_updated_ts"] = round(ts, 3)
         payload = json.dumps(st, separators=(",", ":"))
         _MEM_RECAP_STATE = dict(st)
@@ -458,6 +528,15 @@ def record_recap_gpu_seconds(
     except Exception:
         pass
     return dict(st)
+
+
+def record_recap_full_mode_job(
+    job_id: str | None,
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record a distinct recap job routed to full-GPU mode for the current Yangon day."""
+    return record_recap_gpu_seconds(0.0, segments=0, full_mode=True, job_id=job_id, now=now)
 
 
 def current_active_recap_gpu_slots() -> int:
@@ -1259,11 +1338,63 @@ def gpu_route_for_user(
     return GpuRouteDecision(True, "ok_stale", est)
 
 
+def recap_full_gpu_route_for_user(
+    user_id: int | None,
+    *,
+    is_paid: bool,
+    is_admin: bool = False,
+    state: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> GpuRouteDecision:
+    """May this paid recap job run segments on GPU via ``recap_gpu_full_mode``?
+
+    Independent of ``gpu_tier_mode`` and ``recap_gpu_escalation_enabled``.
+    Order: recap_gpu_full_mode -> paid tier (Free NEVER) -> admin scoping ->
+    PRIMARY account configured -> breaker -> balance floor.
+    """
+    mode = recap_gpu_full_mode()
+    if mode == "off":
+        return GpuRouteDecision(False, "mode_off")
+    if not is_paid:
+        return GpuRouteDecision(False, "not_paid")
+    eff_admin = bool(is_admin)
+    if not eff_admin and user_id is not None:
+        try:
+            eff_admin = bool(settings.is_admin(int(user_id)))
+        except Exception:
+            eff_admin = False
+    if mode == "admin" and not eff_admin:
+        return GpuRouteDecision(False, "mode_admin_only")
+    if not gpu_configured():
+        return GpuRouteDecision(False, "not_configured")
+    st = state if state is not None else load_state()
+    ts = time.time() if now is None else float(now)
+    if breaker_open(st, now=ts):
+        return GpuRouteDecision(False, "breaker_open")
+    est, fresh = balance_estimate(st, now=ts)
+    floor = low_balance_usd()
+    if est is None:
+        if mode == "admin":
+            return GpuRouteDecision(True, "ok_balance_unknown_admin_soak")
+        return GpuRouteDecision(False, "balance_unknown")
+    if est <= floor:
+        return GpuRouteDecision(False, "low_balance", est)
+    if not fresh and est < floor * STALE_COMFORT_MULTIPLIER:
+        return GpuRouteDecision(False, "balance_stale_margin", est)
+    return GpuRouteDecision(True, "ok" if fresh else "ok_stale", est)
+
+
 def midjob_route_allowed(ctx: Mapping[str, Any] | None) -> GpuRouteDecision:
     """Kill-switch re-check before each slice (rollback takes effect mid-job).
     No cost projection here — only mode / membership / breaker / balance floor."""
     if ctx is not None:
         c = dict(ctx)
+        if bool(c.get("recap_full_mode")):
+            return recap_full_gpu_route_for_user(
+                c.get("user_id"),
+                is_paid=bool(c.get("is_paid", False)),
+                is_admin=bool(c.get("is_admin", False)),
+            )
         return gpu_route_for_user(
             c.get("user_id"),
             is_paid=bool(c.get("is_paid", True)),
@@ -2289,6 +2420,10 @@ __all__ = [
     "hybrid_min_total_s",
     "hybrid_pool_healthy",
     "RECAP_GPU_STATE_STORE_KEY",
+    "RECAP_GPU_FULL_MODES",
+    "recap_gpu_full_mode",
+    "recap_full_gpu_mode_covers_user",
+    "recap_full_gpu_route_for_user",
     "recap_gpu_escalation_enabled",
     "recap_gpu_escalate_after_s",
     "recap_gpu_daily_cap_s",
@@ -2296,6 +2431,7 @@ __all__ = [
     "get_recap_gpu_daily_used_s",
     "recap_gpu_daily_cap_remaining_s",
     "record_recap_gpu_seconds",
+    "record_recap_full_mode_job",
     "recap_gpu_slot",
     "current_active_recap_gpu_slots",
     "guard_tick",

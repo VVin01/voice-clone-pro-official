@@ -318,6 +318,15 @@ def choice_prompt_text(
             eta=eta_str,
         )
     if kind == KIND_RECAP and isinstance(state, dict):
+        if state.get("park_reason") == "gpu_congestion":
+            eta_str = eta or _hf_ledger.congestion_resume_eta_label(state={})
+            return t(
+                "dp_park_prompt_recap_busy",
+                lang,
+                done=max(0, int(done)),
+                total=max(1, int(total)),
+                eta=eta_str,
+            )
         try:
             from app.services.voxcpm_engine import _ledger_proves_solvent_capacity
 
@@ -990,6 +999,41 @@ async def _sweep_one(
                     float((sweep_ctx or {}).get("available_gpu_s") or 0.0),
                 )
             return
+        if state.get("park_reason") == "gpu_congestion" and state.get("kind") == KIND_RECAP:
+            from app.services import gpu_runpod as _gpu_mod
+
+            _done_gpu_u = int(state.get("completed_units") or 0)
+            if _gpu_mod.recap_gpu_full_mode() != "off" or _done_gpu_u > 0:
+                _gpu_dec = _gpu_mod.recap_full_gpu_route_for_user(
+                    job.user_id,
+                    is_paid=True,
+                    is_admin=settings.is_admin(job.user_id),
+                )
+                _cap_rem = _gpu_mod.recap_gpu_daily_cap_remaining_s(force=True)
+                if _gpu_dec.allowed and _cap_rem > 0.0:
+                    if await _flip_to_queued(session, job, state):
+                        counts["resumed"] += 1
+                        if sweep_ctx is not None:
+                            sweep_ctx["resumed_paid"] += 1
+                        logger.info(
+                            "dp_park_event action=resumed tier=%s kind=%s job=%s user=%s wait_s=%.1f route=gpu_full",
+                            tier_lbl,
+                            kind_lbl,
+                            job.id,
+                            job.user_id,
+                            wait_s,
+                        )
+                    return
+                if parked_at and (now - parked_at) > PARK_SAFETY_VALVE_SECONDS:
+                    await _expire_parked_job(session, job, state, bot)
+                    counts["expired"] += 1
+                    if sweep_ctx is not None:
+                        sweep_ctx["expired_paid"] += 1
+                    return
+                counts["still_parked"] += 1
+                if sweep_ctx is not None:
+                    sweep_ctx["still_parked_paid"] += 1
+                return
         if await asyncio.to_thread(_probe_capacity_compat, needed_gpu_s):
             if await _flip_to_queued(session, job, state):
                 counts["resumed"] += 1

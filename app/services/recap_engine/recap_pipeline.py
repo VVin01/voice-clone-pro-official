@@ -835,6 +835,7 @@ def run_recap_pipeline(
         # Batch CG: BYOK route outcome for the runner's accounting.
         "gemini_route": result.get("gemini_route"),
         "voice_outcome": result.get("voice_outcome"),
+        "gpu_telemetry": result.get("gpu_telemetry"),
         "part_summary": plan.get("part_summary", ""),
         "stage_timings": result.get("stage_timings") or plan.get("stage_timings") or {},
         "planner_models": plan.get("planner_models") or {},

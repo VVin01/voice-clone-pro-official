@@ -414,6 +414,8 @@ class Settings(BaseSettings):
     recap_gpu_escalation_enabled: bool = Field(default=False, alias="RECAP_GPU_ESCALATION_ENABLED")
     recap_gpu_escalate_after_s: int = Field(default=75, alias="RECAP_GPU_ESCALATE_AFTER_S")
     recap_gpu_daily_cap_s: int = Field(default=7200, alias="RECAP_GPU_DAILY_CAP_S")
+    # Paid recap full-GPU narration mode ("off" | "admin" | "paid"; DARK by default; 2026-12-04)
+    recap_gpu_full_mode: str = Field(default="off", alias="RECAP_GPU_FULL_MODE")
     # Free Clone GPU Batch Overflow (default OFF; Owner Addenda 1 & 2, 2026-12-02)
     free_gpu_overflow_enabled: bool = Field(default=False, alias="FREE_GPU_OVERFLOW_ENABLED")
     free_gpu_daily_budget_usd: float = Field(default=0.50, alias="FREE_GPU_DAILY_BUDGET_USD")
