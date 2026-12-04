@@ -3933,17 +3933,7 @@ async function loadUserProfile() {
         }
         const data = await res.json();
         state.user = data;
-        const expPill = document.getElementById("home-expiry-pill");
-        if (expPill) {
-            if (data.earliest_days_left != null && data.earliest_expires_at) {
-                expPill.innerText = "⏳ " + tf("vip_grant_days_left", { d: data.earliest_days_left });
-                expPill.classList.remove("hidden");
-                expPill.classList.toggle("exp-soon", !!data.expiring_soon);
-            } else {
-                expPill.classList.add("hidden");
-                expPill.classList.remove("exp-soon");
-            }
-        }
+        paintHomeExpiryPill(data);
         // Custom logo (paid-only): profile flags drive the settings
         // UI; the signed thumbnail URL comes from the logo endpoint.
         state.logoCanUse = !!data.can_use_logo;
@@ -5275,6 +5265,21 @@ function paintVipPlanBalances(data) {
 }
 window.paintVipPlanBalances = paintVipPlanBalances;
 
+/** Sync the home expiry badge visibility and text with the active grant state. */
+function paintHomeExpiryPill(data) {
+    const expPill = document.getElementById("home-expiry-pill");
+    if (!expPill) return;
+    if (data && data.earliest_days_left != null && data.earliest_expires_at) {
+        expPill.innerText = "⏳ " + tf("vip_grant_days_left", { d: data.earliest_days_left });
+        expPill.classList.remove("hidden");
+        expPill.classList.toggle("exp-soon", !!data.expiring_soon);
+    } else {
+        expPill.textContent = "";
+        expPill.classList.add("hidden");
+        expPill.classList.remove("exp-soon");
+    }
+}
+
 // Mirrors the header/profile paint in loadUserProfile for the same
 function paintCachedUserHeader(data) {
     const vipBadge = document.getElementById("vip-status-badge");
@@ -5289,6 +5294,7 @@ function paintCachedUserHeader(data) {
         catTag.innerText = data.is_admin ? "ADMIN ⭐" : (data.is_vip ? t("vip_member_pro") : t("vip_member_free"));
         catTag.className = data.is_vip ? "stat-val text-gold" : "stat-val";
     }
+    paintHomeExpiryPill(data);
     paintVipPlanBalances(data);
     if (typeof paintProfileView === "function") paintProfileView(data);
     if (charCount) {
