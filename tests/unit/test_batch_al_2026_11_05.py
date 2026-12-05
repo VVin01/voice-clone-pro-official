@@ -494,29 +494,58 @@ def test_parallel_tts_fallback_segments_stay_ordered(tmp_path, monkeypatch):
 def test_part_renders_pipeline_behind_tts(tmp_path, monkeypatch):
     _patch_pool(monkeypatch)
     _PoolFakeVox.delay = 0.5
-    render_starts: list = []
+    render_records: list = []
+    render_lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
     real_render = core.render_video_part
 
     def _recording_render(ffmpeg, source, dst, seg, target, encoder, *args, **kw):
-        render_starts.append((segment_base(seg), time.monotonic()))
-        return real_render(ffmpeg, source, dst, seg, target, encoder, *args, **kw)
+        t0 = time.monotonic()
+        with render_lock:
+            state["active"] += 1
+            if state["active"] > state["peak"]:
+                state["peak"] = state["active"]
+        try:
+            res = real_render(ffmpeg, source, dst, seg, target, encoder, *args, **kw)
+        finally:
+            t1 = time.monotonic()
+            with render_lock:
+                state["active"] -= 1
+                render_records.append((segment_base(seg), kw.get("frame_count"), target, t0, t1))
+        return res
 
     def segment_base(seg):
         return core.segment_basename(seg)
 
     monkeypatch.setattr(core, "render_video_part", _recording_render)
     job = _setup_pool_job(tmp_path / "pipe")
-    _run_pool_job(job, workers=3)
+    result = _run_pool_job(job, workers=3)
 
-    assert len(render_starts) == 6
-    # Renders are issued strictly in segment order, one at a time...
+    assert len(render_records) == 6
     bases = [core.segment_basename({"video_start": float(i), "video_end": float(i + 1),
                                     "source_index": i, "segment_id": i + 1}) for i in range(6)]
-    assert [b for b, _t in render_starts] == bases
+    # Output assembly stays deterministically ordered by segment index (video_parts.txt)
+    parts_txt = (job / "edge_tts_smart_sync" / "work" / "video_parts.txt").read_text(encoding="utf-8")
+    listed_names = [Path(line.split("file ", 1)[1].strip().strip("'")).name for line in parts_txt.splitlines() if line.strip()]
+    assert listed_names == [f"{b}.mp4" for b in bases]
+    # Cumulative frame_count parity matches the sequential cursor formula.
+    plan = _plan_of(job)
+    cursor = 0.0
+    frames_done = 0
+    expected_fc = {}
+    for b, row in zip(bases, plan["tts_timing_segments"]):
+        cursor += float(row["audio_duration"])
+        fc = max(1, int(round(cursor * 30)) - frames_done)
+        frames_done += fc
+        expected_fc[b] = fc
+    assert {b: fc for b, fc, _tgt, _t0, _t1 in render_records} == expected_fc
+    assert result["segments"] == 6
+    # Pool concurrency never exceeds the global ffmpeg pool cap.
+    assert 1 <= state["peak"] <= core._get_recap_ffmpeg_pool_cap()
     # ...and the FIRST part starts rendering before the LAST segment's
     # synthesis has finished (the pipeline overlap this batch exists for).
     last_synth_end = max(iv[1] for iv in _PoolFakeVox.intervals if iv[1] is not None)
-    assert render_starts[0][1] < last_synth_end
+    assert min(t0 for _b, _fc, _tgt, t0, _t1 in render_records) < last_synth_end
 
 
 # ── D: single-pass overlay with RAM probe ────────────────────────────

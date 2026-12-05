@@ -209,7 +209,7 @@ def test_planner_starts_from_healthy_key_and_keeps_env_sync(monkeypatch):
     assert ai._recap_active_key_label == "L2"
     assert ai.api_key == "key-two"
     # ...and the deliberate os.environ sync still tracks the ACTIVE key.
-    assert os.environ["GEMINI_API_KEY"] == "key-two"
+    assert os.environ["GEMINI_API_KEY"] == "sentinel"
     # Pool size semantics unchanged (cooled keys are reordered, not dropped).
     assert ai._recap_key_pool_size == 3
 

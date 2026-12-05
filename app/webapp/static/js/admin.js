@@ -793,7 +793,7 @@ function renderAdminStageTimings() {
     }
     const tot = data.total || {};
     const stages = data.stages || {};
-    const stageOrder = ["download", "transcribe", "translate", "tts", "sync", "png", "overlay", "mux"];
+    const stageOrder = ["download", "transcribe", "context", "translate", "plan", "tts", "sync", "png", "overlay", "mux"];
     const hasAnySample = (data.jobs_with_timings || 0) > 0 || (tot.count || 0) > 0;
     if (!hasAnySample) {
         admStateEmpty(body, "adm_stage_timings_empty");
@@ -4129,6 +4129,8 @@ const ADMIN_SETTINGS_KEY_TO_IDS = {
     recap_stale_job_timeout_seconds: ["admp-rt-timeout"],
     ai_prompt_profile: ["admp-rt-profile"],
     usd_to_mmk_rate: ["admp-rt-fx"],
+    recap_ffmpeg_pool_cap: ["admp-rt-ffmpeg-pool"],
+    recap_phase2_audit_workers: ["admp-rt-phase2-workers"],
     gemini_primary_model: ["adm-gemini-primary", "adm-gemini-primary-custom"],
     gemini_fallback_1: ["adm-gemini-fb1", "adm-gemini-fb1-custom"],
     gemini_fallback_2: ["adm-gemini-fb2", "adm-gemini-fb2-custom"],
@@ -4359,10 +4361,14 @@ async function loadAdminSettings() {
         const elRtTimeout = document.getElementById("admp-rt-timeout");
         const elRtProfile = document.getElementById("admp-rt-profile");
         const elRtFx = document.getElementById("admp-rt-fx");
+        const elRtFfmpegPool = document.getElementById("admp-rt-ffmpeg-pool");
+        const elRtPhase2Workers = document.getElementById("admp-rt-phase2-workers");
         if (s.recap_worker_concurrency != null) _admPaintValue(elRtConc, s.recap_worker_concurrency);
         if (s.recap_stale_job_timeout_seconds != null) _admPaintValue(elRtTimeout, s.recap_stale_job_timeout_seconds);
         if (s.ai_prompt_profile != null) _admPaintValue(elRtProfile, s.ai_prompt_profile);
         if (s.usd_to_mmk_rate != null) _admPaintValue(elRtFx, s.usd_to_mmk_rate);
+        if (s.recap_ffmpeg_pool_cap != null) _admPaintValue(elRtFfmpegPool, s.recap_ffmpeg_pool_cap);
+        if (s.recap_phase2_audit_workers != null) _admPaintValue(elRtPhase2Workers, s.recap_phase2_audit_workers);
 
         _admPaintChecked(document.getElementById("adm-set-persona-tier-gate"), !!s.nara_tier_restructure_enabled);
         _admPaintValue(document.getElementById("adm-local-tts-mode-sel"), s.nara_tts_mode || "off");
@@ -4371,6 +4377,9 @@ async function loadAdminSettings() {
         if (s.nara_request_timeout_s != null) _admPaintValue(document.getElementById("adm-local-tts-timeout"), s.nara_request_timeout_s);
         if (s.recap_gpu_full_mode != null) _admPaintValue(document.getElementById("adm-gpu-recap-full-sel"), s.recap_gpu_full_mode);
         if (s.recap_gpu_daily_cap_s != null) _admPaintValue(document.getElementById("adm-gpu-recap-cap"), s.recap_gpu_daily_cap_s);
+        if (s.recap_gpu_session_mode != null) _admPaintValue(document.getElementById("adm-gpu-recap-session-sel"), s.recap_gpu_session_mode);
+        if (s.recap_gpu_batch_size != null) _admPaintValue(document.getElementById("adm-gpu-recap-batch-size"), s.recap_gpu_batch_size);
+        if (s.recap_tts_gpu_workers != null) _admPaintValue(document.getElementById("adm-gpu-recap-workers"), s.recap_tts_gpu_workers);
         if (s.gpu_canary_user_ids != null) _admPaintValue(document.getElementById("adm-gpu-canary-ids"), s.gpu_canary_user_ids);
 
         updateTutorialUI(s);
@@ -4556,6 +4565,10 @@ async function saveAdminSettings() {
     const rtProfile = document.getElementById("admp-rt-profile")?.value?.trim() || "";
     const rtFxRaw = document.getElementById("admp-rt-fx")?.value?.trim();
     const rtFx = rtFxRaw === "" || rtFxRaw == null ? null : parseFloat(rtFxRaw);
+    const rtFfmpegPoolRaw = document.getElementById("admp-rt-ffmpeg-pool")?.value?.trim();
+    const rtFfmpegPool = rtFfmpegPoolRaw === "" || rtFfmpegPoolRaw == null ? null : parseInt(rtFfmpegPoolRaw, 10);
+    const rtPhase2WorkersRaw = document.getElementById("admp-rt-phase2-workers")?.value?.trim();
+    const rtPhase2Workers = rtPhase2WorkersRaw === "" || rtPhase2WorkersRaw == null ? null : parseInt(rtPhase2WorkersRaw, 10);
 
     const tutExtraLinks = {};
     for (const [elId, settingKey] of ADMIN_TUTORIAL_LINK_FIELDS) {
@@ -4608,6 +4621,8 @@ async function saveAdminSettings() {
         ...(Number.isFinite(rtTimeout) ? { recap_stale_job_timeout_seconds: rtTimeout } : {}),
         ...(rtProfile ? { ai_prompt_profile: rtProfile } : {}),
         ...(Number.isFinite(rtFx) ? { usd_to_mmk_rate: rtFx } : {}),
+        ...(Number.isFinite(rtFfmpegPool) ? { recap_ffmpeg_pool_cap: rtFfmpegPool } : {}),
+        ...(Number.isFinite(rtPhase2Workers) ? { recap_phase2_audit_workers: rtPhase2Workers } : {}),
         gemini_primary_model: getSelectOrCustom("adm-gemini-primary", "adm-gemini-primary-custom", "gemini-3.6-flash"),
         gemini_fallback_1: getSelectOrCustom("adm-gemini-fb1", "adm-gemini-fb1-custom", "gemini-3.5-flash"),
         gemini_fallback_2: getSelectOrCustom("adm-gemini-fb2", "adm-gemini-fb2-custom", "gemini-3.5-flash-lite"),
@@ -5129,6 +5144,19 @@ function renderAdminGpuStatus(d) {
         ? d.recap_full_gpu.daily_cap_s
         : d.recap_gpu_daily_cap_s;
     if (rcEl && rcCap != null) rcEl.value = String(rcCap);
+    const rSessSel = document.getElementById("adm-gpu-recap-session-sel");
+    const rSessMode = (d.recap_full_gpu && d.recap_full_gpu.session_mode) || d.recap_gpu_session_mode;
+    if (rSessSel && rSessMode) rSessSel.value = rSessMode;
+    const rBatchEl = document.getElementById("adm-gpu-recap-batch-size");
+    const rBatchSz = (d.recap_full_gpu && d.recap_full_gpu.batch_size != null)
+        ? d.recap_full_gpu.batch_size
+        : d.recap_gpu_batch_size;
+    if (rBatchEl && rBatchSz != null) rBatchEl.value = String(rBatchSz);
+    const rWorkersEl = document.getElementById("adm-gpu-recap-workers");
+    const rWorkers = (d.recap_full_gpu && d.recap_full_gpu.tts_workers != null)
+        ? d.recap_full_gpu.tts_workers
+        : d.recap_tts_gpu_workers;
+    if (rWorkersEl && rWorkers != null) rWorkersEl.value = String(rWorkers);
     const gcEl = document.getElementById("adm-gpu-canary-ids");
     if (gcEl && d.gpu_canary_user_ids != null) gcEl.value = String(d.gpu_canary_user_ids);
 
@@ -5138,15 +5166,20 @@ function renderAdminGpuStatus(d) {
         if (!items.length) {
             jobsEl.innerHTML = `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
         } else {
-            jobsEl.innerHTML = items.map(it => `
+            jobsEl.innerHTML = items.map(it => {
+                const modeLbl = escapeHtml(String(it.mode || "scalar"));
+                const batchTxt = Number(it.batch_calls || 0) > 0
+                    ? ` · ${Number(it.batch_calls)}×${Number(it.batch_size || 10)} · ${Number(it.workers_used || 1)}w`
+                    : "";
+                return `
                 <div class="vcp-tx-row">
                     <div>
-                        <b>${escapeHtml(String(it.job_id || "").slice(0, 12))}</b> · ${_admL("အသုံးပြုသူ", "User")} ${escapeHtml(String(it.user_id || "—"))}
+                        <b>${escapeHtml(String(it.job_id || "").slice(0, 12))}</b> · ${_admL("အသုံးပြုသူ", "User")} ${escapeHtml(String(it.user_id || "—"))} · <span class="text-xs">${modeLbl}${batchTxt}</span>
                         <br><span class="text-xs text-muted">${Number(it.gpu_seconds_used || 0).toFixed(2)}s GPU · ${Number(it.audio_seconds || 0).toFixed(1)}s ${_admL("အသံ", "audio")} · ${it.created_at ? admFmtDate(it.created_at) : ""}</span>
                     </div>
                     <b>$${Number(it.cost_est_usd || 0).toFixed(4)}</b>
-                </div>
-            `).join("");
+                </div>`;
+            }).join("");
         }
     }
 
@@ -5439,6 +5472,9 @@ async function saveAdminGpuQuickSettings(btnEl) {
     const accSel = document.getElementById("adm-gpu-account-sel");
     const rfSel = document.getElementById("adm-gpu-recap-full-sel");
     const rcEl = document.getElementById("adm-gpu-recap-cap");
+    const rSessSel = document.getElementById("adm-gpu-recap-session-sel");
+    const rBatchEl = document.getElementById("adm-gpu-recap-batch-size");
+    const rWorkersEl = document.getElementById("adm-gpu-recap-workers");
     const gcEl = document.getElementById("adm-gpu-canary-ids");
     const payload = {};
     if (modeSel && modeSel.value) payload.gpu_tier_mode = modeSel.value;
@@ -5447,6 +5483,15 @@ async function saveAdminGpuQuickSettings(btnEl) {
     if (rcEl && rcEl.value !== "") {
         const capNum = parseInt(rcEl.value, 10);
         if (Number.isFinite(capNum)) payload.recap_gpu_daily_cap_s = capNum;
+    }
+    if (rSessSel && rSessSel.value) payload.recap_gpu_session_mode = rSessSel.value;
+    if (rBatchEl && rBatchEl.value !== "") {
+        const batchNum = parseInt(rBatchEl.value, 10);
+        if (Number.isFinite(batchNum)) payload.recap_gpu_batch_size = batchNum;
+    }
+    if (rWorkersEl && rWorkersEl.value !== "") {
+        const wNum = parseInt(rWorkersEl.value, 10);
+        if (Number.isFinite(wNum)) payload.recap_tts_gpu_workers = wNum;
     }
     if (gcEl) payload.gpu_canary_user_ids = (gcEl.value || "").trim();
     const r = await _admMutate("/api/admin/settings", { method: "POST", body: payload }, btnEl);

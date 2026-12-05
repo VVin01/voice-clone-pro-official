@@ -181,6 +181,11 @@ SETTING_TYPES: dict[str, type] = {
     "recap_gpu_escalate_after_s": int,
     "recap_gpu_daily_cap_s": int,
     "recap_gpu_full_mode": str,
+    "recap_gpu_session_mode": str,
+    "recap_gpu_batch_size": int,
+    "recap_tts_gpu_workers": int,
+    "recap_ffmpeg_pool_cap": int,
+    "recap_phase2_audit_workers": int,
     # Free Clone GPU Batch Overflow (default OFF; 2026-12-02)
     "free_gpu_overflow_enabled": bool,
     "free_gpu_daily_budget_usd": float,

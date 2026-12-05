@@ -24,8 +24,8 @@ def gemini_proxy() -> str:
 
 
 class AIService:
-    def __init__(self):
-        self.api_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    def __init__(self, *, api_key: str | None = None, text_model: str | None = None):
+        self.api_key = str(api_key or os.getenv("GEMINI_API_KEY") or "").strip()
         if not self.api_key:
             try:
                 from app.services.key_rotation import collect_gemini_key_pool
@@ -48,7 +48,7 @@ class AIService:
                 self.client = genai.Client(api_key=self.api_key)
         else:
             self.client = genai.Client(api_key=self.api_key)
-        self.text_model = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.6-flash")
+        self.text_model = str(text_model or os.getenv("GEMINI_TEXT_MODEL") or "gemini-3.6-flash").strip()
 
     def _enable_proxy(self):
         # Thread-safe no-op: proxy is bound per client via HttpOptions instead of global os.environ mutation.

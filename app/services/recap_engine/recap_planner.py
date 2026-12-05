@@ -802,7 +802,10 @@ def _configure_gemini_key_pool(
             pass
 
     model_index = 0
-    stride_offset = (max(0, int(worker_index or 0)) * 4) % len(key_pool)
+    _wi = max(0, int(worker_index or 0))
+    _kp_n = len(key_pool)
+    _kp_cycle = max(1, _kp_n // max(1, math.gcd(_kp_n, 4)))
+    stride_offset = ((_wi * 4) + (_wi // _kp_cycle)) % _kp_n
     key_index = stride_offset
     _dead_keys: set[tuple[str, str]] = dead_model_keys if dead_model_keys is not None else set()
     _dead_lock = dead_lock if dead_lock is not None else threading.Lock()
@@ -813,6 +816,7 @@ def _configure_gemini_key_pool(
     visit_order = list(range(len(models)))
     visit_pos = 0
     timeout_retries_on_model = 0
+    ai_lock = threading.RLock()
     # Per-request timeout clamped [20, 60] seconds.
     timeout_seconds = max(20, min(int(request_timeout_seconds), 60))
     http_options = {
@@ -861,25 +865,24 @@ def _configure_gemini_key_pool(
 
     def activate(mi: int, ki: int, *, reason: str | None = None) -> None:
         nonlocal model_index, key_index
-        model_index = mi
-        key_index = ki
-        keys_tried_on_model.add(ki)
-        label, key = key_pool[key_index]
-        model = models[model_index]
-        ai.client = build_client(key, req_timeout_s=_resolve_active_timeout_seconds())
-        ai.text_model = model
-        os.environ["GEMINI_API_KEY"] = key
-        os.environ["GEMINI_TEXT_MODEL"] = model
-        ai.api_key = key
-        ai._recap_active_key_label = label
-        ai._recap_active_model = model
-        ai._recap_model_index = model_index
-        ai._recap_key_index = key_index
-        if reason:
-            log(
-                f"🔄 Gemini fallback ({reason}) → {model} | {label} "
-                f"(model {model_index + 1}/{len(models)}, key {key_index + 1}/{len(key_pool)})"
-            )
+        with ai_lock:
+            model_index = mi
+            key_index = ki
+            keys_tried_on_model.add(ki)
+            label, key = key_pool[key_index]
+            model = models[model_index]
+            ai.client = build_client(key, req_timeout_s=_resolve_active_timeout_seconds())
+            ai.text_model = model
+            ai.api_key = key
+            ai._recap_active_key_label = label
+            ai._recap_active_model = model
+            ai._recap_model_index = model_index
+            ai._recap_key_index = key_index
+            if reason:
+                log(
+                    f"🔄 Gemini fallback ({reason}) → {model} | {label} "
+                    f"(model {model_index + 1}/{len(models)}, key {key_index + 1}/{len(key_pool)})"
+                )
 
     # Replace the AIService client before the first planner request.
     activate(0, stride_offset)
@@ -887,8 +890,9 @@ def _configure_gemini_key_pool(
     def _cool_current_key() -> None:
         # Mark (model, key) dead for other concurrent workers in this job and
         # pass model= to KeyHealth so 429 cooldowns remain scoped per-model.
-        cur_model = models[model_index]
-        cur_key = key_pool[key_index][1]
+        with ai_lock:
+            cur_model = models[model_index]
+            cur_key = key_pool[key_index][1]
         with _dead_lock:
             _dead_keys.add((cur_model, cur_key))
         if _key_rotation is not None:
@@ -898,58 +902,62 @@ def _configure_gemini_key_pool(
                 pass
 
     def rotate_key() -> bool:
-        _cool_current_key()
-        for step in range(1, len(key_pool)):
-            cand = (key_index + step) % len(key_pool)
-            if cand in keys_tried_on_model:
-                continue
-            if _is_pair_dead(model_index, cand):
-                continue
-            activate(model_index, cand, reason="next key")
-            return True
-        return False
+        with ai_lock:
+            _cool_current_key()
+            for step in range(1, len(key_pool)):
+                cand = (key_index + step) % len(key_pool)
+                if cand in keys_tried_on_model:
+                    continue
+                if _is_pair_dead(model_index, cand):
+                    continue
+                activate(model_index, cand, reason="next key")
+                return True
+            return False
 
     def rotate_key_on_timeout() -> bool:
         nonlocal timeout_retries_on_model
-        max_retries = _get_critical_timeout_key_retries()
-        if timeout_retries_on_model >= max_retries:
+        with ai_lock:
+            max_retries = _get_critical_timeout_key_retries()
+            if timeout_retries_on_model >= max_retries:
+                return False
+            if models[model_index] in SLOW_TAIL_GEMINI_MODELS:
+                return False
+            if len(key_pool) <= 1:
+                return False
+            stride = (
+                4
+                if (len(key_pool) > 4 and len(key_pool) % 4 != 0)
+                else (2 if len(key_pool) >= 4 else 1)
+            )
+            for step in range(len(key_pool)):
+                cand = (key_index + stride + step) % len(key_pool)
+                if cand == key_index or cand in keys_tried_on_model:
+                    continue
+                if _is_pair_dead(model_index, cand):
+                    continue
+                timeout_retries_on_model += 1
+                activate(model_index, cand, reason="504/timeout alternate key")
+                return True
             return False
-        if models[model_index] in SLOW_TAIL_GEMINI_MODELS:
-            return False
-        if len(key_pool) <= 1:
-            return False
-        stride = (
-            4
-            if (len(key_pool) > 4 and len(key_pool) % 4 != 0)
-            else (2 if len(key_pool) >= 4 else 1)
-        )
-        for step in range(len(key_pool)):
-            cand = (key_index + stride + step) % len(key_pool)
-            if cand == key_index or cand in keys_tried_on_model:
-                continue
-            if _is_pair_dead(model_index, cand):
-                continue
-            timeout_retries_on_model += 1
-            activate(model_index, cand, reason="504/timeout alternate key")
-            return True
-        return False
 
     def advance_model(reason: str = "next model") -> bool:
         nonlocal visit_pos, timeout_retries_on_model
-        for pos in range(visit_pos + 1, len(visit_order)):
-            mi = visit_order[pos]
-            ki = _pick_key_for_model(mi, stride_offset)
-            if ki is not None:
-                visit_pos = pos
-                timeout_retries_on_model = 0
-                keys_tried_on_model.clear()
-                activate(mi, ki, reason=reason)
-                return True
-        return False
+        with ai_lock:
+            for pos in range(visit_pos + 1, len(visit_order)):
+                mi = visit_order[pos]
+                ki = _pick_key_for_model(mi, stride_offset)
+                if ki is not None:
+                    visit_pos = pos
+                    timeout_retries_on_model = 0
+                    keys_tried_on_model.clear()
+                    activate(mi, ki, reason=reason)
+                    return True
+            return False
 
     def advance_after_key_pool() -> bool:
-        _cool_current_key()
-        return advance_model("key pool exhausted")
+        with ai_lock:
+            _cool_current_key()
+            return advance_model("key pool exhausted")
 
     # Batch U: the slow tail sits at the end of `models` by
     # construction (deferred above). Rotation never STARTS on the
@@ -1014,29 +1022,31 @@ def _configure_gemini_key_pool(
         model and this worker's strided starting key, skipping pairs
         already proven dead in this job."""
         nonlocal visit_order, visit_pos, timeout_retries_on_model
-        visit_order = _visit_order_for(tier)
-        timeout_retries_on_model = 0
-        keys_tried_on_model.clear()
-        if not visit_order:
-            ai._recap_visit_empty = True
-            return
-        ai._recap_visit_empty = False
-        chosen_pos = None
-        chosen_ki = None
-        for pos, mi in enumerate(visit_order):
-            ki = _pick_key_for_model(mi, stride_offset)
-            if ki is not None:
-                chosen_pos = pos
-                chosen_ki = ki
-                break
-        if chosen_ki is None or chosen_pos is None:
-            with _dead_lock:
-                _dead_keys.clear()
-            chosen_pos = 0
-            chosen_ki = stride_offset
-        visit_pos = chosen_pos
-        activate(visit_order[visit_pos], chosen_ki)
+        with ai_lock:
+            visit_order = _visit_order_for(tier)
+            timeout_retries_on_model = 0
+            keys_tried_on_model.clear()
+            if not visit_order:
+                ai._recap_visit_empty = True
+                return
+            ai._recap_visit_empty = False
+            chosen_pos = None
+            chosen_ki = None
+            for pos, mi in enumerate(visit_order):
+                ki = _pick_key_for_model(mi, stride_offset)
+                if ki is not None:
+                    chosen_pos = pos
+                    chosen_ki = ki
+                    break
+            if chosen_ki is None or chosen_pos is None:
+                with _dead_lock:
+                    _dead_keys.clear()
+                chosen_pos = 0
+                chosen_ki = stride_offset
+            visit_pos = chosen_pos
+            activate(visit_order[visit_pos], chosen_ki)
 
+    ai._recap_ai_lock = ai_lock
     ai._recap_active_key_label = key_pool[stride_offset][0]
     ai._recap_active_model = models[0]
     ai._recap_key_pool_size = len(key_pool)
@@ -2115,9 +2125,17 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
                     if _is_v2_prompts()
                     else None
                 )
+                _ai_lock_now = getattr(ai, "_recap_ai_lock", None)
+                if _ai_lock_now is not None:
+                    with _ai_lock_now:
+                        _req_client = ai.client
+                        _req_model = ai.text_model
+                else:
+                    _req_client = ai.client
+                    _req_model = ai.text_model
                 response = _call_generate_content_compat(
-                    ai.client.models.generate_content,
-                    model=ai.text_model,
+                    _req_client.models.generate_content,
+                    model=_req_model,
                     contents=prompt,
                     config_kwargs=cfg_kwargs,
                 )
@@ -4133,6 +4151,15 @@ def _finalize_batch_translation(
     return translated
 
 
+def _get_recap_phase2_audit_workers() -> int:
+    try:
+        from app.services import gpu_runpod as _gpu_mod
+
+        return max(1, min(6, int(_gpu_mod.recap_phase2_audit_workers())))
+    except Exception:
+        return 4
+
+
 def translate_batches_in_parallel(
     *,
     ai: Any,
@@ -4195,6 +4222,7 @@ def translate_batches_in_parallel(
     _shared_tel = _ensure_planner_telemetry(ai)
     _shared_stats = _ensure_shared_usage_stats(ai)
     results: dict[int, list[dict[str, Any]]] = {}
+    phase1_ais: dict[int, Any] = {}
     errors: dict[int, BaseException] = {}
 
     _part_kw = (
@@ -4225,6 +4253,7 @@ def translate_batches_in_parallel(
             log(f"🌐 Translate batch {bi + 1}/{len(batches)} — IDs {batch[0]['id']:05d}–{batch[-1]['id']:05d}")
             _w_ai = worker_ai_factory(pos % workers) if _factory_accepts_idx else worker_ai_factory()
             if _w_ai is not None:
+                phase1_ais[bi] = _w_ai
                 if _shared_tel is not None:
                     try:
                         _w_ai._recap_telemetry = _shared_tel
@@ -4257,49 +4286,111 @@ def translate_batches_in_parallel(
         for fut in futures:
             fut.result()
 
+    first_p1_err_pos: int | None = None
     for pos, bi in enumerate(pending):
-        batch = batches[bi]
         if bi in errors:
-            exc = errors[bi]
-            if isinstance(exc, GeminiKeyPoolExhaustedError):
-                saved = len(translated_all)
-                remaining = len(units) - saved
-                log(f"💾 Translation checkpoint safe — {saved}/{len(units)} units saved; {remaining} remaining")
-                raise type(exc)(
-                    f"{exc}\n\nSaved progress: {saved}/{len(units)} units; "
-                    f"remaining: {remaining}. Resume will start at ID {int(batch[0]['id']):05d}."
-                ) from exc
-            raise exc
-        if should_stop():
-            raise InterruptedError("STOP requested during timestamp translation")
-        translated = results[bi]
-        prev_committed = translated_all[-context_overlap:] if context_overlap else []
-        nxt = _next_units(batch)
-        translated = _finalize_batch_translation(
-            ai,
-            translated,
-            bi=bi,
-            total_batches=len(batches),
-            story_context=story_context,
-            prev_committed=prev_committed,
-            nxt=nxt,
-            log=log,
-            translation_audit=translation_audit,
-            narrative_style=narrative_style,
-            is_female=is_female,
-            voice_speed=voice_speed,
-            max_video_slow=max_video_slow,
-        )
-        translated = _drop_foreign_letters(translated, log)
-        for row in translated:
-            if _latin_words(row.get("translation")):
-                log(f"⚠️ ID {int(row['id']):05d}: English words kept ({', '.join(_latin_words(row['translation']))}); "
-                    "Edit Text can fix the line")
-        for a, b in find_repeated_next_lines(translated, translated_all[-1:]) + find_near_duplicates(translated, translated_all[-2:]):
-            log(f"⚠️ IDs {a:05d}/{b:05d} may say the same thing twice; Edit Text can fix the lines")
-        translated_all.extend(translated)
-        if on_commit is not None:
-            on_commit(list(translated_all))
+            first_p1_err_pos = pos
+            break
+    valid_positions = list(range(len(pending) if first_p1_err_pos is None else first_p1_err_pos))
+
+    if valid_positions:
+        prev_snapshots: dict[int, list[dict[str, Any]]] = {}
+        nxt_snapshots: dict[int, list[dict[str, Any]]] = {}
+        for pos in valid_positions:
+            bi = pending[pos]
+            if pos == 0:
+                prev_snapshots[bi] = list(translated_all[-context_overlap:]) if context_overlap else []
+            else:
+                prev_snapshots[bi] = list(results[pending[pos - 1]][-context_overlap:]) if context_overlap else []
+            nxt_snapshots[bi] = list(_next_units(batches[bi]))
+
+        p2_cap = _get_recap_phase2_audit_workers()
+        p2_workers = 1 if int(max_workers or 1) <= 1 else max(1, min(p2_cap, 6, len(valid_positions)))
+        finalized_batches: dict[int, list[dict[str, Any]]] = {}
+        p2_errors: dict[int, BaseException] = {}
+
+        def _p2_task(pos: int, bi: int) -> None:
+            try:
+                if should_stop():
+                    raise InterruptedError("STOP requested during timestamp translation")
+                _w2_ai = phase1_ais.get(bi)
+                if _w2_ai is None:
+                    if p2_workers > 1 and callable(worker_ai_factory):
+                        _w2_ai = worker_ai_factory(pos % p2_workers) if _factory_accepts_idx else worker_ai_factory()
+                    if _w2_ai is None:
+                        _w2_ai = ai
+                if _w2_ai is not None:
+                    if _shared_tel is not None:
+                        try:
+                            _w2_ai._recap_telemetry = _shared_tel
+                        except Exception:
+                            pass
+                    if _shared_stats is not None:
+                        try:
+                            _w2_ai._usage_stats = _shared_stats
+                        except Exception:
+                            pass
+                out_rows = _finalize_batch_translation(
+                    _w2_ai,
+                    list(results[bi]),
+                    bi=bi,
+                    total_batches=len(batches),
+                    story_context=story_context,
+                    prev_committed=prev_snapshots[bi],
+                    nxt=nxt_snapshots[bi],
+                    log=log,
+                    translation_audit=translation_audit,
+                    narrative_style=narrative_style,
+                    is_female=is_female,
+                    voice_speed=voice_speed,
+                    max_video_slow=max_video_slow,
+                )
+                out_rows = _drop_foreign_letters(out_rows, log)
+                finalized_batches[bi] = out_rows
+            except BaseException as exc:
+                p2_errors[bi] = exc
+
+        if p2_workers <= 1:
+            for pos in valid_positions:
+                _p2_task(pos, pending[pos])
+        else:
+            with ThreadPoolExecutor(max_workers=p2_workers, thread_name_prefix="recap-plan-p2") as p2_pool:
+                p2_futures = [p2_pool.submit(_p2_task, pos, pending[pos]) for pos in valid_positions]
+                for p2_fut in p2_futures:
+                    p2_fut.result()
+
+        for pos in valid_positions:
+            bi = pending[pos]
+            if bi in p2_errors:
+                raise p2_errors[bi]
+            if should_stop():
+                raise InterruptedError("STOP requested during timestamp translation")
+            translated = finalized_batches[bi]
+            for row in translated:
+                if _latin_words(row.get("translation")):
+                    log(
+                        f"⚠️ ID {int(row['id']):05d}: English words kept ({', '.join(_latin_words(row['translation']))}); "
+                        "Edit Text can fix the line"
+                    )
+            for a, b in find_repeated_next_lines(translated, translated_all[-1:]) + find_near_duplicates(translated, translated_all[-2:]):
+                log(f"⚠️ IDs {a:05d}/{b:05d} may say the same thing twice; Edit Text can fix the lines")
+            translated_all.extend(translated)
+            if on_commit is not None:
+                on_commit(list(translated_all))
+
+    if first_p1_err_pos is not None:
+        bi = pending[first_p1_err_pos]
+        batch = batches[bi]
+        exc = errors[bi]
+        if isinstance(exc, GeminiKeyPoolExhaustedError):
+            saved = len(translated_all)
+            remaining = len(units) - saved
+            log(f"💾 Translation checkpoint safe — {saved}/{len(units)} units saved; {remaining} remaining")
+            raise type(exc)(
+                f"{exc}\n\nSaved progress: {saved}/{len(units)} units; "
+                f"remaining: {remaining}. Resume will start at ID {int(batch[0]['id']):05d}."
+            ) from exc
+        raise exc
     return translated_all
 
 
@@ -4505,8 +4596,6 @@ class RecapPlanBuilder:
                 "Gemini API key မတွေ့ပါ။ .env သို့မဟုတ် Environment Variables ထဲတွင် GEMINI_API_KEY=... "
                 "(သို့) GEMINI_IMAGE_PROJECT_1_KEY, GEMINI_IMAGE_PROJECT_2_KEY ... ထည့်ပေးပါ။"
             )
-        os.environ["GEMINI_API_KEY"] = key_pool[0][1]
-        os.environ["GEMINI_TEXT_MODEL"] = self.gemini_text_model
         has_groq = bool(os.getenv("GROQ_API_KEYS") or os.getenv("GROQ_API_KEY"))
         whisper_label = "Groq Cloud Whisper Turbo (128x Speed)" if has_groq else f"local Whisper ({whisper_model})"
         self.log(f"🔑 Gemini key pool ready — {len(key_pool)} key(s) | speech engine: {whisper_label}")
@@ -4624,7 +4713,15 @@ class RecapPlanBuilder:
         _job_tel: _PlannerTelemetry | None = None
         try:
           with _pushd(self.runtime_root):
-            ai = ai_mod.AIService()
+            try:
+                ai = ai_mod.AIService(
+                    api_key=key_pool[0][1],
+                    text_model=self.gemini_text_model,
+                )
+            except TypeError:
+                ai = ai_mod.AIService()
+                ai.api_key = key_pool[0][1]
+                ai.text_model = self.gemini_text_model
             _job_tel = _ensure_planner_telemetry(ai, job_dir_name=job_dir.name)
             _ensure_shared_usage_stats(ai)
             self.log(f"🤖 Gemini primary text model: {ai.text_model}")
@@ -4781,37 +4878,81 @@ class RecapPlanBuilder:
                 translated_all, voice_speed=self.voice_speed, max_video_slow=self.max_video_slow
             ):
                 row_pos = {int(r["id"]): idx for idx, r in enumerate(translated_all)}
+                repair_specs: list[tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]] = []
                 for bi0, batch in enumerate(batches):
                     batch_ids = [int(x["id"]) for x in batch]
                     if not all(uid in row_pos for uid in batch_ids):
                         continue
-                    batch_rows = [translated_all[row_pos[uid]] for uid in batch_ids]
+                    batch_rows = [dict(translated_all[row_pos[uid]]) for uid in batch_ids]
                     if not _overbudget_rows(
                         batch_rows, voice_speed=self.voice_speed, max_video_slow=self.max_video_slow
                     ):
                         continue
                     first_pos = row_pos[batch_ids[0]]
                     last_index = unit_index[batch_ids[-1]]
-                    prev_rows = translated_all[max(0, first_pos - self.context_overlap):first_pos] if self.context_overlap else []
-                    nxt_rows = units[last_index + 1:last_index + 1 + self.lookahead] if self.lookahead else []
-                    repaired_batch = _finalize_batch_translation(
-                        ai,
-                        batch_rows,
-                        bi=bi0,
-                        total_batches=len(batches),
-                        story_context=story_context,
-                        prev_committed=prev_rows,
-                        nxt=nxt_rows,
-                        log=self.log,
-                        translation_audit=self.translation_audit,
-                        narrative_style=self.narrative_style,
-                        is_female=self.is_female,
-                        voice_speed=self.voice_speed,
-                        max_video_slow=self.max_video_slow,
-                    )
-                    for r in repaired_batch:
-                        translated_all[row_pos[int(r["id"])]] = r
-                    _write_translations_checkpoint(translated_all)
+                    prev_rows = [dict(r) for r in translated_all[max(0, first_pos - self.context_overlap):first_pos]] if self.context_overlap else []
+                    nxt_rows = [dict(u) for u in units[last_index + 1:last_index + 1 + self.lookahead]] if self.lookahead else []
+                    repair_specs.append((bi0, batch_rows, prev_rows, nxt_rows))
+
+                if len(repair_specs) <= 1 or self.translate_workers <= 1:
+                    for bi0, batch_rows, prev_rows, nxt_rows in repair_specs:
+                        repaired_batch = _finalize_batch_translation(
+                            ai,
+                            batch_rows,
+                            bi=bi0,
+                            total_batches=len(batches),
+                            story_context=story_context,
+                            prev_committed=prev_rows,
+                            nxt=nxt_rows,
+                            log=self.log,
+                            translation_audit=self.translation_audit,
+                            narrative_style=self.narrative_style,
+                            is_female=self.is_female,
+                            voice_speed=self.voice_speed,
+                            max_video_slow=self.max_video_slow,
+                        )
+                        for r in repaired_batch:
+                            translated_all[row_pos[int(r["id"])]] = r
+                        _write_translations_checkpoint(translated_all)
+                else:
+                    rep_workers = max(1, min(_get_recap_phase2_audit_workers(), 6, len(repair_specs)))
+                    repaired_map: dict[int, list[dict[str, Any]]] = {}
+                    rep_errors: dict[int, BaseException] = {}
+
+                    def _repair_task(r_pos: int, spec: tuple[int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]) -> None:
+                        bi0_r, b_rows, p_rows, n_rows = spec
+                        try:
+                            if self.should_stop():
+                                raise InterruptedError("STOP requested during overbudget repair")
+                            w_ai = _make_worker_ai(r_pos % rep_workers)
+                            repaired_map[bi0_r] = _finalize_batch_translation(
+                                w_ai,
+                                b_rows,
+                                bi=bi0_r,
+                                total_batches=len(batches),
+                                story_context=story_context,
+                                prev_committed=p_rows,
+                                nxt=n_rows,
+                                log=self.log,
+                                translation_audit=self.translation_audit,
+                                narrative_style=self.narrative_style,
+                                is_female=self.is_female,
+                                voice_speed=self.voice_speed,
+                                max_video_slow=self.max_video_slow,
+                            )
+                        except BaseException as r_exc:
+                            rep_errors[bi0_r] = r_exc
+
+                    with ThreadPoolExecutor(max_workers=rep_workers, thread_name_prefix="recap-repair-p2") as rep_pool:
+                        rep_futs = [rep_pool.submit(_repair_task, r_pos, sp) for r_pos, sp in enumerate(repair_specs)]
+                        for rf in rep_futs:
+                            rf.result()
+                    for bi0_r, _br, _pr, _nr in repair_specs:
+                        if bi0_r in rep_errors:
+                            raise rep_errors[bi0_r]
+                        for r in repaired_map[bi0_r]:
+                            translated_all[row_pos[int(r["id"])]] = r
+                        _write_translations_checkpoint(translated_all)
 
             if self.translate_workers > 1 and len(pending) > 1:
                 translated_all = translate_batches_in_parallel(

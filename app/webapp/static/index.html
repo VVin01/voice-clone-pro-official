@@ -3634,6 +3634,32 @@
                                 </div>
                                 <div class="admp-field adm-set-row">
                                     <div class="adm-set-head">
+                                        <label class="input-label" for="adm-gpu-recap-session-sel" data-i18n="adm_gpu_recap_session_lbl">Recap Batch GPU လမ်းကြောင်း</label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> off</span>
+                                    </div>
+                                    <select id="adm-gpu-recap-session-sel" class="studio-input vcp-input">
+                                        <option value="off" data-i18n="adm_gpu_mode_off">ပိတ်ထားမည်</option>
+                                        <option value="admin" data-i18n="adm_gpu_mode_admin">ပိုင်ရှင် စမ်းသပ်မှုသာ</option>
+                                        <option value="canary" data-i18n="adm_gpu_mode_canary">စမ်းသပ် အသုံးပြုသူများသာ</option>
+                                        <option value="paid" data-i18n="adm_gpu_mode_paid">ဝယ်ယူထားသူ အားလုံး</option>
+                                    </select>
+                                </div>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-gpu-recap-batch-size" data-i18n="adm_gpu_recap_batch_lbl">Recap Batch အရေအတွက် · ၁–၂၅</label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 10</span>
+                                    </div>
+                                    <input type="number" id="adm-gpu-recap-batch-size" class="studio-input vcp-input" min="1" max="25" step="1" inputmode="numeric">
+                                </div>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-gpu-recap-workers" data-i18n="adm_gpu_recap_workers_lbl">Recap GPU Worker အရေအတွက် · ၁–၄</label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 2</span>
+                                    </div>
+                                    <input type="number" id="adm-gpu-recap-workers" class="studio-input vcp-input" min="1" max="4" step="1" inputmode="numeric">
+                                </div>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
                                         <label class="input-label" for="adm-gpu-canary-ids" data-i18n="adm_gpu_canary_lbl">GPU Canary User ID များ · ကော်မာခြား</label>
                                     </div>
                                     <input type="text" id="adm-gpu-canary-ids" class="studio-input vcp-input" placeholder="123456, 789012">
@@ -3976,6 +4002,13 @@
                                             </div>
                                             <input type="number" id="admp-rt-fx" class="studio-input" min="500" max="50000" step="50" value="4500">
                                         </div>
+                                        <div class="admp-field adm-set-row">
+                                            <div class="adm-set-head">
+                                                <label class="input-label" for="admp-rt-ffmpeg-pool" data-i18n="adm_rt_ffmpeg_pool">FFmpeg Pool အများဆုံး · ၁–၄</label>
+                                                <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 3</span>
+                                            </div>
+                                            <input type="number" id="admp-rt-ffmpeg-pool" class="studio-input" min="1" max="4" step="1" value="3">
+                                        </div>
                                     </div>
 
                                     <details id="adm-dev-advanced-fold" class="adm-accordion adm-dev-fold mt-2">
@@ -4005,6 +4038,13 @@
                                                     <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> v2</span>
                                                 </div>
                                                 <select id="admp-rt-profile" class="studio-input"><option value="v2">v2</option><option value="v1">v1</option></select>
+                                            </div>
+                                            <div class="admp-field adm-set-row">
+                                                <div class="adm-set-head">
+                                                    <label class="input-label" for="admp-rt-phase2-workers" data-i18n="adm_rt_phase2_workers">Phase 2 Audit Worker အရေအတွက် · ၁–၆</label>
+                                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 4</span>
+                                                </div>
+                                                <input type="number" id="admp-rt-phase2-workers" class="studio-input" min="1" max="6" step="1" value="4">
                                             </div>
 
                                             <hr class="border-glass my-2">

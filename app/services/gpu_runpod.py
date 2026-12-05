@@ -322,6 +322,14 @@ def recap_gpu_escalate_after_s() -> float:
 
 
 RECAP_GPU_FULL_MODES = ("off", "admin", "paid")
+RECAP_GPU_SESSION_MODES = ("off", "admin", "canary", "paid")
+DEFAULT_RECAP_GPU_BATCH_SIZE = 10
+RECAP_GPU_BATCH_MIN_SIZE = 1
+RECAP_GPU_BATCH_MAX_SIZE = 25
+DEFAULT_RECAP_TTS_GPU_WORKERS = 2
+RECAP_TTS_GPU_WORKERS_MAX = 4
+RECAP_GPU_BATCH_CHAR_BUDGET = 2200
+RECAP_GPU_BATCH_SPEECH_BUDGET_S = 65.0
 
 
 def recap_gpu_daily_cap_s() -> int:
@@ -331,6 +339,61 @@ def recap_gpu_daily_cap_s() -> int:
 def recap_gpu_full_mode() -> str:
     raw = str(_setting("recap_gpu_full_mode", "off") or "off").strip().lower()
     return raw if raw in RECAP_GPU_FULL_MODES else "off"
+
+
+def recap_gpu_session_mode() -> str:
+    raw = str(_setting("recap_gpu_session_mode", "off") or "off").strip().lower()
+    return raw if raw in RECAP_GPU_SESSION_MODES else "off"
+
+
+def recap_gpu_batch_size() -> int:
+    val = _int_setting("recap_gpu_batch_size", DEFAULT_RECAP_GPU_BATCH_SIZE)
+    return max(RECAP_GPU_BATCH_MIN_SIZE, min(RECAP_GPU_BATCH_MAX_SIZE, val))
+
+
+def recap_tts_gpu_workers() -> int:
+    val = _int_setting("recap_tts_gpu_workers", DEFAULT_RECAP_TTS_GPU_WORKERS)
+    return max(1, min(RECAP_TTS_GPU_WORKERS_MAX, val))
+
+
+def recap_ffmpeg_pool_cap() -> int:
+    val = _int_setting("recap_ffmpeg_pool_cap", 3)
+    return max(1, min(4, val))
+
+
+def recap_phase2_audit_workers() -> int:
+    val = _int_setting("recap_phase2_audit_workers", 4)
+    return max(1, min(6, val))
+
+
+def recap_session_batch_covers_user(
+    *,
+    is_paid: bool,
+    is_admin: bool = False,
+    user_id: int | None = None,
+) -> bool:
+    """True when ``recap_gpu_session_mode`` enables ``synth_batch`` for this caller.
+
+    Free jobs (``is_paid=False``) are unconditionally excluded.
+    """
+    mode = recap_gpu_session_mode()
+    if mode == "off" or not is_paid:
+        return False
+    eff_admin = bool(is_admin)
+    if not eff_admin and user_id is not None:
+        try:
+            eff_admin = bool(settings.is_admin(int(user_id)))
+        except Exception:
+            eff_admin = False
+    if mode == "admin":
+        return eff_admin
+    if mode == "canary" and not eff_admin:
+        try:
+            uid = int(user_id) if user_id is not None else None
+        except (TypeError, ValueError):
+            uid = None
+        return uid is not None and uid in canary_user_ids()
+    return True
 
 
 def recap_full_gpu_mode_covers_user(
@@ -382,6 +445,7 @@ def _default_recap_gpu_state(day: str | None = None) -> dict[str, Any]:
         "full_mode_job_ids": [],
         "full_mode_segments": 0,
         "full_mode_gpu_s": 0.0,
+        "job_meta": {},
         "last_updated_ts": 0.0,
     }
 
@@ -426,6 +490,34 @@ def _normalize_recap_gpu_state(
         base["full_mode_gpu_s"] = round(max(0.0, float(raw.get("full_mode_gpu_s") or 0.0)), 3)
     except (TypeError, ValueError):
         base["full_mode_gpu_s"] = 0.0
+    raw_meta = raw.get("job_meta")
+    norm_meta: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_meta, Mapping):
+        for mk, mv in list(raw_meta.items())[-200:]:
+            mk_s = str(mk or "").strip()
+            if not mk_s or not isinstance(mv, Mapping):
+                continue
+            mode_s = str(mv.get("mode") or "scalar").strip().lower()
+            if mode_s not in ("batch", "scalar"):
+                mode_s = "scalar"
+            entry_meta: dict[str, Any] = {
+                "mode": mode_s,
+                "batch_calls": max(0, int(mv.get("batch_calls") or 0)),
+                "batch_size": max(0, int(mv.get("batch_size") or 0)),
+                "workers_used": max(0, int(mv.get("workers_used") or 0)),
+            }
+            if mv.get("gpu_seconds_used") is not None:
+                try:
+                    entry_meta["gpu_seconds_used"] = round(max(0.0, float(mv.get("gpu_seconds_used") or 0.0)), 3)
+                except (TypeError, ValueError):
+                    pass
+            if mv.get("cost_est_usd") is not None:
+                try:
+                    entry_meta["cost_est_usd"] = round(max(0.0, float(mv.get("cost_est_usd") or 0.0)), 6)
+                except (TypeError, ValueError):
+                    pass
+            norm_meta[mk_s] = entry_meta
+    base["job_meta"] = norm_meta
     try:
         base["last_updated_ts"] = max(0.0, float(raw.get("last_updated_ts") or 0.0))
     except (TypeError, ValueError):
@@ -537,6 +629,120 @@ def record_recap_full_mode_job(
 ) -> dict[str, Any]:
     """Record a distinct recap job routed to full-GPU mode for the current Yangon day."""
     return record_recap_gpu_seconds(0.0, segments=0, full_mode=True, job_id=job_id, now=now)
+
+
+def record_recap_job_telemetry_meta(
+    job_id: str | None,
+    *,
+    mode: str = "scalar",
+    batch_calls: int = 0,
+    batch_size: int = 0,
+    workers_used: int = 1,
+    gpu_seconds_used: float | None = None,
+    cost_est_usd: float | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Persist per-job GPU batch/scalar metadata in ``aj_gpu:recap_state`` for Admin /gpu telemetry."""
+    global _MEM_RECAP_STATE, _RECAP_STATE_CACHE
+    jid_clean = str(job_id or "").strip()
+    if not jid_clean:
+        return load_recap_gpu_state(now=now)
+    ts = time.time() if now is None else float(now)
+    mode_norm = "batch" if str(mode or "").strip().lower() == "batch" else "scalar"
+    with _RECAP_STATE_LOCK:
+        raw = None
+        try:
+            raw = botsetting_sync_read(RECAP_GPU_STATE_STORE_KEY)
+        except Exception:
+            raw = None
+        parsed: Any = None
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = None
+        if parsed is None:
+            parsed = dict(_MEM_RECAP_STATE) if _MEM_RECAP_STATE else None
+        st = _normalize_recap_gpu_state(parsed, now=ts)
+        jmap = dict(st.get("job_meta") or {})
+        jmap.pop(jid_clean, None)
+        entry: dict[str, Any] = {
+            "mode": mode_norm,
+            "batch_calls": max(0, int(batch_calls or 0)),
+            "batch_size": max(0, int(batch_size or 0)),
+            "workers_used": max(1, int(workers_used or 1)),
+        }
+        if gpu_seconds_used is not None:
+            entry["gpu_seconds_used"] = round(max(0.0, float(gpu_seconds_used)), 3)
+        if cost_est_usd is not None:
+            entry["cost_est_usd"] = round(max(0.0, float(cost_est_usd)), 6)
+        jmap[jid_clean] = entry
+        while len(jmap) > 200:
+            oldest = next(iter(jmap))
+            jmap.pop(oldest, None)
+        st["job_meta"] = jmap
+        st["last_updated_ts"] = round(ts, 3)
+        payload = json.dumps(st, separators=(",", ":"))
+        _MEM_RECAP_STATE = dict(st)
+        _RECAP_STATE_CACHE = (ts, dict(st))
+    try:
+        botsetting_sync_write(RECAP_GPU_STATE_STORE_KEY, payload)
+    except Exception:
+        pass
+    return dict(st)
+
+
+def warm_gpu_workers_async(
+    *,
+    count: int | None = None,
+    is_paid: bool = True,
+    is_admin: bool = False,
+    user_id: int | None = None,
+) -> None:
+    """Best-effort non-blocking ``op='warm'`` wake during Whisper/planning.
+
+    Only runs when both full-GPU mode and session batching cover the caller.
+    Never blocks, never raises, and never trips the GPU circuit breaker.
+    """
+    if not is_paid:
+        return
+    if not recap_full_gpu_mode_covers_user(is_paid=is_paid, is_admin=is_admin, user_id=user_id):
+        return
+    if not recap_session_batch_covers_user(is_paid=is_paid, is_admin=is_admin, user_id=user_id):
+        return
+    if not gpu_configured() or breaker_open():
+        return
+    n_workers = max(1, min(4, int(count if count is not None else recap_tts_gpu_workers())))
+
+    def _fire() -> None:
+        client = None
+        try:
+            client = make_client()
+            if client is None:
+                return
+            body = {
+                "input": {"op": "warm"},
+                "policy": {"ttl": 120_000, "executionTimeout": 30_000},
+            }
+            for _ in range(n_workers):
+                try:
+                    client.http.post(f"{client._base}/run", json=body, headers=client._headers(), timeout=5.0)
+                except Exception:
+                    break
+        except Exception:
+            pass
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    try:
+        t = threading.Thread(target=_fire, name="gpu-warm-probe", daemon=True)
+        t.start()
+    except Exception:
+        pass
 
 
 def current_active_recap_gpu_slots() -> int:
@@ -2421,8 +2627,22 @@ __all__ = [
     "hybrid_pool_healthy",
     "RECAP_GPU_STATE_STORE_KEY",
     "RECAP_GPU_FULL_MODES",
+    "RECAP_GPU_SESSION_MODES",
+    "DEFAULT_RECAP_GPU_BATCH_SIZE",
+    "RECAP_GPU_BATCH_MIN_SIZE",
+    "RECAP_GPU_BATCH_MAX_SIZE",
+    "DEFAULT_RECAP_TTS_GPU_WORKERS",
+    "RECAP_TTS_GPU_WORKERS_MAX",
+    "RECAP_GPU_BATCH_CHAR_BUDGET",
+    "RECAP_GPU_BATCH_SPEECH_BUDGET_S",
     "recap_gpu_full_mode",
+    "recap_gpu_session_mode",
+    "recap_gpu_batch_size",
+    "recap_tts_gpu_workers",
+    "recap_ffmpeg_pool_cap",
+    "recap_phase2_audit_workers",
     "recap_full_gpu_mode_covers_user",
+    "recap_session_batch_covers_user",
     "recap_full_gpu_route_for_user",
     "recap_gpu_escalation_enabled",
     "recap_gpu_escalate_after_s",
@@ -2432,6 +2652,8 @@ __all__ = [
     "recap_gpu_daily_cap_remaining_s",
     "record_recap_gpu_seconds",
     "record_recap_full_mode_job",
+    "record_recap_job_telemetry_meta",
+    "warm_gpu_workers_async",
     "recap_gpu_slot",
     "current_active_recap_gpu_slots",
     "guard_tick",

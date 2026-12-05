@@ -8864,6 +8864,12 @@ def _read_recap_gpu_telemetry(
         "gpu_audio_seconds": 0.0,
         "hf_audio_seconds": 0.0,
         "recap_gpu_full_mode_used": False,
+        "recap_gpu_batch_mode_used": False,
+        "batch_calls": 0,
+        "batch_size": 0,
+        "workers_used": 0,
+        "mode": "none",
+        "loudnorm_post_concat": False,
     }
     for r in rows:
         agg["gpu_segments_count"] += int(r.get("gpu_segments_count") or 0)
@@ -8877,6 +8883,19 @@ def _read_recap_gpu_telemetry(
         agg["recap_gpu_full_mode_used"] = bool(
             agg["recap_gpu_full_mode_used"] or r.get("recap_gpu_full_mode_used")
         )
+        agg["recap_gpu_batch_mode_used"] = bool(
+            agg["recap_gpu_batch_mode_used"] or r.get("recap_gpu_batch_mode_used")
+        )
+        agg["batch_calls"] += int(r.get("batch_calls") or 0)
+        agg["batch_size"] = max(agg["batch_size"], int(r.get("batch_size") or 0))
+        agg["workers_used"] = max(agg["workers_used"], int(r.get("workers_used") or 0))
+        agg["loudnorm_post_concat"] = bool(
+            agg["loudnorm_post_concat"] or r.get("loudnorm_post_concat")
+        )
+    if agg["recap_gpu_batch_mode_used"]:
+        agg["mode"] = "batch"
+    elif agg["gpu_segments_count"] > 0:
+        agg["mode"] = "scalar"
     for k in ("gpu_execution_s", "gpu_cold_start_s", "gpu_seconds_total", "gpu_audio_seconds", "hf_audio_seconds"):
         agg[k] = round(agg[k], 3)
     return agg
@@ -16527,6 +16546,8 @@ async def get_admin_gpu_status(
     )
     rows = (await db.execute(stmt)).all()
 
+    recap_st = _gpu_mod.load_recap_gpu_state(force=True, now=now_ts)
+    recap_job_meta = recap_st.get("job_meta") if isinstance(recap_st.get("job_meta"), dict) else {}
     today_jobs: list[dict[str, Any]] = []
     today_cost_usd = 0.0
     today_gpu_s = 0.0
@@ -16535,15 +16556,21 @@ async def get_admin_gpu_status(
         gpu_s_f = round(float(rt_s or 0.0), 2)
         today_cost_usd += usd_f
         today_gpu_s += gpu_s_f
+        jid_s = str(jid or "")
+        jm = recap_job_meta.get(jid_s) if isinstance(recap_job_meta.get(jid_s), dict) else {}
         today_jobs.append(
             {
-                "job_id": str(jid or ""),
+                "job_id": jid_s,
                 "user_id": int(uid) if uid is not None else None,
                 "slice_calls": int(reqs or 0),
                 "audio_seconds": round(float(aud_s or 0.0), 1),
                 "gpu_seconds_used": gpu_s_f,
                 "cost_est_usd": usd_f,
                 "cost_basis": str(c_basis or "runpod_reconciled"),
+                "mode": str(jm.get("mode") or "scalar"),
+                "batch_calls": int(jm.get("batch_calls") or 0),
+                "batch_size": int(jm.get("batch_size") or 0),
+                "workers_used": int(jm.get("workers_used") or (1 if gpu_s_f > 0 else 0)),
                 "created_at": c_at.isoformat() if c_at is not None else None,
             }
         )
@@ -16658,7 +16685,6 @@ async def get_admin_gpu_status(
     else:
         fg_last_block_reason = ""
 
-    recap_st = _gpu_mod.load_recap_gpu_state(force=True, now=now_ts)
     recap_cap_s = _gpu_mod.recap_gpu_daily_cap_s()
     recap_total_gpu_s = round(float(recap_st.get("gpu_s") or 0.0), 2)
     recap_full_gpu_s = round(float(recap_st.get("full_mode_gpu_s") or 0.0), 2)
@@ -16674,6 +16700,9 @@ async def get_admin_gpu_status(
         "gpu_tier_mode": _gpu_mod.gpu_tier_mode(),
         "gpu_canary_user_ids": str(getattr(settings, "gpu_canary_user_ids", "") or ""),
         "gpu_max_concurrent_jobs": _gpu_mod.max_concurrent_gpu_jobs(),
+        "recap_gpu_session_mode": _gpu_mod.recap_gpu_session_mode(),
+        "recap_gpu_batch_size": _gpu_mod.recap_gpu_batch_size(),
+        "recap_tts_gpu_workers": _gpu_mod.recap_tts_gpu_workers(),
         "balance": {
             "live_usd": bal_info.get("usd"),
             "balance_est_usd": bal_est,
@@ -16762,6 +16791,9 @@ async def get_admin_gpu_status(
         },
         "recap_full_gpu": {
             "mode": _gpu_mod.recap_gpu_full_mode(),
+            "session_mode": _gpu_mod.recap_gpu_session_mode(),
+            "batch_size": _gpu_mod.recap_gpu_batch_size(),
+            "tts_workers": _gpu_mod.recap_tts_gpu_workers(),
             "day": str(recap_st.get("day") or ""),
             "jobs_routed": int(recap_st.get("full_mode_jobs") or 0),
             "segments_served": int(recap_st.get("full_mode_segments") or 0),
@@ -16798,7 +16830,9 @@ async def get_admin_key_health(
 _RECAP_STAGE_TIMINGS_STAGES: tuple[str, ...] = (
     "download",
     "transcribe",
+    "context",
     "translate",
+    "plan",
     "tts",
     "sync",
     "png",
@@ -18296,6 +18330,11 @@ class AdminSettingsPayload(BaseModel):
     nara_enabled_voices: Optional[str] = None
     nara_tier_restructure_enabled: Optional[bool] = None
     nara_request_timeout_s: Optional[int] = None
+    recap_gpu_session_mode: Optional[str] = None
+    recap_gpu_batch_size: Optional[int] = None
+    recap_tts_gpu_workers: Optional[int] = None
+    recap_ffmpeg_pool_cap: Optional[int] = None
+    recap_phase2_audit_workers: Optional[int] = None
 
 
 @api_router.get("/admin/settings")
@@ -18404,6 +18443,11 @@ async def get_admin_settings(
         "nara_enabled_voices": str(getattr(settings, "nara_enabled_voices", "shoon,thazin,kobanyar,htetmyat") or "shoon,thazin,kobanyar,htetmyat"),
         "nara_tier_restructure_enabled": bool(getattr(settings, "nara_tier_restructure_enabled", False)),
         "nara_request_timeout_s": int(getattr(settings, "nara_request_timeout_s", 20) or 20),
+        "recap_gpu_session_mode": str(getattr(settings, "recap_gpu_session_mode", "off") or "off"),
+        "recap_gpu_batch_size": int(getattr(settings, "recap_gpu_batch_size", 10) or 10),
+        "recap_tts_gpu_workers": int(getattr(settings, "recap_tts_gpu_workers", 2) or 2),
+        "recap_ffmpeg_pool_cap": int(getattr(settings, "recap_ffmpeg_pool_cap", 3) or 3),
+        "recap_phase2_audit_workers": int(getattr(settings, "recap_phase2_audit_workers", 4) or 4),
     }
 
 
@@ -18914,6 +18958,43 @@ def _validate_admin_settings_updates(updates: dict) -> dict:
             if tv < 5 or tv > 120:
                 raise HTTPException(status_code=400, detail="nara_request_timeout_s must be between 5 and 120")
             cleaned[key] = tv
+        elif key == "recap_gpu_session_mode":
+            sm = str(value).strip().lower()
+            if sm not in ("off", "admin", "canary", "paid"):
+                raise HTTPException(status_code=400, detail="recap_gpu_session_mode must be off, admin, canary, or paid")
+            cleaned[key] = sm
+        elif key == "recap_gpu_batch_size":
+            try:
+                bv = int(value)
+            except (TypeError, ValueError):
+                bv = -1
+            if bv < 1 or bv > 25:
+                raise HTTPException(status_code=400, detail="recap_gpu_batch_size must be between 1 and 25")
+            cleaned[key] = bv
+        elif key == "recap_tts_gpu_workers":
+            try:
+                wv = int(value)
+            except (TypeError, ValueError):
+                wv = -1
+            if wv < 1 or wv > 4:
+                raise HTTPException(status_code=400, detail="recap_tts_gpu_workers must be between 1 and 4")
+            cleaned[key] = wv
+        elif key == "recap_ffmpeg_pool_cap":
+            try:
+                fv = int(value)
+            except (TypeError, ValueError):
+                fv = -1
+            if fv < 1 or fv > 4:
+                raise HTTPException(status_code=400, detail="recap_ffmpeg_pool_cap must be between 1 and 4")
+            cleaned[key] = fv
+        elif key == "recap_phase2_audit_workers":
+            try:
+                pv = int(value)
+            except (TypeError, ValueError):
+                pv = -1
+            if pv < 1 or pv > 6:
+                raise HTTPException(status_code=400, detail="recap_phase2_audit_workers must be between 1 and 6")
+            cleaned[key] = pv
     return cleaned
 
 

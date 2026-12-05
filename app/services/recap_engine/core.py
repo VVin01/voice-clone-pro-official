@@ -16,6 +16,7 @@ import sys
 import threading
 import unicodedata
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -839,6 +840,55 @@ def _stamp(seconds: float) -> str:
 
 def segment_basename(seg: dict[str, Any]) -> str:
     return f"S{int(seg['segment_id']):04d}_{_stamp(float(seg['video_start']))}__{_stamp(float(seg['video_end']))}"
+
+
+def partition_gpu_recap_batches(
+    pending_items: list[dict[str, Any]],
+    *,
+    max_items: int | None = None,
+    max_chars: int = 2200,
+    max_est_speech_s: float = 65.0,
+) -> list[list[dict[str, Any]]]:
+    """Partition pending recap TTS items into synth_batch chunks capped by count, chars, and speech seconds."""
+    if not pending_items:
+        return []
+    if max_items is None:
+        try:
+            from app.services import gpu_runpod as _gpu_mod
+
+            cap_items = int(_gpu_mod.recap_gpu_batch_size())
+        except Exception:
+            cap_items = 10
+    else:
+        cap_items = int(max_items)
+    cap_items = max(1, min(25, cap_items))
+    cap_chars = max(1, int(max_chars or 2200))
+    cap_speech_s = max(1.0, float(max_est_speech_s or 65.0))
+
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_chars = 0
+    cur_speech_s = 0.0
+    for item in pending_items:
+        text = str(item.get("norm_speak") or item.get("speak") or "")
+        item_chars = len(text)
+        raw_est = item.get("est_speech_s")
+        item_speech_s = float(raw_est) if raw_est is not None else max(1.0, item_chars / 13.5)
+        if cur and (
+            len(cur) >= cap_items
+            or (cur_chars + item_chars) > cap_chars
+            or (cur_speech_s + item_speech_s) > cap_speech_s
+        ):
+            batches.append(cur)
+            cur = []
+            cur_chars = 0
+            cur_speech_s = 0.0
+        cur.append(item)
+        cur_chars += item_chars
+        cur_speech_s += item_speech_s
+    if cur:
+        batches.append(cur)
+    return batches
 
 
 # English glosses in brackets ("ဂူ (Gu)") are not read by the Burmese voice (2026-10-12).
@@ -2528,6 +2578,99 @@ def nvenc_usable(ffmpeg: str) -> bool:
     return usable
 
 
+def resolve_render_ffmpeg_threads() -> int:
+    raw = str(os.getenv("RECAP_RENDER_FFMPEG_THREADS", "") or "").strip()
+    if raw:
+        try:
+            return max(1, min(8, int(raw)))
+        except ValueError:
+            pass
+    return RECAP_RENDER_FFMPEG_THREADS
+
+
+RECAP_RENDER_FFMPEG_THREADS = 2
+
+
+def _get_recap_ffmpeg_pool_cap() -> int:
+    try:
+        from app.services import gpu_runpod as _gpu_mod
+
+        return max(1, min(4, int(_gpu_mod.recap_ffmpeg_pool_cap())))
+    except Exception:
+        return 3
+
+
+class _RecapFfmpegTokenPool:
+    """Global fair-FIFO weighted token pool coordinating FFmpeg processes across recap jobs."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._in_use = 0
+        self._waiters: deque[int] = deque()
+        self._next_ticket = 1
+
+    @property
+    def in_use(self) -> int:
+        with self._cond:
+            return int(self._in_use)
+
+    def acquire(self, tokens: int = 1) -> int:
+        req = max(1, int(tokens or 1))
+        with self._cond:
+            ticket = self._next_ticket
+            self._next_ticket += 1
+            self._waiters.append(ticket)
+            try:
+                while True:
+                    cap = _get_recap_ffmpeg_pool_cap()
+                    need = min(req, cap)
+                    if self._waiters and self._waiters[0] == ticket and (self._in_use + need) <= cap:
+                        self._waiters.popleft()
+                        self._in_use += need
+                        self._cond.notify_all()
+                        return need
+                    self._cond.wait()
+            except BaseException:
+                try:
+                    self._waiters.remove(ticket)
+                except ValueError:
+                    pass
+                self._cond.notify_all()
+                raise
+
+    def release(self, tokens: int) -> None:
+        rel = max(0, int(tokens or 0))
+        if rel <= 0:
+            return
+        with self._cond:
+            self._in_use = max(0, self._in_use - rel)
+            self._cond.notify_all()
+
+
+_RECAP_FFMPEG_POOL = _RecapFfmpegTokenPool()
+
+
+class _RecapFfmpegSlot:
+    """Context manager acquiring ``tokens`` from ``_RECAP_FFMPEG_POOL``."""
+
+    def __init__(self, tokens: int = 1) -> None:
+        self._req = max(1, int(tokens or 1))
+        self._acquired = 0
+
+    def __enter__(self) -> "_RecapFfmpegSlot":
+        self._acquired = _RECAP_FFMPEG_POOL.acquire(self._req)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._acquired > 0:
+            _RECAP_FFMPEG_POOL.release(self._acquired)
+            self._acquired = 0
+
+
+def _recap_ffmpeg_slot(tokens: int = 1) -> _RecapFfmpegSlot:
+    return _RecapFfmpegSlot(tokens=tokens)
+
+
 def _select_render_encoder(ffmpeg: str, checkpoint: dict[str, Any] | None) -> str:
     """Pick the render encoder for a run (Batch AB).
 
@@ -2589,6 +2732,7 @@ def render_video_part(
     else:
         enc_args = encoder_args_for_quality(encoder, render_quality)
         tail_flags = ["-movflags", "+faststart", str(output)]
+    enc_args = [*enc_args, "-threads", str(resolve_render_ffmpeg_threads())]
 
     # CRITICAL: -t MUST come BEFORE -i so FFmpeg limits the INPUT read duration to
     # source_duration instead of truncating the stretched OUTPUT duration at source_duration!
@@ -2636,11 +2780,12 @@ def render_video_part(
             *tail_flags,
         ]
 
-    result = _run_media(
-        cmd,
-        timeout=ffmpeg_timeout(max(source_duration, target_duration)),
-        what="Video segment render",
-    )
+    with _recap_ffmpeg_slot(tokens=1):
+        result = _run_media(
+            cmd,
+            timeout=ffmpeg_timeout(max(source_duration, target_duration)),
+            what="Video segment render",
+        )
     if result.returncode != 0:
         raise RuntimeError(f"Video segment render failed ({encoder}):\n{result.stderr[-4000:]}")
     return metrics
@@ -2723,13 +2868,14 @@ def mux_audio(
         c += ["-shortest", "-movflags", "+faststart", str(output)]
         return c
 
-    result = _run_media(_build_cmd(_has_soft), timeout=ffmpeg_timeout(duration), what="Final mux")
-    if result.returncode != 0 and _has_soft:
-        # Fail-open retry without soft subtitle track so a malformed SRT never kills the render.
-        result = _run_media(_build_cmd(False), timeout=ffmpeg_timeout(duration), what="Final mux")
-        if result.returncode != 0:
-            raise RuntimeError(f"Final mux failed:\n{result.stderr[-4000:]}")
-        return False
+    with _recap_ffmpeg_slot(tokens=1):
+        result = _run_media(_build_cmd(_has_soft), timeout=ffmpeg_timeout(duration), what="Final mux")
+        if result.returncode != 0 and _has_soft:
+            # Fail-open retry without soft subtitle track so a malformed SRT never kills the render.
+            result = _run_media(_build_cmd(False), timeout=ffmpeg_timeout(duration), what="Final mux")
+            if result.returncode != 0:
+                raise RuntimeError(f"Final mux failed:\n{result.stderr[-4000:]}")
+            return False
     if result.returncode != 0:
         raise RuntimeError(f"Final mux failed:\n{result.stderr[-4000:]}")
     return _has_soft
@@ -7104,7 +7250,7 @@ OVERLAY_FFMPEG_THREADS = 2
 # the bot/worker in the same process space. Probe failure, an over-cap
 # probe, or a failed single pass all fall back to the Batch AB
 # two-step path automatically.
-OVERLAY_SINGLE_PASS_MAX_RSS_BYTES = int(3.2 * 1024 * 1024 * 1024)
+OVERLAY_SINGLE_PASS_MAX_RSS_BYTES = int(1.5 * 1024 * 1024 * 1024)
 # Batch CC: this lock is now the ONE global overlay slot — it guards
 # EVERY production overlay encode in apply_production_overlays
 # (single-pass, both two-step steps, and each chunked run as a unit).
@@ -7956,37 +8102,38 @@ def apply_production_overlays(
     # route their step 2 to the chunked pass.
     _t_ov0 = time.monotonic()
     with _OVERLAY_SINGLE_PASS_SLOT:
-        if boxes and not heavy:
-            single_done = _attempt_single_pass()
-        if boxes and not single_done:
-            # STEP 1: blur boxes only, into a scratch intermediate (no
-            # +faststart — it is re-read immediately by step 2 and deleted
-            # on success; a failed pass re-runs both steps from scratch).
-            intermediate = work_dir / "overlay_step1_blurred.mp4"
-            work_dir.mkdir(parents=True, exist_ok=True)
+        with _recap_ffmpeg_slot(tokens=2):
+            if boxes and not heavy:
+                single_done = _attempt_single_pass()
+            if boxes and not single_done:
+                # STEP 1: blur boxes only, into a scratch intermediate (no
+                # +faststart — it is re-read immediately by step 2 and deleted
+                # on success; a failed pass re-runs both steps from scratch).
+                intermediate = work_dir / "overlay_step1_blurred.mp4"
+                work_dir.mkdir(parents=True, exist_ok=True)
 
-            def _build_step1_cmd(step_encoder: str) -> list[str]:
-                graph1 = blur_graph + [f"{blur_current}format=yuv420p[vout]"]
-                return [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(input_video)] + ["-filter_complex", ";".join(graph1), "-map", "[vout]", "-map_metadata", "-1", "-an"] + encoder_args_for_quality(step_encoder, render_quality) + ["-threads", str(OVERLAY_FFMPEG_THREADS), str(intermediate)]
+                def _build_step1_cmd(step_encoder: str) -> list[str]:
+                    graph1 = blur_graph + [f"{blur_current}format=yuv420p[vout]"]
+                    return [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(input_video)] + ["-filter_complex", ";".join(graph1), "-map", "[vout]", "-map_metadata", "-1", "-an"] + encoder_args_for_quality(step_encoder, render_quality) + ["-threads", str(OVERLAY_FFMPEG_THREADS), str(intermediate)]
 
-            used_encoder, p1 = _run_overlay_step(_build_step1_cmd, used_encoder)
-            if p1.returncode != 0:
-                raise RuntimeError("Production overlay render failed: " + p1.stderr[-3000:])
-            step2_input = intermediate
+                used_encoder, p1 = _run_overlay_step(_build_step1_cmd, used_encoder)
+                if p1.returncode != 0:
+                    raise RuntimeError("Production overlay render failed: " + p1.stderr[-3000:])
+                step2_input = intermediate
 
-        if not single_done:
-            if heavy:
-                # STEP 2 (chunked): the same title / logo / extra text
-                # / subtitle cues / watermark pattern, in ≤60 s
-                # windows over the (possibly pre-blurred) video.
-                _run_chunked_step2()
-            else:
-                # STEP 2: title / logo / extra text / subtitle cues /
-                # watermark pattern over the (possibly pre-blurred)
-                # video.
-                used_encoder, p = _run_overlay_step(_build_step2_cmd, used_encoder)
-                if p.returncode != 0 or not output_video.is_file() or output_video.stat().st_size < 5000:
-                    raise RuntimeError("Production overlay render failed: " + p.stderr[-3000:])
+            if not single_done:
+                if heavy:
+                    # STEP 2 (chunked): the same title / logo / extra text
+                    # / subtitle cues / watermark pattern, in <=60 s
+                    # windows over the (possibly pre-blurred) video.
+                    _run_chunked_step2()
+                else:
+                    # STEP 2: title / logo / extra text / subtitle cues /
+                    # watermark pattern over the (possibly pre-blurred)
+                    # video.
+                    used_encoder, p = _run_overlay_step(_build_step2_cmd, used_encoder)
+                    if p.returncode != 0 or not output_video.is_file() or output_video.stat().st_size < 5000:
+                        raise RuntimeError("Production overlay render failed: " + p.stderr[-3000:])
     if timings_out is not None:
         timings_out["overlay"] = round(max(0.0, time.monotonic() - _t_ov0), 3)
     if intermediate is not None:
@@ -9200,6 +9347,8 @@ class EdgeSmartSync:
         persona_ref_text: str,
         preset_v: Any,
         speed_float: float,
+        skip_mastering: bool = False,
+        seed: int | None = None,
     ) -> tuple[Any, float, float, float, int]:
         """Synthesize a paid recap segment directly on RunPod GPU from segment 1.
 
@@ -9260,20 +9409,24 @@ class EdgeSmartSync:
                         )
                     calls_attempted += 1
                     try:
-                        gpu_out = vox_engine.synthesize(
-                            text=norm_speak,
-                            output_wav=dst,
-                            control_instruction=ctrl_prompt,
-                            reference_wav=persona_ref_wav,
-                            prompt_text=persona_ref_text,
-                            preset_voice=preset_v,
-                            speed=speed_float,
-                            allow_fallback=False,
-                            tier="paid",
-                            route="gpu",
-                            gpu_route_ctx=route_ctx,
-                            gpu_cancel_check=self.should_stop,
-                        )
+                        _synth_kw: dict[str, Any] = {
+                            "text": norm_speak,
+                            "output_wav": dst,
+                            "control_instruction": ctrl_prompt,
+                            "reference_wav": persona_ref_wav,
+                            "prompt_text": persona_ref_text,
+                            "preset_voice": preset_v,
+                            "speed": speed_float,
+                            "allow_fallback": False,
+                            "tier": "paid",
+                            "route": "gpu",
+                            "gpu_route_ctx": route_ctx,
+                            "gpu_cancel_check": self.should_stop,
+                            "skip_mastering": bool(skip_mastering),
+                        }
+                        if seed is not None:
+                            _synth_kw["seed"] = int(seed)
+                        gpu_out = vox_engine.synthesize(**_synth_kw)
                         last_gpu_err = None
                         break
                     except InterruptedError:
@@ -10162,122 +10315,193 @@ class EdgeSmartSync:
         frames_done = 0
 
         def _render_parts_from_queue(_q: "queue.Queue[Any]") -> None:
-            """Render video parts from (idx, seg, timing_item) entries.
+            """Render video parts from (idx, seg, timing_item) entries in bounded parallel workers.
 
-            This is the pre-AL serial video-parts loop, verbatim: the
-            frame-count/cursor math, fingerprinting, NVENC first-part
-            fallback and checkpoint rows are unchanged — only the
-            source of work items differs (a queue filled in segment
-            order by the TTS committer, or by the video stage itself
-            when no renderer thread is running).
+            ``audio_cursor`` / ``frame_count`` stay sequential on dispatch, the first
+            non-reusable ``h264_nvenc`` segment warm-checks synchronously before fanout,
+            and ``video_parts`` is assembled deterministically by segment index.
             """
             nonlocal encoder, audio_cursor, frames_done
-            while True:
-                _entry = _q.get()
-                if _entry is None:
-                    return
-                idx, seg, item = _entry
-                if _render_abort.is_set():
-                    continue
-                if self.should_stop():
-                    raise InterruptedError("STOP requested — video parts checkpoint ထဲကနေ Resume လုပ်နိုင်ပါတယ်။")
-                self._check_run_deadline("video render")
-                _part_t0 = time.monotonic()
-                base = segment_basename(seg)
-                dst = paths.video_parts / f"{base}.mp4"
-                target = float(item["audio_duration"])
-                audio_cursor += target
-                frame_count = max(1, int(round(audio_cursor * 30)) - frames_done)
-                frames_done += frame_count
-                vfp_raw = json.dumps({
-                    "frame_count": frame_count,
+            pool_cap = _get_recap_ffmpeg_pool_cap()
+            rendered_by_idx: dict[int, Path] = {}
+            _render_res_lock = threading.Lock()
+            _local_abort = threading.Event()
+            _saw_any_part = bool(video_parts)
+            _nvenc_warmed = (encoder != "h264_nvenc")
+            _use_intermediate = bool(
+                self.overlays.get("blur_boxes")
+                or str(self.overlays.get("logo_path") or "").strip()
+                or str(self.overlays.get("extra_text") or "").strip()
+                or (
+                    self.overlays.get("burn_subtitles", True)
+                    and str(self.overlays.get("sub_render_mode") or "png").strip().lower() != "soft"
+                )
+            )
+
+            def _make_vfp(_frame_count: int, _seg: dict[str, Any], _target: float, _enc: str) -> str:
+                raw = json.dumps({
+                    "frame_count": _frame_count,
                     "source": str(source.resolve()),
                     "source_mtime": source.stat().st_mtime_ns,
-                    "start": seg["video_start"], "end": seg["video_end"],
-                    "target": target, "sync_mode": "hybrid_recap_distributed_freeze",
-                    "max_speed": self.max_video_speed, "max_slow": self.max_video_slow,
-                    "smooth_freeze": self.smooth_freeze_fallback, "max_freeze_hold": self.max_freeze_hold,
-                    "mirror": self.mirror_video, "zoom": self.zoom_factor, "encoder": encoder,
+                    "start": _seg["video_start"],
+                    "end": _seg["video_end"],
+                    "target": _target,
+                    "sync_mode": "hybrid_recap_distributed_freeze",
+                    "max_speed": self.max_video_speed,
+                    "max_slow": self.max_video_slow,
+                    "smooth_freeze": self.smooth_freeze_fallback,
+                    "max_freeze_hold": self.max_freeze_hold,
+                    "mirror": self.mirror_video,
+                    "zoom": self.zoom_factor,
+                    "encoder": _enc,
                     "quality": self.render_quality,
                     "frame": [layout["ratio"], layout["fill"], layout["cw"], layout["ch"]],
                 }, sort_keys=True).encode()
-                vfp = hashlib.sha256(vfp_raw).hexdigest()
-                rec = checkpoint["video"].get(base, {})
-                reusable = rec.get("fingerprint") == vfp and dst.is_file() and dst.stat().st_size > 5000
-                if reusable:
-                    self.log(f"♻️ VIDEO [{idx}/{len(segments)}] {base}.mp4 reuse")
-                else:
-                    self.progress(idx - 1, len(segments), f"Smart Sync video {idx}/{len(segments)}")
-                    self.log(f"🎞️ VIDEO [{idx}/{len(segments)}] {base} → {target:.2f}s")
-                    _use_intermediate = bool(
-                        self.overlays.get("blur_boxes")
-                        or str(self.overlays.get("logo_path") or "").strip()
-                        or str(self.overlays.get("extra_text") or "").strip()
-                        or (self.overlays.get("burn_subtitles", True) and str(self.overlays.get("sub_render_mode") or "png").strip().lower() != "soft")
+                return hashlib.sha256(raw).hexdigest()
+
+            def _render_single_part(
+                _idx: int,
+                _seg: dict[str, Any],
+                _base: str,
+                _dst: Path,
+                _target: float,
+                _frame_count: int,
+                _vfp: str,
+                _enc: str,
+                *,
+                allow_nvenc_fallback: bool,
+            ) -> None:
+                nonlocal encoder
+                if _render_abort.is_set() or _local_abort.is_set():
+                    return
+                if self.should_stop():
+                    raise InterruptedError(
+                        "STOP requested — video parts checkpoint ထဲကနေ Resume လုပ်နိုင်ပါတယ်။"
                     )
-                    try:
+                self._check_run_deadline("video render")
+                _part_t0 = time.monotonic()
+                self.progress(_idx - 1, len(segments), f"Smart Sync video {_idx}/{len(segments)}")
+                self.log(f"🎞️ VIDEO [{_idx}/{len(segments)}] {_base} → {_target:.2f}s")
+                cur_enc = _enc
+                cur_vfp = _vfp
+                try:
+                    metrics = render_video_part(
+                        self.ffmpeg, source, _dst, _seg, _target, cur_enc,
+                        self.mirror_video, self.zoom_factor,
+                        self.max_video_speed, self.max_video_slow,
+                        self.smooth_freeze_fallback, self.max_freeze_hold,
+                        frame_count=_frame_count, layout=layout,
+                        render_quality=self.render_quality,
+                        intermediate=_use_intermediate,
+                    )
+                except Exception:
+                    if allow_nvenc_fallback and cur_enc == "h264_nvenc":
+                        self.log("⚠️ NVENC မရပါ — libx264 CPU encoder ကို fallback လုပ်မယ်။")
+                        cur_enc = "libx264"
+                        encoder = "libx264"
+                        with _checkpoint_lock:
+                            checkpoint["video"] = {}
+                        for old in paths.video_parts.glob("*.mp4"):
+                            old.unlink(missing_ok=True)
                         metrics = render_video_part(
-                            self.ffmpeg, source, dst, seg, target, encoder,
+                            self.ffmpeg, source, _dst, _seg, _target, cur_enc,
                             self.mirror_video, self.zoom_factor,
                             self.max_video_speed, self.max_video_slow,
                             self.smooth_freeze_fallback, self.max_freeze_hold,
-                            frame_count=frame_count, layout=layout,
+                            frame_count=_frame_count, layout=layout,
                             render_quality=self.render_quality,
                             intermediate=_use_intermediate,
                         )
-                    except Exception:
-                        # Only on the first non-reused part, allow global NVENC -> CPU fallback.
-                        if encoder == "h264_nvenc" and not video_parts:
-                            self.log("⚠️ NVENC မရပါ — libx264 CPU encoder ကို fallback လုပ်မယ်။")
-                            encoder = "libx264"
-                            # Encoder changed, invalidate any video checkpoint rows to avoid mixed codecs.
-                            checkpoint["video"] = {}
-                            for old in paths.video_parts.glob("*.mp4"):
-                                old.unlink(missing_ok=True)
-                            metrics = render_video_part(
-                                self.ffmpeg, source, dst, seg, target, encoder,
-                                self.mirror_video, self.zoom_factor,
-                                self.max_video_speed, self.max_video_slow,
-                                self.smooth_freeze_fallback, self.max_freeze_hold,
-                                frame_count=frame_count, layout=layout,
-                                render_quality=self.render_quality,
-                                intermediate=_use_intermediate,
-                            )
-                            # Recompute fingerprint with CPU encoder.
-                            vfp_raw = json.dumps({
-                                "frame_count": frame_count,
-                                "source": str(source.resolve()),
-                                "source_mtime": source.stat().st_mtime_ns,
-                                "start": seg["video_start"], "end": seg["video_end"],
-                                "target": target, "sync_mode": "hybrid_recap_distributed_freeze",
-                                "max_speed": self.max_video_speed, "max_slow": self.max_video_slow,
-                                "smooth_freeze": self.smooth_freeze_fallback, "max_freeze_hold": self.max_freeze_hold,
-                                "mirror": self.mirror_video, "zoom": self.zoom_factor, "encoder": encoder,
-                                "quality": self.render_quality,
-                                "frame": [layout["ratio"], layout["fill"], layout["cw"], layout["ch"]],
-                            }, sort_keys=True).encode()
-                            vfp = hashlib.sha256(vfp_raw).hexdigest()
-                        else:
-                            raise
-                    if metrics.get("hybrid_used", 0.0) >= 0.5:
-                        self.log(
-                            f"   ↳ Hybrid: slow {metrics['applied_factor']:.3f}x + "
-                            f"{int(metrics.get('freeze_count', 0))} short holds "
-                            f"({metrics.get('freeze_duration', 0.0):.2f}s total)"
-                        )
-                    checkpoint["video"][base] = {
-                        "fingerprint": vfp,
-                        "file": str(dst),
-                        "target_duration": round(target, 3),
-                        "encoder": encoder,
+                        cur_vfp = _make_vfp(_frame_count, _seg, _target, cur_enc)
+                    else:
+                        _local_abort.set()
+                        raise
+                if metrics.get("hybrid_used", 0.0) >= 0.5:
+                    self.log(
+                        f"   ↳ Hybrid: slow {metrics['applied_factor']:.3f}x + "
+                        f"{int(metrics.get('freeze_count', 0))} short holds "
+                        f"({metrics.get('freeze_duration', 0.0):.2f}s total)"
+                    )
+                with _checkpoint_lock:
+                    checkpoint["video"][_base] = {
+                        "fingerprint": cur_vfp,
+                        "file": str(_dst),
+                        "target_duration": round(_target, 3),
+                        "encoder": cur_enc,
                         "sync": {k: round(v, 6) for k, v in metrics.items()},
                     }
-                    checkpoint["selected_encoder"] = encoder
+                    checkpoint["selected_encoder"] = cur_enc
+                    atomic_write_json(paths.checkpoint, checkpoint)
+                with _render_res_lock:
+                    _sync_acc["parts_sec"] += max(0.0, time.monotonic() - _part_t0)
+                    rendered_by_idx[_idx] = _dst
+                self.progress(_idx, len(segments), f"Video {_idx}/{len(segments)}")
+
+            _futures: list[Any] = []
+            _first_err: BaseException | None = None
+            with ThreadPoolExecutor(max_workers=pool_cap, thread_name_prefix="recap-vpart") as _part_pool:
+                while True:
+                    _entry = _q.get()
+                    if _entry is None:
+                        break
+                    idx, seg, item = _entry
+                    if _render_abort.is_set() or _local_abort.is_set():
+                        continue
+                    if self.should_stop():
+                        _local_abort.set()
+                        _first_err = _first_err or InterruptedError(
+                            "STOP requested — video parts checkpoint ထဲကနေ Resume လုပ်နိုင်ပါတယ်။"
+                        )
+                        continue
+                    self._check_run_deadline("video render")
+                    _t_chk0 = time.monotonic()
+                    base = segment_basename(seg)
+                    dst = paths.video_parts / f"{base}.mp4"
+                    target = float(item["audio_duration"])
+                    audio_cursor += target
+                    frame_count = max(1, int(round(audio_cursor * 30)) - frames_done)
+                    frames_done += frame_count
+                    enc_snap = encoder
+                    vfp = _make_vfp(frame_count, seg, target, enc_snap)
                     with _checkpoint_lock:
-                        atomic_write_json(paths.checkpoint, checkpoint)
-                _sync_acc["parts_sec"] += max(0.0, time.monotonic() - _part_t0)
-                video_parts.append(dst)
-                self.progress(idx, len(segments), f"Video {idx}/{len(segments)}")
+                        rec = checkpoint["video"].get(base, {})
+                    reusable = rec.get("fingerprint") == vfp and dst.is_file() and dst.stat().st_size > 5000
+                    if reusable:
+                        _saw_any_part = True
+                        self.log(f"♻️ VIDEO [{idx}/{len(segments)}] {base}.mp4 reuse")
+                        with _render_res_lock:
+                            _sync_acc["parts_sec"] += max(0.0, time.monotonic() - _t_chk0)
+                            rendered_by_idx[idx] = dst
+                        self.progress(idx, len(segments), f"Video {idx}/{len(segments)}")
+                        continue
+
+                    if not _nvenc_warmed and not _saw_any_part:
+                        _saw_any_part = True
+                        _nvenc_warmed = True
+                        _render_single_part(
+                            idx, seg, base, dst, target, frame_count, vfp, enc_snap,
+                            allow_nvenc_fallback=True,
+                        )
+                    else:
+                        _saw_any_part = True
+                        _futures.append(
+                            _part_pool.submit(
+                                _render_single_part,
+                                idx, seg, base, dst, target, frame_count, vfp, encoder,
+                                allow_nvenc_fallback=False,
+                            )
+                        )
+                for _fut in _futures:
+                    try:
+                        _fut.result()
+                    except BaseException as _f_exc:
+                        _local_abort.set()
+                        if _first_err is None:
+                            _first_err = _f_exc
+            if _first_err is not None:
+                raise _first_err
+            if not _render_abort.is_set():
+                video_parts.extend(rendered_by_idx[i] for i in sorted(rendered_by_idx))
 
         def _render_parts_guarded(_q: "queue.Queue[Any]") -> None:
             try:
@@ -10457,6 +10681,15 @@ class EdgeSmartSync:
             return max(0.0, time.monotonic() - _tw0)
 
         _t_tts_stage0 = time.monotonic()
+        _batch_skip_mastered = False
+        _loudnorm_post_concat = False
+        _batch_telemetry_stats: dict[str, Any] = {
+            "batch_mode_used": False,
+            "batch_calls": 0,
+            "batch_size": 0,
+            "workers_used": 0,
+            "scalar_splits": 0,
+        }
         if subtitle_only_mode:
             checkpoint["tts_provider"] = "subtitle_only"
             checkpoint["fallback_used"] = False
@@ -10515,6 +10748,14 @@ class EdgeSmartSync:
             tts_total = 0.0
             restart_uniform = False
             fallback_segments: list[int] = []
+            _batch_skip_mastered = False
+            _batch_telemetry_stats = {
+                "batch_mode_used": False,
+                "batch_calls": 0,
+                "batch_size": 0,
+                "workers_used": 0,
+                "scalar_splits": 0,
+            }
 
             if render_pipelined and _renderer_thread is None:
                 _start_part_renderer()
@@ -10622,46 +10863,531 @@ class EdgeSmartSync:
                     self.progress(_idx, len(segments), f"Audio {_idx}/{len(segments)}")
                     _drain_timing()
 
-            _max_stage_workers = self.tts_workers
-            if use_voxcpm and not use_gemini and self.voice_choice_mode is None:
-                # Part 4 (#2): VoxCPM recap TTS workers capped at 2 (Edge/Gemini keep 6).
-                _max_stage_workers = min(_max_stage_workers, VOXCPM_TTS_WORKERS)
-            elif use_nara and not use_gemini and self.voice_choice_mode is None:
-                _max_stage_workers = min(_max_stage_workers, 2)
-            _worker_count = max(1, min(_max_stage_workers, len(segments)))
-            if use_gemini and gem_engine is not None:
-                _own_eng = getattr(gem_engine, "own_engine", None)
-                if (
-                    _own_eng is not None
-                    and not getattr(gem_engine, "_own_spent", True)
-                    and len(getattr(_own_eng, "keys", ())) <= 1
-                ) or (
-                    _own_eng is None
-                    and not getattr(gem_engine, "_record_usage", True)
-                    and len(getattr(gem_engine, "keys", ())) <= 1
-                ):
-                    _worker_count = min(_worker_count, 2)
-            if _worker_count <= 1:
+            _use_gpu_batch_mode = False
+            if (
+                use_voxcpm
+                and not use_gemini
+                and self.voice_choice_mode is None
+                and callable(getattr(vox_engine, "synthesize_batch_gpu", None))
+                and self._should_use_full_gpu_mode(checkpoint=checkpoint)
+            ):
+                try:
+                    from app.services import gpu_runpod as _gpu_mod_chk
+
+                    _use_gpu_batch_mode = bool(
+                        _gpu_mod_chk.recap_session_batch_covers_user(
+                            is_paid=bool(getattr(self, "paid_tier", False)),
+                            is_admin=bool(getattr(self, "is_admin", False)),
+                            user_id=getattr(self, "user_id", None),
+                        )
+                    )
+                except Exception:
+                    _use_gpu_batch_mode = False
+
+            if _use_gpu_batch_mode:
+                from app.services import gpu_runpod as _gpu_mod
+
+                _batch_telemetry_stats["batch_mode_used"] = True
+                _batch_ctrl_prompt = (
+                    self.overlays.get("voxcpm_control")
+                    or (
+                        _DEFAULT_CLONE_FIDELITY_CONTROL
+                        if (persona_ref_wav and not persona_ref_text and _DEFAULT_CLONE_FIDELITY_CONTROL)
+                        else "A clear, natural, emotionally expressive Burmese movie recap narrator with warm tone and fluent pronunciation"
+                    )
+                )
+                _batch_job_key = self._full_mode_job_key()
+                _pending_batch_items: list[dict[str, Any]] = []
                 for _idx, _seg in enumerate(segments, 1):
-                    _produce_and_commit(0, _idx, _seg)
+                    _base = segment_basename(_seg)
+                    _dst = paths.tts_parts / f"{_base}.wav"
+                    _fp = segment_fingerprint(_seg, fingerprint_voice)
+                    _rec = (checkpoint.get("audio") or {}).get(_base, {})
+                    _reusable = (
+                        self.voice_choice_mode != "edge_all"
+                        and isinstance(_rec, dict)
+                        and _rec.get("fingerprint") == _fp
+                        and _dst.is_file()
+                        and _dst.stat().st_size > 1000
+                    )
+                    if _reusable:
+                        _dur = probe_duration(self.ffprobe, _dst)
+                        self.log(f"♻️ [{_idx}/{len(segments)}] {_base}.wav reuse ({_dur:.2f}s)")
+                        _part = _dst
+                        _raw_dur = _dur
+                        if short_pauses:
+                            _win = float(_seg["video_end"]) - float(_seg["video_start"])
+                            _part, _dur = trim_edge_silence(
+                                _dst,
+                                paths.tts_parts.parent / "tts_parts_short" / _dst.name,
+                                min_duration=_win / self.max_video_speed,
+                            )
+                        with _commit_lock:
+                            _tts_results[_idx] = {
+                                "raw_duration": _raw_dur,
+                                "duration": _dur,
+                                "part": _part,
+                                "record": None,
+                                "word_timings": _rec.get("word_timings"),
+                                "fell_back": False,
+                            }
+                            self.progress(_idx, len(segments), f"Audio {_idx}/{len(segments)}")
+                            _drain_timing()
+                    else:
+                        _speak = spoken_text(_seg["narration"])
+                        _norm_speak = normalize_numbers_for_speech(_speak)
+                        _seg_seed = (
+                            int(
+                                hashlib.sha256(
+                                    f"{_batch_job_key}:{_idx}:{_base}".encode("utf-8")
+                                ).hexdigest()[:8],
+                                16,
+                            )
+                            % (2**31 - 1)
+                        ) or 1
+                        _pending_batch_items.append({
+                            "idx": _idx,
+                            "seg": _seg,
+                            "base": _base,
+                            "dst": _dst,
+                            "fp": _fp,
+                            "speak": _speak,
+                            "norm_speak": _norm_speak,
+                            "seed": _seg_seed,
+                            "est_speech_s": max(1.0, len(_norm_speak) / 13.5),
+                        })
+
+                _gpu_batches = partition_gpu_recap_batches(
+                    _pending_batch_items,
+                    max_items=_gpu_mod.recap_gpu_batch_size(),
+                    max_chars=int(getattr(_gpu_mod, "RECAP_GPU_BATCH_CHAR_BUDGET", 2200)),
+                    max_est_speech_s=float(getattr(_gpu_mod, "RECAP_GPU_BATCH_SPEECH_BUDGET_S", 65.0)),
+                )
+                _batch_workers = max(1, min(_gpu_mod.recap_tts_gpu_workers(), len(_gpu_batches))) if _gpu_batches else 1
+                _batch_telemetry_stats["batch_size"] = _gpu_mod.recap_gpu_batch_size()
+                _batch_telemetry_stats["workers_used"] = _batch_workers if _gpu_batches else 0
+                if _gpu_batches:
+                    self.log(
+                        f"🚀 Paid GPU batch mode enabled: {len(_pending_batch_items)} pending segments -> "
+                        f"{len(_gpu_batches)} batches (batch_size<={_gpu_mod.recap_gpu_batch_size()}, workers={_batch_workers})"
+                    )
+
+                def _is_splittable_batch_exc(_exc: BaseException) -> bool:
+                    _kind = str(getattr(_exc, "kind", "") or "").lower()
+                    _msg = str(_exc or "").lower()
+                    if isinstance(_exc, _gpu_mod.GpuJobError) and (
+                        _kind == "output_too_large" or "output_too_large" in _msg
+                    ):
+                        return True
+                    if isinstance(_exc, _gpu_mod.GpuUnavailableError) and _kind in (
+                        "exec_overrun",
+                        "timed_out",
+                        "queue_timeout",
+                        "slice_timeout",
+                    ):
+                        return True
+                    if isinstance(_exc, TimeoutError) or "output_too_large" in _msg:
+                        return True
+                    return False
+
+                def _commit_completed_batch_item(
+                    _it: dict[str, Any],
+                    *,
+                    _gpu_s: float,
+                    _gpu_exec_s: float,
+                    _gpu_cold_s: float,
+                    _gpu_calls: int,
+                    _batch_len: int,
+                    _persist_checkpoint: bool = True,
+                ) -> None:
+                    _idx = int(_it["idx"])
+                    _seg = _it["seg"]
+                    _base = _it["base"]
+                    _dst = _it["dst"]
+                    _dur = probe_duration(self.ffprobe, _dst)
+                    if _dur <= 0.05:
+                        raise RuntimeError(f"Generated GPU batch audio duration invalid: {_dst}")
+                    _rec_row: dict[str, Any] = {
+                        "fingerprint": _it["fp"],
+                        "provider": "voxcpm",
+                        "fallback": False,
+                        "file": str(_dst),
+                        "duration": round(_dur, 3),
+                        "video_start": _seg["video_start"],
+                        "video_end": _seg["video_end"],
+                        "text": _seg["narration"],
+                        "route": "gpu",
+                        "gpu_s": round(max(0.0, float(_gpu_s)), 3),
+                        "gpu_exec_s": round(max(0.0, float(_gpu_exec_s)), 3),
+                        "gpu_cold_s": round(max(0.0, float(_gpu_cold_s)), 3),
+                        "gpu_calls": max(0, int(_gpu_calls)),
+                        "gpu_batch_size": max(1, int(_batch_len)),
+                    }
+                    _part = _dst
+                    _raw_dur = _dur
+                    if short_pauses:
+                        _win = float(_seg["video_end"]) - float(_seg["video_start"])
+                        _part, _dur = trim_edge_silence(
+                            _dst,
+                            paths.tts_parts.parent / "tts_parts_short" / _dst.name,
+                            min_duration=_win / self.max_video_speed,
+                        )
+                    self.log(f"✅ {_base}.wav = {_dur:.2f}s (gpu_batch n={_batch_len})")
+                    if _persist_checkpoint:
+                        with _checkpoint_lock:
+                            checkpoint["audio"][_base] = _rec_row
+                            checkpoint["recap_gpu_full_mode_used"] = True
+                            atomic_write_json(paths.checkpoint, checkpoint)
+                    with _commit_lock:
+                        _tts_results[_idx] = {
+                            "raw_duration": _raw_dur,
+                            "duration": _dur,
+                            "part": _part,
+                            "record": _rec_row,
+                            "word_timings": None,
+                            "fell_back": False,
+                        }
+                        self.progress(_idx, len(segments), f"Audio {_idx}/{len(segments)}")
+                        _drain_timing()
+
+                def _run_scalar_item(_slot: int, _it: dict[str, Any]) -> None:
+                    nonlocal _batch_skip_mastered
                     if _tts_abort.is_set():
-                        break
-            else:
-                _free_slots: "queue.Queue[int]" = queue.Queue()
-                for _slot in range(_worker_count):
-                    _free_slots.put(_slot)
+                        return
+                    if self.should_stop():
+                        raise InterruptedError(
+                            "STOP requested — လက်ရှိပြီးထားတာတွေ checkpoint ထဲသိမ်းထားပါတယ်။"
+                        )
+                    self._check_run_deadline("TTS")
+                    _eng = _vox_engine_for_slot(_slot)
+                    _produced, _gpu_s, _exec_s, _cold_s, _calls = self._synthesize_paid_segment_full_gpu(
+                        idx=int(_it["idx"]),
+                        total_segments=len(segments),
+                        vox_engine=_eng,
+                        checkpoint=checkpoint,
+                        speak=_it["speak"],
+                        dst=_it["dst"],
+                        ctrl_prompt=_batch_ctrl_prompt,
+                        persona_ref_wav=persona_ref_wav,
+                        persona_ref_text=persona_ref_text,
+                        preset_v=_global_preset_v,
+                        speed_float=voxcpm_speed_float,
+                        skip_mastering=True,
+                        seed=int(_it["seed"]),
+                    )
+                    if not _produced or not Path(_produced).is_file():
+                        raise RuntimeError(f"Scalar GPU fallback produced empty audio for {_it['base']}")
+                    _batch_skip_mastered = True
+                    with _commit_lock:
+                        _batch_telemetry_stats["batch_calls"] += int(_calls)
+                        _batch_telemetry_stats["scalar_splits"] += 1
+                    _commit_completed_batch_item(
+                        _it,
+                        _gpu_s=_gpu_s,
+                        _gpu_exec_s=_exec_s,
+                        _gpu_cold_s=_cold_s,
+                        _gpu_calls=int(_calls),
+                        _batch_len=1,
+                        _persist_checkpoint=True,
+                    )
 
-                def _pool_task(_idx: int, _seg: dict[str, Any]) -> None:
-                    _slot = _free_slots.get()
+                def _run_batch_slice(_slot: int, _sub_items: list[dict[str, Any]]) -> None:
+                    nonlocal _batch_skip_mastered
+                    if _tts_abort.is_set() or not _sub_items:
+                        return
+                    if self.should_stop():
+                        raise InterruptedError(
+                            "STOP requested — လက်ရှိပြီးထားတာတွေ checkpoint ထဲသိမ်းထားပါတယ်။"
+                        )
+                    self._check_run_deadline("TTS")
+                    if len(_sub_items) == 1:
+                        _run_scalar_item(_slot, _sub_items[0])
+                        return
+
+                    _ok, _block_reason = self._can_run_full_gpu_segment(
+                        total_segments=len(segments),
+                        checkpoint=checkpoint,
+                        log_block=True,
+                    )
+                    if not _ok:
+                        raise RecapParkRequested(
+                            f"VoxCPM full-GPU batch unavailable at segment {_sub_items[0]['idx']} ({_block_reason}); "
+                            "parking the paid job cleanly",
+                            completed_units=len(checkpoint.get("audio") or {}),
+                            total_units=len(segments),
+                            pinned_space=None,
+                            reason_tag="gpu_congestion",
+                        )
+
+                    _job_cap_s = self._effective_job_gpu_cap_s(
+                        total_segments=len(segments), allow_hf_ledger=False
+                    )
+                    _route_ctx = self._build_gpu_route_ctx(job_cap_s=_job_cap_s, full_mode=True)
+                    _eng = _vox_engine_for_slot(_slot)
+                    _split_needed = False
+                    _split_exc: BaseException | None = None
+                    _batch_res: dict[str, Any] | None = None
+                    _batch_wall = 0.0
+
                     try:
-                        _produce_and_commit(_slot, _idx, _seg)
-                    finally:
-                        _free_slots.put(_slot)
+                        with _gpu_mod.recap_gpu_slot():
+                            _ok_in, _slot_block = self._can_run_full_gpu_segment(
+                                total_segments=len(segments),
+                                checkpoint=checkpoint,
+                                log_block=True,
+                            )
+                            if not _ok_in:
+                                raise RecapParkRequested(
+                                    f"VoxCPM full-GPU batch blocked at segment {_sub_items[0]['idx']} ({_slot_block}); parking paid job",
+                                    completed_units=len(checkpoint.get("audio") or {}),
+                                    total_units=len(segments),
+                                    pinned_space=None,
+                                    reason_tag="gpu_congestion",
+                                )
+                            _payload_items = [
+                                {
+                                    "id": _it["base"],
+                                    "segment_index": int(_it["idx"]),
+                                    "text": _it["norm_speak"],
+                                    "output_wav": _it["dst"],
+                                    "seed": int(_it["seed"]),
+                                }
+                                for _it in _sub_items
+                            ]
+                            _t0 = time.monotonic()
+                            _batch_res = _eng.synthesize_batch_gpu(
+                                items=_payload_items,
+                                control_instruction=_batch_ctrl_prompt,
+                                reference_wav=persona_ref_wav,
+                                prompt_text=persona_ref_text,
+                                preset_voice=_global_preset_v,
+                                speed=voxcpm_speed_float,
+                                tier="paid",
+                                skip_mastering=True,
+                                base_seed=int(_sub_items[0]["seed"]),
+                                ffmpeg_bin=self.ffmpeg,
+                                gpu_route_ctx=_route_ctx,
+                                gpu_cancel_check=self.should_stop,
+                            )
+                            _batch_wall = max(0.0, time.monotonic() - _t0)
+                    except (RecapParkRequested, InterruptedError, TimeoutError) as _early_exc:
+                        if isinstance(_early_exc, TimeoutError) and len(_sub_items) > 1 and _is_splittable_batch_exc(_early_exc):
+                            _split_needed = True
+                            _split_exc = _early_exc
+                        else:
+                            raise
+                    except Exception as _batch_exc:
+                        if self.should_stop():
+                            raise InterruptedError(
+                                "STOP requested — လက်ရှိပြီးထားတာတွေ checkpoint ထဲသိမ်းထားပါတယ်။"
+                            ) from _batch_exc
+                        if len(_sub_items) > 1 and _is_splittable_batch_exc(_batch_exc):
+                            _split_needed = True
+                            _split_exc = _batch_exc
+                        else:
+                            _first_idx = int(_sub_items[0]["idx"])
+                            self.log(
+                                f"⚠️ [batch segment {_first_idx}..{_sub_items[-1]['idx']}] "
+                                f"GPU batch failed ({_batch_exc}) — parking paid job safely"
+                            )
+                            raise RecapParkRequested(
+                                f"VoxCPM full-GPU batch unavailable at segment {_first_idx} ({_batch_exc}); "
+                                "parking the paid job cleanly",
+                                completed_units=len(checkpoint.get("audio") or {}),
+                                total_units=len(segments),
+                                pinned_space=None,
+                                reason_tag="gpu_congestion",
+                            ) from _batch_exc
 
-                with ThreadPoolExecutor(max_workers=_worker_count, thread_name_prefix="recap-tts") as _pool:
-                    _futures = [_pool.submit(_pool_task, _i, _s) for _i, _s in enumerate(segments, 1)]
-                    for _fut in as_completed(_futures):
-                        _fut.result()
+                    if _split_needed:
+                        _mid = len(_sub_items) // 2
+                        self.log(
+                            f"✂️ GPU synth_batch split {len(_sub_items)} -> {_mid}+"
+                            f"{len(_sub_items) - _mid} locally after {_split_exc}"
+                        )
+                        # Slot released before recursing cleanly so single-slot caps never deadlock.
+                        _run_batch_slice(_slot, _sub_items[:_mid])
+                        _run_batch_slice(_slot, _sub_items[_mid:])
+                        return
+
+                    assert _batch_res is not None
+                    _exec_s = max(0.0, float(_batch_res.get("execution_s") or 0.0))
+                    _cold_s = max(0.0, float(_batch_res.get("cold_start_s") or 0.0))
+                    _rep_s = max(0.0, float(_batch_res.get("reported_gpu_s") or 0.0))
+                    _batch_gpu_s = _exec_s + _cold_s
+                    if _batch_gpu_s <= 0.0:
+                        _batch_gpu_s = _rep_s if _rep_s > 0.0 else _batch_wall
+                    if _exec_s + _cold_s <= 0.0 and _batch_gpu_s > 0.0:
+                        _exec_s = _batch_gpu_s
+
+                    _new_total = self._add_job_gpu_s_used(_batch_gpu_s)
+                    _gpu_mod.record_recap_gpu_seconds(
+                        _batch_gpu_s,
+                        segments=len(_sub_items),
+                        full_mode=True,
+                        job_id=_batch_job_key,
+                    )
+                    _batch_skip_mastered = True
+                    with _commit_lock:
+                        _batch_telemetry_stats["batch_calls"] += 1
+
+                    _durs_map = _batch_res.get("durations") or {}
+                    _weights = [
+                        max(0.1, float(_durs_map.get(_it["base"]) or _it["est_speech_s"] or 1.0))
+                        for _it in _sub_items
+                    ]
+                    _w_sum = max(0.1, sum(_weights))
+                    _rem_tot = _batch_gpu_s
+                    _rem_exec = _exec_s
+                    _rem_cold = _cold_s
+                    _probed_items: list[tuple[dict[str, Any], float, float, float, int]] = []
+                    for _k, _it in enumerate(_sub_items):
+                        if _k + 1 == len(_sub_items):
+                            _s_tot, _s_exec, _s_cold = max(0.0, _rem_tot), max(0.0, _rem_exec), max(0.0, _rem_cold)
+                        else:
+                            _frac = _weights[_k] / _w_sum
+                            _s_tot = round(_batch_gpu_s * _frac, 3)
+                            _s_exec = round(_exec_s * _frac, 3)
+                            _s_cold = round(_cold_s * _frac, 3)
+                            _rem_tot = max(0.0, _rem_tot - _s_tot)
+                            _rem_exec = max(0.0, _rem_exec - _s_exec)
+                            _rem_cold = max(0.0, _rem_cold - _s_cold)
+                        _probed_items.append((_it, _s_tot, _s_exec, _s_cold, 1 if _k == 0 else 0))
+
+                    # Persist all decoded segments from this batch atomically in one checkpoint flush.
+                    _batch_ckpt_updates: dict[str, dict[str, Any]] = {}
+                    _batch_commit_payloads: list[tuple[int, dict[str, Any]]] = []
+                    for _it, _s_tot, _s_exec, _s_cold, _s_calls in _probed_items:
+                        _idx = int(_it["idx"])
+                        _seg = _it["seg"]
+                        _base = _it["base"]
+                        _dst = _it["dst"]
+                        _dur = probe_duration(self.ffprobe, _dst)
+                        if _dur <= 0.05:
+                            raise RuntimeError(f"Generated GPU batch audio duration invalid: {_dst}")
+                        _rec_row = {
+                            "fingerprint": _it["fp"],
+                            "provider": "voxcpm",
+                            "fallback": False,
+                            "file": str(_dst),
+                            "duration": round(_dur, 3),
+                            "video_start": _seg["video_start"],
+                            "video_end": _seg["video_end"],
+                            "text": _seg["narration"],
+                            "route": "gpu",
+                            "gpu_s": round(max(0.0, _s_tot), 3),
+                            "gpu_exec_s": round(max(0.0, _s_exec), 3),
+                            "gpu_cold_s": round(max(0.0, _s_cold), 3),
+                            "gpu_calls": _s_calls,
+                            "gpu_batch_size": len(_sub_items),
+                        }
+                        _part = _dst
+                        _raw_dur = _dur
+                        if short_pauses:
+                            _win = float(_seg["video_end"]) - float(_seg["video_start"])
+                            _part, _dur = trim_edge_silence(
+                                _dst,
+                                paths.tts_parts.parent / "tts_parts_short" / _dst.name,
+                                min_duration=_win / self.max_video_speed,
+                            )
+                        _batch_ckpt_updates[_base] = _rec_row
+                        _batch_commit_payloads.append((
+                            _idx,
+                            {
+                                "raw_duration": _raw_dur,
+                                "duration": _dur,
+                                "part": _part,
+                                "record": _rec_row,
+                                "word_timings": None,
+                                "fell_back": False,
+                            },
+                        ))
+                    with _checkpoint_lock:
+                        checkpoint["audio"].update(_batch_ckpt_updates)
+                        checkpoint["recap_gpu_full_mode_used"] = True
+                        atomic_write_json(paths.checkpoint, checkpoint)
+                    self.log(
+                        f"✅ GPU batch [{_sub_items[0]['idx']}..{_sub_items[-1]['idx']}/{len(segments)}] "
+                        f"completed ({len(_sub_items)} segs, gpu_s={_batch_gpu_s:.2f}s, "
+                        f"job_gpu_s={_new_total:.2f}s/{_job_cap_s:.1f}s)"
+                    )
+                    with _commit_lock:
+                        for _idx, _payload_row in _batch_commit_payloads:
+                            _tts_results[_idx] = _payload_row
+                            self.progress(_idx, len(segments), f"Audio {_idx}/{len(segments)}")
+                        _drain_timing()
+
+                def _batch_worker_task(_slot: int, _batch_items: list[dict[str, Any]]) -> None:
+                    try:
+                        _run_batch_slice(_slot, _batch_items)
+                    except BaseException as _exc:
+                        _first_idx = int(_batch_items[0]["idx"])
+                        _tts_errors[_first_idx] = _exc
+                        _tts_abort.set()
+
+                if _gpu_batches:
+                    if _batch_workers <= 1:
+                        for _b_items in _gpu_batches:
+                            _batch_worker_task(0, _b_items)
+                            if _tts_abort.is_set():
+                                break
+                    else:
+                        _free_batch_slots: "queue.Queue[int]" = queue.Queue()
+                        for _s_id in range(_batch_workers):
+                            _free_batch_slots.put(_s_id)
+
+                        def _pool_batch_task(_b_items: list[dict[str, Any]]) -> None:
+                            _s_id = _free_batch_slots.get()
+                            try:
+                                _batch_worker_task(_s_id, _b_items)
+                            finally:
+                                _free_batch_slots.put(_s_id)
+
+                        with ThreadPoolExecutor(max_workers=_batch_workers, thread_name_prefix="recap-gpu-batch") as _b_pool:
+                            _b_futs = [_b_pool.submit(_pool_batch_task, _b) for _b in _gpu_batches]
+                            for _fut in as_completed(_b_futs):
+                                _fut.result()
+            else:
+              _max_stage_workers = self.tts_workers
+              if use_voxcpm and not use_gemini and self.voice_choice_mode is None:
+                  # Part 4 (#2): VoxCPM recap TTS workers capped at 2 (Edge/Gemini keep 6).
+                  _max_stage_workers = min(_max_stage_workers, VOXCPM_TTS_WORKERS)
+              elif use_nara and not use_gemini and self.voice_choice_mode is None:
+                  _max_stage_workers = min(_max_stage_workers, 2)
+              _worker_count = max(1, min(_max_stage_workers, len(segments)))
+              if use_gemini and gem_engine is not None:
+                  _own_eng = getattr(gem_engine, "own_engine", None)
+                  if (
+                      _own_eng is not None
+                      and not getattr(gem_engine, "_own_spent", True)
+                      and len(getattr(_own_eng, "keys", ())) <= 1
+                  ) or (
+                      _own_eng is None
+                      and not getattr(gem_engine, "_record_usage", True)
+                      and len(getattr(gem_engine, "keys", ())) <= 1
+                  ):
+                      _worker_count = min(_worker_count, 2)
+              if _worker_count <= 1:
+                  for _idx, _seg in enumerate(segments, 1):
+                      _produce_and_commit(0, _idx, _seg)
+                      if _tts_abort.is_set():
+                          break
+              else:
+                  _free_slots: "queue.Queue[int]" = queue.Queue()
+                  for _slot in range(_worker_count):
+                      _free_slots.put(_slot)
+
+                  def _pool_task(_idx: int, _seg: dict[str, Any]) -> None:
+                      _slot = _free_slots.get()
+                      try:
+                          _produce_and_commit(_slot, _idx, _seg)
+                      finally:
+                          _free_slots.put(_slot)
+
+                  with ThreadPoolExecutor(max_workers=_worker_count, thread_name_prefix="recap-tts") as _pool:
+                      _futures = [_pool.submit(_pool_task, _i, _s) for _i, _s in enumerate(segments, 1)]
+                      for _fut in as_completed(_futures):
+                          _fut.result()
             fallback_segments.sort()
             if use_voxcpm and not use_gemini and vox_job_memory is not None and hasattr(vox_job_memory, "telemetry_counters"):
                 _tc = vox_job_memory.telemetry_counters()
@@ -10855,7 +11581,26 @@ class EdgeSmartSync:
                          f"(~0.25 s between lines; picture never cut for it)")
             self.log("🔗 Timestamp audio parts concat...")
             concat_audio(self.ffmpeg, audio_parts, paths.voice, paths.work, total_duration=cursor)
-            if _initial_use_nara:
+            _loudnorm_post_concat = False
+            if _batch_skip_mastered and use_voxcpm and not _initial_use_nara:
+                try:
+                    try:
+                        from app.services.voxcpm_engine import master_voxcpm_audio as _master_vox
+                    except ImportError:
+                        from voxcpm_engine import master_voxcpm_audio as _master_vox  # type: ignore
+
+                    self.log("🎚️ Mastering assembled VoxCPM narration track once (-15 LUFS)...")
+                    _master_vox(
+                        paths.voice,
+                        paths.voice,
+                        speed=1.0,
+                        preset_voice=_global_preset_v,
+                        ffmpeg_bin=self.ffmpeg,
+                    )
+                    _loudnorm_post_concat = True
+                except Exception as _vox_m_err:
+                    self.log(f"⚠️ Concatenated VoxCPM master warning: {_vox_m_err}")
+            elif _initial_use_nara:
                 try:
                     from app.services.recap_engine.nara_tts_engine import master_nara_wav
 
@@ -10964,11 +11709,22 @@ class EdgeSmartSync:
                     _ar_ex = _ar_tot
                 _gpu_exec_sum += _ar_ex
                 _gpu_cold_sum += _ar_cd
-                _gpu_calls_sum += max(1, int(_ar.get("gpu_calls") or 1))
+                _ar_calls_raw = _ar.get("gpu_calls")
+                _gpu_calls_sum += max(0, int(_ar_calls_raw)) if _ar_calls_raw is not None else 1
                 _gpu_audio_sum += _ar_dur
             else:
                 _hf_segs_cnt += 1
                 _hf_audio_sum += _ar_dur
+        _tel_mode = (
+            "batch"
+            if bool(_batch_telemetry_stats.get("batch_mode_used"))
+            else ("scalar" if _gpu_segs_cnt > 0 else "none")
+        )
+        _tel_workers = (
+            int(_batch_telemetry_stats.get("workers_used") or 0)
+            if _tel_mode == "batch"
+            else (1 if _gpu_segs_cnt > 0 else 0)
+        )
         _gpu_telemetry: dict[str, Any] = {
             "gpu_segments_count": int(_gpu_segs_cnt),
             "hf_segments_count": int(_hf_segs_cnt),
@@ -10979,7 +11735,40 @@ class EdgeSmartSync:
             "gpu_audio_seconds": round(_gpu_audio_sum, 3),
             "hf_audio_seconds": round(_hf_audio_sum, 3),
             "recap_gpu_full_mode_used": bool(checkpoint.get("recap_gpu_full_mode_used")),
+            "recap_gpu_batch_mode_used": bool(_batch_telemetry_stats.get("batch_mode_used")),
+            "mode": _tel_mode,
+            "batch_calls": int(_batch_telemetry_stats.get("batch_calls") or 0),
+            "batch_size": int(_batch_telemetry_stats.get("batch_size") or 0),
+            "workers_used": _tel_workers,
+            "scalar_splits": int(_batch_telemetry_stats.get("scalar_splits") or 0),
+            "loudnorm_post_concat": bool(_loudnorm_post_concat),
         }
+        if _gpu_segs_cnt > 0:
+            try:
+                from app.services import gpu_runpod as _gpu_mod_tel
+
+                _tel_cost_usd = round(
+                    float(_gpu_mod_tel.job_cost_estimate_usd(_gpu_exec_sum, _gpu_cold_sum)),
+                    6,
+                )
+                _gpu_telemetry["cost_est_usd"] = _tel_cost_usd
+                _gpu_mod_tel.record_recap_job_telemetry_meta(
+                    self._full_mode_job_key(),
+                    mode=_tel_mode,
+                    batch_calls=int(_gpu_telemetry["batch_calls"]),
+                    batch_size=int(_gpu_telemetry["batch_size"]),
+                    workers_used=max(1, int(_tel_workers or 1)),
+                    gpu_seconds_used=round(_gpu_exec_sum + _gpu_cold_sum, 3),
+                    cost_est_usd=_tel_cost_usd,
+                )
+            except Exception:
+                pass
+            self.log(
+                f"📊 recap_gpu_telemetry mode={_tel_mode} calls={_gpu_calls_sum} "
+                f"batch_calls={_gpu_telemetry['batch_calls']} batch_size={_gpu_telemetry['batch_size']} "
+                f"workers={_tel_workers} gpu_s={_gpu_telemetry['gpu_seconds_total']:.2f}s "
+                f"loudnorm_post_concat={bool(_loudnorm_post_concat)}"
+            )
         checkpoint["actual_voice"] = _actual_voice
         checkpoint["total_segments"] = len(segments)
         checkpoint["gpu_telemetry"] = dict(_gpu_telemetry)

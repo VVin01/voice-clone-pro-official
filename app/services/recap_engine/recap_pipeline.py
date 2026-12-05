@@ -442,6 +442,17 @@ def run_recap_pipeline(
     gemini_env = Path(env_path) if env_path else root_dir / ".env"
 
     # Step 1: PLANNER (Whisper -> Gemini Context -> Translation -> Smart Sync Plan)
+    if str(tts_engine or "").strip().lower() == "voxcpm" and bool(paid_tier) and voice_choice_mode is None:
+        try:
+            from app.services import gpu_runpod as _gpu_mod
+
+            _gpu_mod.warm_gpu_workers_async(
+                is_paid=bool(paid_tier),
+                is_admin=bool(is_admin),
+                user_id=user_id,
+            )
+        except Exception:
+            pass
     has_groq = bool(os.getenv("GROQ_API_KEYS") or os.getenv("GROQ_API_KEY"))
     groq_label = "⚡ [1/4] Groq Cloud Whisper Turbo Transcription..." if has_groq else "🎙️ [1/4] Neural Whisper Audio Transcription..."
     _progress(1, 4, groq_label)
