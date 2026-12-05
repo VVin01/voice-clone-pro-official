@@ -50,6 +50,17 @@ from app.services.curated_voices import list_curated_voices, get_curated_voice
 from app.services import hf_pool_ledger as _hf_ledger
 from app.services import recap_eta
 from app.services import voice_choice as _voice_choice
+from app.services.recap_engine.nara_tts_engine import (
+    get_nara_base_url,
+    get_nara_telemetry_snapshot,
+    is_nara_breaker_open,
+    is_nara_enabled_for_user,
+    is_nara_voice_enabled,
+    is_pre_cutover_job,
+    nara_tier_restructure_active,
+    probe_nara_health_async,
+    set_nara_tier_cutover_ts,
+)
 from app.services.speed import (
     DEFAULT_SPEED,
     SPEED_OPTIONS,
@@ -958,10 +969,12 @@ def _clamp_recap_voice_ref(
     user_id: Optional[int] = None,
     is_vip: Optional[bool] = None,
 ) -> Optional[str]:
-    """Own-voice narration is open to ALL authenticated users (Round 13 E3).
+    """Clamp or drop own-voice reference paths on recap configs.
 
-    Ownership validation still runs strictly via _resolve_recap_voice_ref
-    at submit; non-voxcpm engines ignore voice_ref_id/voice_ref_path.
+    - Non-voxcpm engines always drop voice_ref_id / voice_ref_path.
+    - When ``nara_tier_restructure_enabled`` is ON, own-voice is Paid/Admin only:
+      free users' ref handles are dropped here as defense-in-depth (submit routes
+      also return HTTP 403 before reserving credits).
     """
     if req is None:
         return None
@@ -969,6 +982,17 @@ def _clamp_recap_voice_ref(
         req.voice_ref_id = None
         req.voice_ref_path = None
         return None
+    from app.services.recap_engine.nara_tts_engine import nara_tier_restructure_active
+
+    if nara_tier_restructure_active():
+        uid = user.id if user is not None else user_id
+        paid_flag = is_vip
+        if paid_flag is None and user is not None:
+            paid_flag = (user.account_category == AccountCategory.PURCHASED.value) or settings.is_admin(user.id)
+        if not paid_flag and not (uid is not None and settings.is_admin(uid)):
+            req.voice_ref_id = None
+            req.voice_ref_path = None
+            return None
     return getattr(req, "voice_ref_path", None)
 
 
@@ -1463,22 +1487,32 @@ def _recap_resolve_total_range(
 
 
 def _recap_eta_note_progress(entry: dict, stage, sub) -> None:
-    """Batch CB Item 2 (reporting only): stamp stage timing + segment
-    marks on the registry entry so the ETA path can derive the job's
-    OWN observed pace. Called from the pipeline progress callback and
-    the authored-label seam whenever the canonical stage changes or a
-    new "i/n" sub-progress arrives. No pipeline behaviour changes —
-    these fields are read by the status endpoint alone."""
+    """Batch CB Item 2 + Round 1A: stamp stage timing + segment marks
+    on the registry entry without resetting already-started stage
+    baselines when pipelined tts <-> sync callbacks interleave."""
     now = time.time()
-    if stage and entry.get("eta_stage") != stage:
-        entry["eta_stage"] = stage
-        entry["eta_stage_since"] = now
-        entry["eta_mark_first"] = None
-        entry["eta_mark_last"] = None
+    marks = entry.setdefault("eta_stage_marks", {})
+    if stage:
+        rec = marks.get(stage)
+        if not isinstance(rec, dict):
+            rec = {"since": now, "first": None, "last": None}
+            marks[stage] = rec
+        if entry.get("eta_stage") != stage:
+            entry["eta_stage"] = stage
+            entry["eta_stage_since"] = rec["since"]
+            entry["eta_mark_first"] = rec["first"]
+            entry["eta_mark_last"] = rec["last"]
     if sub:
         m = _RECAP_SUB_PROGRESS_RE.match(str(sub).strip())
         if m:
             done, total = int(m.group(1)), int(m.group(2))
+            if stage:
+                rec = marks.setdefault(stage, {"since": now, "first": None, "last": None})
+                if not rec.get("first"):
+                    rec["first"] = (done, now)
+                rec["last"] = (done, now, total)
+                if stage in ("tts", "sync"):
+                    entry[f"{stage}_sub"] = f"{done}/{total}"
             if not entry.get("eta_mark_first"):
                 entry["eta_mark_first"] = (done, now)
             entry["eta_mark_last"] = (done, now, total)
@@ -1487,11 +1521,11 @@ def _recap_eta_note_progress(entry: dict, stage, sub) -> None:
 def _recap_observed_pace(entry: dict, stage) -> Optional[float]:
     """The running job's own observed seconds-per-unit for its current
     counted stage (segments for narration, parts for sync), from the
-    progress marks. Needs real movement (>= 2 units over >= 5 s) or a
-    stage-start average over >= 3 units; otherwise None (the caller
-    falls back to the calibrated pace)."""
-    first = entry.get("eta_mark_first")
-    last = entry.get("eta_mark_last")
+    progress marks."""
+    marks = entry.get("eta_stage_marks")
+    rec = marks.get(stage) if isinstance(marks, dict) and stage else None
+    first = rec.get("first") if isinstance(rec, dict) else entry.get("eta_mark_first")
+    last = rec.get("last") if isinstance(rec, dict) else entry.get("eta_mark_last")
     if first and last:
         try:
             d_done = int(last[0]) - int(first[0])
@@ -1501,7 +1535,7 @@ def _recap_observed_pace(entry: dict, stage) -> Optional[float]:
         except (TypeError, ValueError, IndexError):
             pass
     if stage in ("tts", "sync") and last:
-        since = entry.get("eta_stage_since")
+        since = rec.get("since") if isinstance(rec, dict) else entry.get("eta_stage_since")
         try:
             done = int(last[0])
             if since and done >= 3:
@@ -1526,6 +1560,15 @@ def _recap_entry_shape(entry: dict) -> tuple:
     return engine, duration, quality
 
 
+def _recap_entry_narration_route(entry: dict) -> Optional[str]:
+    """Return 'gpu' | 'nara' | None so fast RunPod GPU / Nara jobs use
+    calibrated fast paces rather than HF 35 s/seg cold estimates."""
+    explicit = str(entry.get("narration_route") or "").strip().lower()
+    if explicit in ("gpu", "nara"):
+        return explicit
+    return None
+
+
 def _recap_eta_payload(
     *,
     status: str,
@@ -1543,14 +1586,10 @@ def _recap_eta_payload(
     quality: str = "standard",
     queue_elapsed=None,
     run_elapsed=None,
+    narration_route: Optional[str] = None,
 ) -> dict:
     """Assemble {eta_seconds, eta_range_seconds, eta_overrun} for one
-    active job from resolved totals. ``totals`` is the samples-gated
-    resolution (None -> no numbers at all, Batch L's rule);
-    ``submit_totals`` is the calibration-allowed resolution the user
-    was shown at submit — the overrun flag compares elapsed against
-    ITS high bound (Item 4), so a job is only ever "overrunning" the
-    estimate it was actually given."""
+    active job from resolved totals."""
     out = {"eta_seconds": None, "eta_range_seconds": None, "eta_overrun": False}
     if submit_totals is not None:
         if status == "QUEUED":
@@ -1582,7 +1621,8 @@ def _recap_eta_payload(
             parts_done=parts_done,
             observed_pace=observed_pace,
             stage_frac=stage_frac,
-            total_override=(total_low, total_high),
+            total_override=(total_low, total_high) if narration_route is None else None,
+            narration_route=narration_route,
         )
         out["eta_seconds"] = int(round(point))
         out["eta_range_seconds"] = [int(round(low)), int(round(high))]
@@ -1601,6 +1641,7 @@ def _recap_eta_from_entry(
     if status not in ("QUEUED", "RUNNING"):
         return {"eta_seconds": None, "eta_range_seconds": None, "eta_overrun": False}
     engine, duration, quality = _recap_entry_shape(entry)
+    narration_route = _recap_entry_narration_route(entry)
     totals = _recap_resolve_total_range(
         medians, engine, duration, quality, require_samples=True
     )
@@ -1619,13 +1660,25 @@ def _recap_eta_from_entry(
         if isinstance(run_started, (int, float))
         else queue_elapsed
     )
-    stage = entry.get("eta_stage") or entry.get("progress_stage")
+    stage = entry.get("progress_stage") or entry.get("eta_stage")
     sub_done = sub_total = None
     sub = entry.get("progress_sub")
     if sub:
         m = _RECAP_SUB_PROGRESS_RE.match(str(sub).strip())
         if m:
             sub_done, sub_total = int(m.group(1)), int(m.group(2))
+    tts_sub_done = sub_done if stage == "tts" else None
+    sync_sub_done = sub_done if stage == "sync" else None
+    if tts_sub_done is None and entry.get("tts_sub"):
+        m_t = _RECAP_SUB_PROGRESS_RE.match(str(entry["tts_sub"]).strip())
+        if m_t:
+            tts_sub_done = int(m_t.group(1))
+            sub_total = sub_total or int(m_t.group(2))
+    if sync_sub_done is None and entry.get("sync_sub"):
+        m_s = _RECAP_SUB_PROGRESS_RE.match(str(entry["sync_sub"]).strip())
+        if m_s:
+            sync_sub_done = int(m_s.group(1))
+            sub_total = sub_total or int(m_s.group(2))
     segments_total = sub_total or entry.get("segments_count")
     stage_frac = None
     pct = entry.get("progress_percent")
@@ -1639,8 +1692,8 @@ def _recap_eta_from_entry(
         submit_totals=submit_totals,
         stage=stage,
         segments_total=segments_total,
-        segments_done=sub_done if stage == "tts" else None,
-        parts_done=sub_done if stage == "sync" else None,
+        segments_done=tts_sub_done,
+        parts_done=sync_sub_done,
         observed_pace=_recap_observed_pace(entry, stage) if stage == "tts" else None,
         stage_frac=stage_frac,
         engine=engine,
@@ -1648,6 +1701,7 @@ def _recap_eta_from_entry(
         quality=quality,
         queue_elapsed=queue_elapsed,
         run_elapsed=run_elapsed,
+        narration_route=narration_route,
     )
 
 
@@ -3706,11 +3760,15 @@ def _voice_job_error_status(reason: str) -> int:
     return {
         "MODEL_NOT_AUTHORIZED": 404,
         "LEGACY_MODEL_ENGINE_REMOVED": 400,
+        "NARA_VOICE_DISABLED": 400,
+        "VIP_OWN_VOICE_ONLY": 403,
+        "VIP_PERSONA_ONLY": 403,
         "CONCURRENT_JOB_LIMIT_EXCEEDED": 429,
         "DAILY_JOB_LIMIT_EXCEEDED": 429,
         "DAILY_MINUTE_LIMIT_EXCEEDED": 429,
         "INSUFFICIENT_BALANCE": 403,
         "VOXCPM_POOL_EXHAUSTED": 503,
+        "NARA_UNAVAILABLE": 503,
     }.get(reason, 400)
 
 
@@ -3745,6 +3803,10 @@ def _voice_job_error_detail(
     return {
         "MODEL_NOT_AUTHORIZED": "အသံမော်ဒယ် မတွေ့ရှိပါ",
     "LEGACY_MODEL_ENGINE_REMOVED": "ဒီအသံ မော်ဒယ် အဟောင်းကို မသုံးနိုင်တော့ပါ။ VoxCPM2 နဲ့ ကိုးကားအသံ (၃–၃၀ စက္ကန့်) အသစ် ပို့ပေးပါ။",
+        "NARA_VOICE_DISABLED": "ရွေးထားတဲ့ အသံ ယာယီပိတ်ထားပါသည်။ အခြားအသံ ပြန်ရွေးပေးပါခင်ဗျာ။",
+        "VIP_OWN_VOICE_ONLY": "ကိုယ်ပိုင်အသံ (Custom Voice Clone) အသုံးပြုခြင်းသည် VIP အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။ VIP tab တွင် Plan ဝယ်ယူနိုင်ပါသည်။",
+        "VIP_PERSONA_ONLY": "ဒီ Persona အသံသည် VIP အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။ အခမဲ့ Persona အသံများ သုံးနိုင်သည် (သို့) VIP tab တွင် Plan ဝယ်ယူနိုင်ပါသည်။",
+        "NARA_UNAVAILABLE": "ယခုလက်ရှိ အသံထုတ်လုပ်မှု စနစ် ခေတ္တ ပြတ်တောက်နေပါသည်။ ခဏစောင့်ပြီး ထပ်မံကြိုးစားကြည့်ပါခင်ဗျာ။",
         "CONCURRENT_JOB_LIMIT_EXCEEDED": "တစ်ပြိုင်တည်း လုပ်ဆောင်နေသော အလုပ်များနေပါသည်။ ခဏစောင့်ပြီးမှ ပြန်ကြိုးစားပါ။",
         "DAILY_JOB_LIMIT_EXCEEDED": "ယနေ့ အခမဲ့ ကန့်သတ်ချက် ပြည့်သွားပါပြီ။",
         "INSUFFICIENT_BALANCE": "လက်ကျန်မိနစ် မလုံလောက်ပါ။",
@@ -4164,7 +4226,20 @@ async def get_user_profile(
         # hardcodes them.
         "character_limit_free": int(getattr(settings, "character_limit_free", 3000) or 3000),
         "character_limit_purchased": int(getattr(settings, "character_limit_purchased", 15000) or 15000),
-        "free_daily_allowance_seconds": int(getattr(settings, "free_daily_allowance_seconds", 180) or 180),
+        "free_daily_allowance_seconds": int(getattr(settings, "free_daily_allowance_seconds", 300) or 300),
+        "persona_tier_gate_enabled": bool(getattr(settings, "nara_tier_restructure_enabled", False)),
+        "free_default_persona": (
+            next(
+                (v for v in ("kobanyar", "htetmyat", "shoon", "thazin") if is_nara_voice_enabled(v)),
+                "komin",
+            )
+            if is_nara_enabled_for_user(
+                user.id,
+                is_vip=(user.account_category == AccountCategory.PURCHASED.value),
+                is_admin=is_admin,
+            )
+            else "komin"
+        ),
         "recap_max_duration_seconds": (
             int(getattr(settings, "recap_max_duration_seconds", 600) or 600)
             if is_vip
@@ -4599,9 +4674,18 @@ async def delete_user_logo(
 # ── 2. Voice Models & Curated Personas ─────────────────────────────────────
 @api_router.get("/voices/curated")
 async def get_curated_personas(user: User | None = Depends(get_optional_user)):
-    """Return the 6 Gemini-crafted curated Burmese voice personas."""
+    """Return the available curated Burmese voice personas filtered by active rollout gates."""
     lang = user.language_code if user else "my"
-    return list_curated_voices(lang=lang)
+    uid = user.id if user is not None else None
+    is_adm = bool(user is not None and settings.is_admin(user.id))
+    is_vip = bool(user is not None and (user.account_category == AccountCategory.PURCHASED.value or is_adm))
+    return list_curated_voices(
+        lang=lang,
+        user_id=uid,
+        is_vip=is_vip,
+        is_admin=is_adm,
+        filter_nara_by_gate=True,
+    )
 
 
 @api_router.get("/voices/models")
@@ -7382,15 +7466,27 @@ async def upload_recap_video(
     }
 
 
+def _enforce_recap_own_voice_tier_gate(user: User) -> None:
+    """Enforce Paid/Admin gate on Recap own-voice audio once restructure is active."""
+    from app.services.recap_engine.nara_tts_engine import nara_tier_restructure_active
+
+    is_vip_or_admin = (
+        user.account_category == AccountCategory.PURCHASED.value
+        or settings.is_admin(user.id)
+    )
+    if nara_tier_restructure_active() and not is_vip_or_admin:
+        raise HTTPException(status_code=403, detail=RECAP_OWN_VOICE_VIP_ONLY_DETAIL)
+
+
 @api_router.post("/recap/upload_voice_ref")
 async def upload_recap_voice_ref(
     reference_audio: UploadFile = File(...),
     user: User = Depends(get_current_user),
     _gate: User = Depends(require_gate_verified),
 ):
-    """Round 13 E3: upload an own-voice narration sample for a recap job
-    (open to ALL authenticated users; strict owner-id prefix validation).
-    """
+    """Upload an own-voice narration sample for a recap job (open before tier cutover)."""
+    _enforce_recap_own_voice_tier_gate(user)
+
     if not reference_audio.filename:
         raise HTTPException(status_code=400, detail="အသံနမူနာဖိုင် ရွေးချယ်ပေးပါ")
 
@@ -8880,6 +8976,7 @@ _RECAP_STAGE_BANDS = {
     "png": (85, 89),
     "overlay": (89, 95),
     "mux": (95, 98),
+    "upload": (97, 99),
     "finalize": (98, 99),
     "script_ready": (60, 64),
     "split": (90, 95),
@@ -8895,6 +8992,7 @@ _RECAP_STAGE_STEPS = {
     "png": "3/4",
     "overlay": "4/4",
     "mux": "4/4",
+    "upload": "4/4",
     "finalize": "4/4",
     "script_ready": "2/4",
     "split": "3/4",
@@ -9929,10 +10027,19 @@ async def _execute_recap_background_job(
     # engine — a free-tier job can never execute with clone narration,
     # however its config was persisted.
     _clamp_recap_tts_engine(req, user_id=user_id, is_vip=is_vip)
+    _is_pre_cutover = bool(dp_resume or is_pre_cutover_job(entry.get("created_at")))
+    if not _is_pre_cutover and nara_tier_restructure_active() and not (is_vip or settings.is_admin(user_id)):
+        try:
+            async with AsyncSessionLocal() as _co_sess:
+                _co_row = await _co_sess.get(Job, job_id)
+                if _co_row is not None and is_pre_cutover_job(getattr(_co_row, "created_at", None)):
+                    _is_pre_cutover = True
+        except Exception:
+            pass
     # Batch BV: the same execution choke point for the own-voice
-    # reference — a free-tier job can never execute with the user's
-    # uploaded sample, however its config was persisted.
-    _clamp_recap_voice_ref(req, user_id=user_id, is_vip=is_vip)
+    # reference — honor pre-cutover queued/parked jobs; otherwise clamp.
+    if not _is_pre_cutover:
+        _clamp_recap_voice_ref(req, user_id=user_id, is_vip=is_vip)
 
     # Credit accounting for this job (older registry entries — e.g.
     # admin re-queues — may predate these keys): the amount actually
@@ -9976,18 +10083,31 @@ async def _execute_recap_background_job(
 
     job_dir = settings.storage_root / "recap_output" / job_id
     _is_paid_recap_exec = bool(is_vip or settings.is_admin(user_id))
+    _p_exec_meta = get_curated_voice(getattr(req, "voice_slug", None))
+    _is_nara_exec_route = bool(
+        str(getattr(req, "tts_engine", "")).lower() == "voxcpm"
+        and voice_choice_mode is None
+        and _p_exec_meta is not None
+        and _p_exec_meta.get("engine") == "nara"
+        and not getattr(req, "voice_ref_path", None)
+    )
     _full_gpu_skip_hf_ledger = (
         phase in ("full", "render")
         and str(getattr(req, "tts_engine", "")).lower() == "voxcpm"
         and voice_choice_mode is None
+        and not _is_nara_exec_route
         and _recap_full_gpu_active_for_user(
             is_paid=_is_paid_recap_exec,
             is_admin=bool(settings.is_admin(user_id)),
             user_id=user_id,
         )
     )
+    if _is_nara_exec_route:
+        entry["narration_route"] = "nara"
+    elif _full_gpu_skip_hf_ledger:
+        entry["narration_route"] = "gpu"
     _acquired_hf_in_flight = False
-    if phase in ("full", "render") and str(getattr(req, "tts_engine", "")).lower() == "voxcpm" and voice_choice_mode is None and not _full_gpu_skip_hf_ledger:
+    if phase in ("full", "render") and str(getattr(req, "tts_engine", "")).lower() == "voxcpm" and voice_choice_mode is None and not _full_gpu_skip_hf_ledger and not _is_nara_exec_route:
         _est_u, _est_g, _est_gpu_s = await asyncio.to_thread(
             _hf_ledger.estimate_voxcpm_units_and_budget,
             kind="recap",
@@ -10049,7 +10169,6 @@ async def _execute_recap_background_job(
                     entry["progress_step"] = f"{cur}/{tot}"
                 entry["progress_label"] = _recap_clean_progress_label(label)
 
-        from app.services.curated_voices import get_curated_voice
         p_info = get_curated_voice(req.voice_slug)
         is_female = False
         voxcpm_control = None
@@ -10059,9 +10178,13 @@ async def _execute_recap_background_job(
         if p_info:
             is_female = (p_info.get("gender") == "female")
             voxcpm_control = p_info.get("control_instruction")
-            selected_voice = f"voxcpm_{req.voice_slug}"
-            tts_engine = "voxcpm"
-            # Curated personas use direct VoxCPM Voice Design with control_instruction
+            if p_info.get("engine") == "nara":
+                selected_voice = f"nara_{req.voice_slug}"
+                tts_engine = "nara"
+            else:
+                selected_voice = f"voxcpm_{req.voice_slug}"
+                tts_engine = "voxcpm"
+            # Curated personas use direct Voice Design (VoxCPM or local CPU)
             voxcpm_ref_audio = None
         elif req.voice_slug in ("mahnin", "nilar", "mamay", "manadi", "mayoon", "machaw", "mathiri"):
             is_female = True
@@ -10084,6 +10207,9 @@ async def _execute_recap_background_job(
         if getattr(req, "voice_ref_path", None):
             if Path(req.voice_ref_path).is_file():
                 voxcpm_ref_audio = req.voice_ref_path
+                if p_info and p_info.get("engine") == "nara":
+                    selected_voice = f"voxcpm_{req.voice_slug}"
+                    tts_engine = "voxcpm"
             else:
                 # Second Worker Phase 2 (2026-11-16): Honest-fail rule —
                 # if an own-voice recap is executed where the reference audio is missing on disk,
@@ -10287,6 +10413,7 @@ async def _execute_recap_background_job(
                 _recap_set_entry_label(
                     entry,
                     "✂️ ဗီဒီယိုရှည်လို့ အပိုင်းခွဲနေပါတယ် (အပိုင်းတိုင်း ≤ ၁၀ မိနစ်)...",
+                    stage="split",
                 )
                 segment_files = await loop.run_in_executor(
                     None,
@@ -10315,6 +10442,7 @@ async def _execute_recap_background_job(
                         entry,
                         f"✂️ အပိုင်း {total_parts} ပိုင်း ခွဲပြီးပါပြီ — "
                         "အပိုင်းများ စတင်ထုတ်နေပါတယ်...",
+                        stage="split",
                     )
             canonical_source_url = local_source
 
@@ -10535,7 +10663,7 @@ async def _execute_recap_background_job(
                     continue
                 try:
                     _recap_set_entry_label(
-                        entry, f"🎬 အပိုင်း {seg['n']}/{total_segs} လုပ်နေပါတယ်..."
+                        entry, f"🎬 အပိုင်း {seg['n']}/{total_segs} လုပ်နေပါတယ်...", stage="tts"
                     )
                     seg_res = await loop.run_in_executor(
                         None,
@@ -10925,8 +11053,9 @@ async def _execute_recap_background_job(
                 _fb_set = {int(x) for x in (_fb_segs or []) if str(x).isdigit()}
                 _total_recs = len(_seg_media_records)
                 _dp_switched_away = bool(
-                    (dp_resume and tts_engine != "voxcpm")
+                    (dp_resume and tts_engine not in ("voxcpm", "nara"))
                     or voice_choice_mode == "edge_all"
+                    or bool(_voice_outcome.get("uniform_restart"))
                 )
                 if not (_dp_switched_away or (_fb_used and (_total_recs <= 1 or len(_fb_set) >= _total_recs))):
                     _vox_recs = [
@@ -11160,7 +11289,25 @@ async def _execute_recap_background_job(
                                 audio_seconds=float(_actual_voice_seconds),
                                 runtime_seconds=float(_total_tts_runtime),
                             )
-                    elif _tel_provider in ("edge", "edge_tts", "gemini+persona_fallback", "voxcpm+edge_fallback") or _fb_used:
+                    elif (
+                        _tel_provider in ("nara", "nara+edge_fallback")
+                        and not _tel_all_fb
+                        and not bool(_voice_outcome.get("uniform_restart"))
+                        and (_actual_voice_seconds > 0 or _real_seconds > 0)
+                    ):
+                        await record_cost_telemetry(
+                            session,
+                            job_id=job_id,
+                            user_id=user_id,
+                            provider="nara_cpu",
+                            model_name=str(_voice_outcome.get("actual_voice") or req.voice_slug or "nara_cpu"),
+                            requests_count=max(1, len(_seg_media_records)),
+                            audio_seconds=float(_actual_voice_seconds or _real_seconds or 0.0),
+                            runtime_seconds=float(_total_tts_runtime),
+                            usd_override=0.0,
+                            cost_basis="local_cpu",
+                        )
+                    elif _tel_provider in ("edge", "edge_tts", "gemini+persona_fallback", "voxcpm+edge_fallback", "nara+edge_fallback") or _fb_used or bool(_voice_outcome.get("uniform_restart")):
                         await record_cost_telemetry(
                             session,
                             job_id=job_id,
@@ -12502,6 +12649,45 @@ async def create_recap_job(
     # A ref submitted with a non-clone engine is meaningless (the
     # card only exists on the Persona Voice engine) and is dropped
     # the same way.
+    # Tier restructure & local CPU voice gating (zero credits/minutes touched on rejection).
+    _submit_p_info = get_curated_voice(_voice_slug)
+    _submit_is_nara = bool(
+        req.tts_engine == "voxcpm"
+        and _submit_p_info is not None
+        and _submit_p_info.get("engine") == "nara"
+        and not req.voice_ref_id
+    )
+    _submit_is_paid = bool(is_vip or settings.is_admin(user.id))
+    if req.tts_engine == "voxcpm" and nara_tier_restructure_active() and not _submit_is_paid:
+        if req.voice_ref_id:
+            raise HTTPException(status_code=403, detail=RECAP_OWN_VOICE_VIP_ONLY_DETAIL)
+        if not (
+            _submit_is_nara
+            and is_nara_enabled_for_user(user.id, is_vip=is_vip, is_admin=settings.is_admin(user.id))
+            and is_nara_voice_enabled(_voice_slug)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="ဒီ Persona အသံသည် VIP အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။ အခမဲ့ Persona အသံများ သုံးနိုင်သည် (သို့) VIP tab တွင် Plan ဝယ်ယူနိုင်ပါသည်။",
+            )
+    if _submit_is_nara:
+        if (
+            not is_nara_enabled_for_user(user.id, is_vip=is_vip, is_admin=settings.is_admin(user.id))
+            or not is_nara_voice_enabled(_voice_slug)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="ရွေးထားတဲ့ အသံ ယာယီပိတ်ထားပါသည်။ အခြားအသံ ပြန်ရွေးပေးပါခင်ဗျာ။",
+            )
+        if is_nara_breaker_open() or not get_nara_base_url():
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "code": "NARA_UNAVAILABLE",
+                    "detail": "ယခုလက်ရှိ Studio Persona အသံစနစ် ခေတ္တ ပြတ်တောက်နေပါသည်။ Edge TTS သို့မဟုတ် Gemini AI သို့ ပြောင်းလဲသုံးစွဲနိုင်ပါသည်။",
+                },
+            )
+
     req.voice_ref_path = None
     _clamp_recap_voice_ref(req, user=user, user_id=user.id, is_vip=is_vip)
     if req.voice_ref_id:
@@ -12605,12 +12791,16 @@ async def create_recap_job(
 
     _recap_submit_park = False
     _recap_submit_dp_state: Optional[dict] = None
-    _submit_full_gpu = _recap_full_gpu_active_for_user(
-        is_paid=bool(is_vip or is_admin_user),
-        is_admin=bool(is_admin_user),
-        user_id=user.id,
+    _submit_full_gpu = (
+        False
+        if _submit_is_nara
+        else _recap_full_gpu_active_for_user(
+            is_paid=bool(is_vip or is_admin_user),
+            is_admin=bool(is_admin_user),
+            user_id=user.id,
+        )
     )
-    if req.tts_engine == "voxcpm" and not req.script_review and not _submit_full_gpu:
+    if req.tts_engine == "voxcpm" and not req.script_review and not _submit_full_gpu and not _submit_is_nara:
         _est_vox_units, _est_vox_gate, _est_vox_needed_s = await asyncio.to_thread(
             _hf_ledger.estimate_voxcpm_units_and_budget,
             kind="recap",
@@ -12728,6 +12918,7 @@ async def create_recap_job(
         "script_review": bool(req.script_review),
         "segments_count": _recap_submit_dp_state["total_units"] if _recap_submit_dp_state else None,
         "tts_engine": req.tts_engine,
+        "narration_route": "nara" if _submit_is_nara else ("gpu" if _submit_full_gpu else ""),
         "render_quality": req.render_quality,
         "voice_ref_used": bool(req.voice_ref_path),
         "reference_trimmed": False,
@@ -16115,6 +16306,7 @@ async def get_admin_overview(
         "storage_bytes": storage_bytes,
         "disk": disk_info,
         "local_bot_api": get_local_bot_api_status(),
+        "local_cpu_tts": get_nara_telemetry_snapshot(),
         "bandwidth_shield": get_bandwidth_shield_stats(),
         "recent_admin_actions": recent_actions,
     }
@@ -16358,6 +16550,37 @@ async def get_admin_gpu_status(
 
     from app.services import free_gpu_overflow as _fg
 
+    if refresh and get_nara_base_url():
+        try:
+            await probe_nara_health_async(ttl=0.0)
+        except Exception:
+            logger.debug("On-demand admin local CPU TTS health probe failed", exc_info=True)
+    elif get_nara_base_url():
+        try:
+            await probe_nara_health_async(ttl=5.0)
+        except Exception:
+            pass
+
+    nara_rows = (
+        await db.execute(
+            select(
+                JobCostTelemetry.requests_count,
+                JobCostTelemetry.audio_seconds,
+                JobCostTelemetry.runtime_seconds,
+            ).where(
+                JobCostTelemetry.provider == "nara_cpu",
+                JobCostTelemetry.created_at >= today_cutoff,
+            )
+        )
+    ).all()
+    nara_db_reqs = sum(int(r or 0) for r, _, _ in nara_rows)
+    nara_db_aud = sum(float(a or 0.0) for _, a, _ in nara_rows)
+    nara_snap = get_nara_telemetry_snapshot(now=now_ts)
+    if nara_db_reqs > nara_snap["today"]["requests"]:
+        nara_snap["today"]["requests"] = nara_db_reqs
+    if nara_db_aud > nara_snap["today"]["audio_seconds"]:
+        nara_snap["today"]["audio_seconds"] = round(nara_db_aud, 1)
+
     free_cost_stmt = (
         select(
             JobCostTelemetry.runtime_seconds,
@@ -16547,6 +16770,7 @@ async def get_admin_gpu_status(
             "daily_cap_s": recap_cap_s,
             "daily_cap_remaining_s": recap_cap_remaining_s,
         },
+        "local_cpu_tts": nara_snap,
     }
 
 
@@ -16806,7 +17030,7 @@ def _compute_daily_free_pending_seconds(u: User, bal: Optional[MinuteBalance]) -
         return 0
     if (u.account_category or "") == AccountCategory.PURCHASED.value:
         return 0
-    allowance_seconds = max(0, int(getattr(settings, "free_daily_allowance_seconds", 180) or 0))
+    allowance_seconds = max(0, int(getattr(settings, "free_daily_allowance_seconds", 300) or 0))
     if allowance_seconds <= 0:
         return 0
     current_day = get_current_daily_period()
@@ -18067,6 +18291,11 @@ class AdminSettingsPayload(BaseModel):
     free_gpu_promote_after_resumes: Optional[int] = None
     free_gpu_queue_paused: Optional[bool] = None
     free_gpu_flush_requested_at: Optional[float] = None
+    nara_tts_mode: Optional[str] = None
+    nara_canary_user_ids: Optional[str] = None
+    nara_enabled_voices: Optional[str] = None
+    nara_tier_restructure_enabled: Optional[bool] = None
+    nara_request_timeout_s: Optional[int] = None
 
 
 @api_router.get("/admin/settings")
@@ -18117,7 +18346,7 @@ async def get_admin_settings(
         "private_ai_daily_budget": int(getattr(settings, "private_ai_daily_budget", 300) or 300),
         "character_limit_free": int(getattr(settings, "character_limit_free", 3000) or 3000),
         "character_limit_purchased": int(getattr(settings, "character_limit_purchased", 15000) or 15000),
-        "free_daily_allowance_seconds": int(getattr(settings, "free_daily_allowance_seconds", 180)),
+        "free_daily_allowance_seconds": int(getattr(settings, "free_daily_allowance_seconds", 300)),
         "free_gemini_taste_minutes": int(getattr(settings, "free_gemini_taste_minutes", 2)),
         "paid_gemini_taste_minutes": int(getattr(settings, "paid_gemini_taste_minutes", 10)),
         "free_gemini_daily_budget_requests": int(getattr(settings, "free_gemini_daily_budget_requests", 100)),
@@ -18170,6 +18399,11 @@ async def get_admin_settings(
         "free_gpu_promote_after_resumes": int(getattr(settings, "free_gpu_promote_after_resumes", 6)),
         "free_gpu_queue_paused": bool(getattr(settings, "free_gpu_queue_paused", False)),
         "free_gpu_flush_requested_at": float(getattr(settings, "free_gpu_flush_requested_at", 0.0)),
+        "nara_tts_mode": str(getattr(settings, "nara_tts_mode", "off") or "off"),
+        "nara_canary_user_ids": str(getattr(settings, "nara_canary_user_ids", "") or ""),
+        "nara_enabled_voices": str(getattr(settings, "nara_enabled_voices", "shoon,thazin,kobanyar,htetmyat") or "shoon,thazin,kobanyar,htetmyat"),
+        "nara_tier_restructure_enabled": bool(getattr(settings, "nara_tier_restructure_enabled", False)),
+        "nara_request_timeout_s": int(getattr(settings, "nara_request_timeout_s", 20) or 20),
     }
 
 
@@ -18649,6 +18883,37 @@ def _validate_admin_settings_updates(updates: dict) -> dict:
             if not math.isfinite(v) or v < 0.0:
                 raise HTTPException(status_code=400, detail="free_gpu_flush_requested_at must be >= 0")
             cleaned[key] = round(v, 3)
+        elif key == "nara_tts_mode":
+            nm = str(value).strip().lower()
+            if nm not in ("off", "admin", "canary", "free", "all"):
+                raise HTTPException(status_code=400, detail="nara_tts_mode must be off, admin, canary, free, or all")
+            cleaned[key] = nm
+        elif key == "nara_canary_user_ids":
+            raw_ids = str(value or "").strip()
+            if len(raw_ids) > 500:
+                raise HTTPException(status_code=400, detail="nara_canary_user_ids too long")
+            cleaned[key] = raw_ids
+        elif key == "nara_enabled_voices":
+            from app.services.recap_engine.nara_tts_engine import slugify_nara_voice
+            tokens = [tok.strip() for tok in re.split(r"[\s,;|]+", str(value or "").strip()) if tok.strip()]
+            norm_slugs: list[str] = []
+            for tok in tokens:
+                sl = slugify_nara_voice(tok)
+                if not sl:
+                    raise HTTPException(status_code=400, detail=f"Invalid nara_enabled_voices entry: {tok!r}")
+                if sl not in norm_slugs:
+                    norm_slugs.append(sl)
+            cleaned[key] = ",".join(norm_slugs)
+        elif key == "nara_tier_restructure_enabled":
+            cleaned[key] = bool(value)
+        elif key == "nara_request_timeout_s":
+            try:
+                tv = int(value)
+            except (TypeError, ValueError):
+                tv = -1
+            if tv < 5 or tv > 120:
+                raise HTTPException(status_code=400, detail="nara_request_timeout_s must be between 5 and 120")
+            cleaned[key] = tv
     return cleaned
 
 
@@ -18664,10 +18929,13 @@ async def update_admin_settings(
 
     updates = payload.model_dump(exclude_unset=True)
     # All-or-nothing: validate every field before applying any of them.
+    was_restructured = bool(getattr(settings, "nara_tier_restructure_enabled", False))
     updates = _validate_admin_settings_updates(updates)
     for k, v in updates.items():
         if v is not None:
             await set_dynamic_setting(db, k, v, admin_id=admin.id)
+    if (not was_restructured) and updates.get("nara_tier_restructure_enabled") is True:
+        set_nara_tier_cutover_ts()
     if any(k.startswith("payment_kpay_") or k.startswith("payment_wave_") for k in updates):
         await sync_legacy_payment_keys_to_accounts(db, admin_id=admin.id)
     await db.commit()

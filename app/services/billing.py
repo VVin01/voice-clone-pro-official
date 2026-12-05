@@ -2080,6 +2080,9 @@ async def record_cost_telemetry(
     elif prov == "edge_tts":
         usd = 0.0
         basis = "free_tier"
+    elif prov == "nara_cpu":
+        usd = 0.0
+        basis = cost_basis or "local_cpu"
 
     row = JobCostTelemetry(
         job_id=job_id,

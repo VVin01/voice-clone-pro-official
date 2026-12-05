@@ -13169,6 +13169,143 @@ html[lang="my"] #tab-tts #tts-speed-picker .speed-seg.active .seg-full {
     }
 }
 
+/* Round 1A: Recap speed-picker .seg-full suffix + 360/384/390px phone fit */
+#tab-recap #recap-speed-picker.recap-speed-grid,
+html[data-theme] body #tab-recap #recap-speed-picker.recap-speed-grid {
+    display: flex !important;
+    flex-wrap: nowrap !important;
+    align-items: stretch !important;
+    height: auto !important;
+    max-height: none !important;
+    min-height: 48px !important;
+    padding: 4px !important;
+    gap: 2px !important;
+    overflow: visible !important;
+}
+#tab-recap #recap-speed-picker.recap-speed-grid .speed-seg,
+html[data-theme] body #tab-recap #recap-speed-picker.recap-speed-grid .speed-seg {
+    flex: 1 1 0 !important;
+    min-width: 0 !important;
+    width: auto !important;
+    height: auto !important;
+    max-height: none !important;
+    min-height: 42px !important;
+    padding: 7px 2px 10px !important;
+    white-space: nowrap !important;
+    overflow: visible !important;
+}
+#tab-recap #recap-speed-picker.recap-speed-grid .speed-seg:not(.active) .seg-full {
+    display: none !important;
+}
+#tab-recap #recap-speed-picker.recap-speed-grid .speed-seg:not(.active) .seg-short {
+    display: inline !important;
+}
+#tab-recap #recap-speed-picker.recap-speed-grid .speed-seg.active,
+html[data-theme] body #tab-recap #recap-speed-picker.recap-speed-grid .speed-seg.active {
+    flex: 0 0 auto !important;
+    flex-grow: 0 !important;
+    flex-shrink: 0 !important;
+    min-width: max-content !important;
+    width: auto !important;
+    padding: 7px 11px 10px !important;
+    white-space: nowrap !important;
+    overflow: visible !important;
+}
+#tab-recap #recap-speed-picker.recap-speed-grid .speed-seg.active .seg-short {
+    display: none !important;
+}
+#tab-recap #recap-speed-picker.recap-speed-grid .speed-seg.active .seg-full {
+    display: inline-block !important;
+    line-height: 1.88 !important;
+    padding-top: 1px !important;
+    padding-bottom: 2px !important;
+    white-space: nowrap !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+}
+@media (max-width: 405px) {
+    html[lang="my"] #tab-recap #recap-speed-picker.recap-speed-grid,
+    html[lang="my"][data-theme] body #tab-recap #recap-speed-picker.recap-speed-grid {
+        padding: 4px !important;
+        gap: 1px !important;
+    }
+    html[lang="my"] #tab-recap #recap-speed-picker .speed-seg,
+    html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg {
+        font-size: 10.5px !important;
+        padding: 7px 1px 10px !important;
+        min-height: 44px !important;
+    }
+    html[lang="my"] #tab-recap #recap-speed-picker .speed-seg.active,
+    html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg.active {
+        flex: 0 0 auto !important;
+        min-width: max-content !important;
+        font-size: 11px !important;
+        padding: 7px 8px 10px !important;
+        min-height: 44px !important;
+    }
+    html[lang="my"] #tab-recap #recap-speed-picker .speed-seg.active .seg-full,
+    html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg.active .seg-full {
+        font-size: 11px !important;
+    }
+}
+@media (max-width: 368px) {
+    html[lang="my"] #tab-recap #recap-speed-picker .speed-seg,
+    html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg {
+        font-size: 10px !important;
+        padding: 6px 1px 9px !important;
+    }
+    html[lang="my"] #tab-recap #recap-speed-picker .speed-seg.active,
+    html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg.active {
+        font-size: 10.5px !important;
+        padding: 6px 7px 9px !important;
+    }
+    html[lang="my"] #tab-recap #recap-speed-picker .speed-seg.active .seg-full,
+    html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg.active .seg-full {
+        font-size: 10.5px !important;
+    }
+}
+@media (max-width: 336px) {
+    #tab-recap #recap-speed-picker.recap-speed-grid,
+    html[data-theme] body #tab-recap #recap-speed-picker.recap-speed-grid {
+        flex-wrap: wrap !important;
+        border-radius: 14px !important;
+    }
+    #tab-recap #recap-speed-picker.recap-speed-grid .speed-seg.active {
+        min-width: 0 !important;
+        max-width: 100% !important;
+        white-space: normal !important;
+    }
+    #tab-recap #recap-speed-picker.recap-speed-grid .speed-seg.active .seg-full {
+        white-space: normal !important;
+    }
+}
+
+/* ── Round 1B: Inline VIP upsell notice banner ── */
+.vip-upsell-inline {
+    display: block;
+    padding: 10px 14px;
+    margin: 0 0 10px 0;
+    border-radius: 12px;
+    border: 1px solid rgba(251, 191, 36, 0.42);
+    background: rgba(251, 191, 36, 0.11);
+    color: #fde68a;
+    font-size: 13px;
+    line-height: 1.55;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    transition: background 0.18s ease, border-color 0.18s ease;
+}
+.vip-upsell-inline:hover,
+.vip-upsell-inline:focus-visible {
+    background: rgba(251, 191, 36, 0.18);
+    border-color: rgba(251, 191, 36, 0.68);
+    outline: none;
+}
+#adm-local-tts-section .adm-gpu-tile-sub {
+    word-break: break-word;
+}
+
 
 
 

@@ -1,7 +1,7 @@
 """Part I — Limits & Rewards Update (2026-11-23) unit test suite.
 
 Pins:
-  (a) Daily free voice allowance (180s/UTC day, non-accumulating, idempotent within a day,
+  (a) Daily free voice allowance (300s/UTC day, non-accumulating, idempotent within a day,
       expires at UTC day rollover, monthly grant retired, existing monthly_free_seconds untouched,
       admins exempt, purchased users unaffected, ledger note matches spec).
   (b) Paid Gemini pool taste (10 min/day = 600s delivered, steps to own key or Edge once spent,
@@ -64,20 +64,21 @@ EN_LOCALE = json.loads((ROOT / "locales/en/messages.json").read_text(encoding="u
 
 @pytest.mark.asyncio
 async def test_daily_allowance_grants_once_per_day_and_does_not_accumulate(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "free_daily_allowance_seconds", 300)
     user, _ = await get_or_create_user(db_session, telegram_id=910001)
     monkeypatch.setattr(ledger_mod, "get_current_daily_period", lambda: "2026-11-23")
 
     granted1, bal1 = await grant_daily_free_allowance(db_session, user.id)
     assert granted1 is True
-    assert bal1.daily_free_seconds == 180
-    assert bal1.effective_daily_free_seconds == 180
-    assert bal1.clone_spendable_seconds == 180
+    assert bal1.daily_free_seconds == 300
+    assert bal1.effective_daily_free_seconds == 300
+    assert bal1.clone_spendable_seconds == 300
     assert bal1.last_daily_grant_date == "2026-11-23"
 
     # Idempotent within the same UTC day
     granted2, bal2 = await grant_daily_free_allowance(db_session, user.id)
     assert granted2 is False
-    assert bal2.daily_free_seconds == 180
+    assert bal2.daily_free_seconds == 300
 
     # Ledger note matches spec verbatim
     events = (
@@ -90,26 +91,26 @@ async def test_daily_allowance_grants_once_per_day_and_does_not_accumulate(db_se
         )
     ).scalars().all()
     assert len(events) == 1
-    assert events[0].note == "Daily Free Allowance 2026-11-23 (3 minutes)"
+    assert events[0].note == "Daily Free Allowance 2026-11-23 (5 minutes)"
 
-    # Consume 70s on Day 1 -> 110s remaining on Day 1
+    # Consume 70s on Day 1 -> 230s remaining on Day 1
     bal_after = await consume_seconds(db_session, user.id, seconds_to_consume=70, job_id="lr-day1-job")
-    assert bal_after.daily_free_seconds == 110
-    assert bal_after.effective_daily_free_seconds == 110
+    assert bal_after.daily_free_seconds == 230
+    assert bal_after.effective_daily_free_seconds == 230
 
-    # Roll UTC clock to Day 2: leftover 110s from Day 1 MUST expire immediately
+    # Roll UTC clock to Day 2: leftover 230s from Day 1 MUST expire immediately
     monkeypatch.setattr(ledger_mod, "get_current_daily_period", lambda: "2026-11-24")
     assert bal_after.effective_daily_free_seconds == 0
     assert bal_after.clone_spendable_seconds == 0
     with pytest.raises(ValueError, match="Insufficient balance"):
         await consume_seconds(db_session, user.id, seconds_to_consume=10, job_id="lr-day2-pregrant")
 
-    # Day 2 grant resets to exactly 180s (NEVER 110 + 180 = 290s or 360s)
+    # Day 2 grant resets to exactly 300s (NEVER 230 + 300 = 530s or 600s)
     granted_d2, bal_d2 = await grant_daily_free_allowance(db_session, user.id)
     assert granted_d2 is True
-    assert bal_d2.daily_free_seconds == 180
-    assert bal_d2.effective_daily_free_seconds == 180
-    assert bal_d2.clone_spendable_seconds == 180
+    assert bal_d2.daily_free_seconds == 300
+    assert bal_d2.effective_daily_free_seconds == 300
+    assert bal_d2.clone_spendable_seconds == 300
     assert bal_d2.last_daily_grant_date == "2026-11-24"
 
     rows = (
@@ -122,6 +123,7 @@ async def test_daily_allowance_grants_once_per_day_and_does_not_accumulate(db_se
 
 @pytest.mark.asyncio
 async def test_monthly_grant_retired_and_existing_monthly_balance_untouched(db_session, monkeypatch):
+    monkeypatch.setattr(settings, "free_daily_allowance_seconds", 300)
     user, _ = await get_or_create_user(db_session, telegram_id=910002)
     bal = await get_minute_balance(db_session, user.id)
     bal.monthly_free_seconds = 120  # pre-existing already-granted monthly seconds
@@ -132,13 +134,13 @@ async def test_monthly_grant_retired_and_existing_monthly_balance_untouched(db_s
     assert m_granted is False
     assert bal_m.monthly_free_seconds == 120
 
-    # Daily grant adds today's 180s without wiping or modifying existing monthly_free_seconds
+    # Daily grant adds today's 300s without wiping or modifying existing monthly_free_seconds
     monkeypatch.setattr(ledger_mod, "get_current_daily_period", lambda: "2026-11-23")
     d_granted, bal_d = await grant_daily_free_allowance(db_session, user.id)
     assert d_granted is True
     assert bal_d.monthly_free_seconds == 120  # untouched!
-    assert bal_d.effective_daily_free_seconds == 180
-    assert bal_d.clone_spendable_seconds == 300  # 180 daily + 120 existing monthly
+    assert bal_d.effective_daily_free_seconds == 300
+    assert bal_d.clone_spendable_seconds == 420  # 300 daily + 120 existing monthly
 
     # Daily allowance is drawn BEFORE legacy monthly/wallet balance
     res = await reserve_for_job(
@@ -153,7 +155,7 @@ async def test_monthly_grant_retired_and_existing_monthly_balance_untouched(db_s
     assert res.reserved_voice_monthly == 0
     await settle_job_reservation(db_session, user.id, "lr-draw-order-1", actual_voice_seconds=100)
     bal_after = await get_minute_balance(db_session, user.id)
-    assert bal_after.daily_free_seconds == 80
+    assert bal_after.daily_free_seconds == 200
     assert bal_after.monthly_free_seconds == 120
 
 
@@ -239,10 +241,10 @@ async def test_paid_gemini_pool_taste_600s_and_own_key_exempt(db_session, monkey
 
 def test_paid_gemini_taste_admin_settings_validation():
     cleaned = api_mod._validate_admin_settings_updates(
-        {"paid_gemini_taste_minutes": 10, "free_daily_allowance_seconds": 180}
+        {"paid_gemini_taste_minutes": 10, "free_daily_allowance_seconds": 300}
     )
     assert cleaned["paid_gemini_taste_minutes"] == 10
-    assert cleaned["free_daily_allowance_seconds"] == 180
+    assert cleaned["free_daily_allowance_seconds"] == 300
 
     with pytest.raises(HTTPException) as exc_lo:
         api_mod._validate_admin_settings_updates({"paid_gemini_taste_minutes": -1})
@@ -313,7 +315,7 @@ async def test_referral_reward_60s_voice_bucket_uncapped_past_tts_untouched(db_s
 
 def test_character_limit_defaults_and_request_schema():
     # Verify Pydantic class defaults directly (independent of local .env)
-    assert Settings.model_fields["free_daily_allowance_seconds"].default == 180
+    assert Settings.model_fields["free_daily_allowance_seconds"].default == 300
     assert Settings.model_fields["paid_gemini_taste_minutes"].default == 10
     assert Settings.model_fields["character_limit_free"].default == 3000
     assert Settings.model_fields["character_limit_purchased"].default == 15000
@@ -334,11 +336,11 @@ def test_character_limit_defaults_and_request_schema():
 
 def test_part1_copy_strings_my_and_en():
     # Daily allowance copy (not monthly)
-    assert 'home_free_voice_period: "180 စက္ကန့် / နေ့စဉ်"' in I18N_JS
-    assert 'home_free_voice_period: "180s / Daily"' in I18N_JS
+    assert 'home_free_voice_period: "300 စက္ကန့် / နေ့စဉ်"' in I18N_JS
+    assert 'home_free_voice_period: "300s / Daily"' in I18N_JS
     assert "180 စက္ကန့် / လစဉ်" not in I18N_JS
     assert "180s / Monthly" not in I18N_JS
-    assert "180 စက္ကန့် / နေ့စဉ်" in INDEX_HTML
+    assert "300 စက္ကန့် / နေ့စဉ်" in INDEX_HTML
 
     # Character limits in TTS hint & excess CTA (MY + EN)
     assert "3,000 (VIP 15,000)" in I18N_JS

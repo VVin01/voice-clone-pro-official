@@ -51,7 +51,87 @@ from app.services.speed import DEFAULT_SPEED, resolve_speed_rate
 
 logger = logging.getLogger(__name__)
 
+# Free synthetic preset voices powered locally on CPU (Apache-2.0
+# YeeNyunn/nara-mini-v1 synthetic checkpoints; internal only, never user-facing
+# as human donors or branded "Nara"/"Kokoro"). Placed first so Free voices
+# lead the blended 16-voice picker before the 12 VIP Personas (8M/8F split).
 CURATED_VOICES: Dict[str, Dict[str, Any]] = {
+    "kobanyar": {
+        "id": "kobanyar",
+        "gender": "male",
+        "name_my": "ကိုဗညား (စကားပြောကောင်းသူ)",
+        "name_en": "Ko Banyar (Warm Host)",
+        "desc_my": "နွေးထွေးပြတ်သားပြီး ဇာတ်လမ်းနှင့် ရှင်းလင်းချက်အတွက် သင့်တော်သော အသံ",
+        "desc_en": "Warm, articulate male narrator ideal for stories and explainers",
+        "avatar": "🎙️",
+        "badge_my": "စကားပြောကောင်းသူ",
+        "badge_en": "Warm Host",
+        "edge_voice": "my-MM-ThihaNeural",
+        "pitch": "+0Hz",
+        "rate_offset": 12,
+        "formant_ratio": 1.0,
+        "engine": "nara",
+        "nara_voice": "ko-banyar",
+        "tier_required": "free",
+        "sample_text": "မင်္ဂလာပါခင်ဗျာ။ ကျွန်တော်က ကိုဗညားပါ။ ဇာတ်လမ်းကောင်းလေးတွေနဲ့ ဗဟုသုတအကြောင်းအရာတွေကို သဘာဝကျကျ နားဆင်နိုင်အောင် တင်ဆက်ပေးသွားပါမယ်။",
+    },
+    "htetmyat": {
+        "id": "htetmyat",
+        "gender": "male",
+        "name_my": "ကိုထက်မြတ် (ရှင်းလင်းပြောသူ)",
+        "name_en": "Ko Htet Myat (Clear Explainer)",
+        "desc_my": "သန့်ရှင်းတိကျပြီး ရှင်းလင်းတင်ဆက်မှုများအတွက် သင့်တော်သော အသံ",
+        "desc_en": "Crisp, steady male voice suited for explainers, reviews, and documentaries",
+        "avatar": "🎧",
+        "badge_my": "ရှင်းလင်းပြောသူ",
+        "badge_en": "Clear Explainer",
+        "edge_voice": "my-MM-ThihaNeural",
+        "pitch": "+0Hz",
+        "rate_offset": 12,
+        "formant_ratio": 1.0,
+        "engine": "nara",
+        "nara_voice": "htet-myat",
+        "tier_required": "free",
+        "sample_text": "မင်္ဂလာပါ။ ကျွန်တော် ကိုထက်မြတ်ပါ။ ခေတ်သစ် နည်းပညာနဲ့ သတင်းအချက်အလက်တွေကို တိကျရှင်းလင်းစွာ ပြန်လည်မျှဝေပေးသွားပါမယ်။",
+    },
+    "shoon": {
+        "id": "shoon",
+        "gender": "female",
+        "name_my": "မရွှန်း (ဇာတ်လမ်းပြောသူ)",
+        "name_en": "Ma Shoon (Storyteller)",
+        "desc_my": "ချိုသာနူးညံ့ပြီး စိတ်ဝင်စားဖွယ် ဇာတ်လမ်းပြောပြနိုင်သော အသံ",
+        "desc_en": "Warm, expressive female storyteller suited for recaps and audio stories",
+        "avatar": "🌸",
+        "badge_my": "ဇာတ်လမ်းပြောသူ",
+        "badge_en": "Storyteller",
+        "edge_voice": "my-MM-NilarNeural",
+        "pitch": "+0Hz",
+        "rate_offset": 12,
+        "formant_ratio": 1.0,
+        "engine": "nara",
+        "nara_voice": "shoon",
+        "tier_required": "free",
+        "sample_text": "မင်္ဂလာပါရှင်။ ကျွန်မက မရွှန်းပါ။ စိတ်ဝင်စားဖွယ် ရုပ်ရှင်ဇာတ်လမ်းတွေနဲ့ ခံစားချက်အပြည့် ဇာတ်ကြောင်းတွေကို သဘာဝကျကျ ဖတ်ပြပေးသွားပါမယ်။",
+    },
+    "thazin": {
+        "id": "thazin",
+        "gender": "female",
+        "name_my": "မသဇင် (အေးဆေးတည်ငြိမ်သူ)",
+        "name_en": "Ma Thazin (Calm Narrator)",
+        "desc_my": "အေးချမ်းတည်ငြိမ်ပြီး နားဆင်ရလွယ်ကူသော ဇာတ်ကြောင်းပြော အသံ",
+        "desc_en": "Calm, balanced female narrator suited for documentaries and long reads",
+        "avatar": "🌿",
+        "badge_my": "အေးဆေးတည်ငြိမ်သူ",
+        "badge_en": "Calm Narrator",
+        "edge_voice": "my-MM-NilarNeural",
+        "pitch": "+0Hz",
+        "rate_offset": 12,
+        "formant_ratio": 1.0,
+        "engine": "nara",
+        "nara_voice": "thazin",
+        "tier_required": "free",
+        "sample_text": "မင်္ဂလာပါရှင်။ ကျွန်မ မသဇင်ပါ။ တိတ်ဆိတ်အေးချမ်းတဲ့ လေသံနဲ့ ဇာတ်လမ်းကောင်းလေးတွေကို သက်သောင့်သက်သာ နားဆင်နိုင်အောင် တင်ဆက်ပေးပါမယ်။",
+    },
     "komin": {
         "id": "komin",
         "gender": "male",
@@ -590,10 +670,44 @@ def get_curated_voice(voice_id: str) -> Dict[str, Any] | None:
     return CURATED_VOICES.get(slug)
 
 
-def list_curated_voices(lang: str = "my") -> List[Dict[str, Any]]:
+def list_curated_voices(
+    lang: str = "my",
+    *,
+    user_id: Optional[int] = None,
+    is_vip: Optional[bool] = None,
+    is_admin: Optional[bool] = None,
+    filter_nara_by_gate: bool = False,
+) -> List[Dict[str, Any]]:
     result = []
     is_my = (lang == "my")
+    nara_allowed = True
+    enabled_nara_set: set[str] | None = None
+    tier_gate_active = True
+    if filter_nara_by_gate:
+        from app.services.recap_engine.nara_tts_engine import (
+            is_nara_enabled_for_user,
+            nara_tier_restructure_active,
+            parse_enabled_nara_voices,
+        )
+
+        nara_allowed = is_nara_enabled_for_user(
+            user_id, is_vip=bool(is_vip), is_admin=is_admin
+        )
+        enabled_nara_set = set(parse_enabled_nara_voices())
+        tier_gate_active = nara_tier_restructure_active()
+
     for vid, v in CURATED_VOICES.items():
+        is_nara_slot = v.get("engine") == "nara"
+        if filter_nara_by_gate and is_nara_slot:
+            if (not nara_allowed) or (enabled_nara_set is not None and vid not in enabled_nara_set):
+                continue
+        if is_nara_slot:
+            tier_req = "free"
+        elif filter_nara_by_gate:
+            tier_req = "paid" if tier_gate_active else "free"
+        else:
+            tier_req = str(v.get("tier_required") or "paid")
+
         result.append({
             "id": v["id"],
             "gender": v["gender"],
@@ -602,6 +716,7 @@ def list_curated_voices(lang: str = "my") -> List[Dict[str, Any]]:
             "badge": v["badge_my"] if is_my else v["badge_en"],
             "avatar": v["avatar"],
             "sample_audio_url": f"/api/voices/sample/{v['id']}",
+            "tier_required": tier_req,
         })
     return result
 

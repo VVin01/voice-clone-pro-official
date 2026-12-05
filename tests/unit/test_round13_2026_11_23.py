@@ -223,8 +223,9 @@ async def test_part_e3_own_voice_ungated_for_free_user_and_ownership_strict(r13_
     await r13_session.commit()
 
     monkeypatch.setattr(settings, "storage_root", tmp_path)
+    monkeypatch.setattr(settings, "nara_tier_restructure_enabled", False)
 
-    # Mock UploadFile for FREE user A (chunked stream ending with empty bytes)
+    # Pre-cutover (restructure dark): FREE user A can upload and resolve own ref; ownership stays strict
     wav_bytes = _make_wav_bytes(1.0)
     fake_file = MagicMock()
     fake_file.filename = "my_voice.wav"
@@ -239,7 +240,7 @@ async def test_part_e3_own_voice_ungated_for_free_user_and_ownership_strict(r13_
     resolved = _resolve_recap_voice_ref(ref_id, user_a)
     assert resolved.is_file()
 
-    # _clamp_recap_voice_ref preserves voice_ref_id & voice_ref_path for FREE user in voxcpm mode, clears in non-voxcpm
+    # _clamp_recap_voice_ref preserves voice_ref_id & voice_ref_path for FREE user pre-cutover in voxcpm mode
     req_vox = RecapConfigRequest(url="https://example.com/v.mp4", tts_engine="voxcpm", voice_ref_id=ref_id, voice_ref_path=str(resolved))
     req_edge = RecapConfigRequest(url="https://example.com/v.mp4", tts_engine="edge", voice_ref_id=ref_id, voice_ref_path=str(resolved))
     req_gem = RecapConfigRequest(url="https://example.com/v.mp4", tts_engine="gemini", voice_ref_id=ref_id, voice_ref_path=str(resolved))
@@ -259,6 +260,19 @@ async def test_part_e3_own_voice_ungated_for_free_user_and_ownership_strict(r13_
     with pytest.raises(HTTPException) as exc_missing:
         _resolve_recap_voice_ref(f"webapp_ref_u{user_a.id}_deadbeef1234", user_a)
     assert exc_missing.value.status_code == 404
+
+    # Post-cutover (`nara_tier_restructure_enabled=True`): FREE own-voice gated (403 upload + clamped on config)
+    monkeypatch.setattr(settings, "nara_tier_restructure_enabled", True)
+    fake_file_post = MagicMock()
+    fake_file_post.filename = "my_voice_post.wav"
+    fake_file_post.read = AsyncMock(side_effect=[wav_bytes, b""])
+    with pytest.raises(HTTPException) as exc_restructured:
+        await upload_recap_voice_ref(reference_audio=fake_file_post, user=user_a, _gate=user_a)
+    assert exc_restructured.value.status_code == 403
+
+    req_vox_post = RecapConfigRequest(url="https://example.com/v.mp4", tts_engine="voxcpm", voice_ref_id=ref_id, voice_ref_path=str(resolved))
+    assert _clamp_recap_voice_ref(req_vox_post, user=user_a) is None
+    assert req_vox_post.voice_ref_id is None
 
 
 # ── Part F: Edge voice fidelity across TTS & Recap tabs ──

@@ -538,7 +538,7 @@
                             </span>
                             <span class="vcp-sr-only" data-i18n="home_free_voice_label">Voice Clone လက်ကျန်</span>
                             <span class="home-free-value vcp-bal-val t-num" id="home-free-voice-value">—</span>
-                            <span class="vcp-badge vcp-badge-info home-free-period-badge vcp-bal-period" data-i18n="home_free_voice_period">180 စက္ကန့် / နေ့စဉ်</span>
+                            <span class="vcp-badge vcp-badge-info home-free-period-badge vcp-bal-period" data-i18n="home_free_voice_period">300 စက္ကန့် / နေ့စဉ်</span>
                         </button>
                         <button type="button" class="vcp-bal-tile" onclick="switchTab('tab-recap')">
                             <span class="vcp-bal-head">
@@ -773,6 +773,7 @@
                         <!-- Persona picker (compact UX): single dropdown with gender filter chips -->
                         <div class="persona-picker-card picker-collapsed hidden" id="persona-picker-card">
                             <div id="curated-personas-card" class="hidden">
+                                <div id="voice-persona-vip-hint" class="vip-upsell-inline hidden" role="button" tabindex="0" onclick="switchTab('tab-vip')" data-i18n="voice_vip_persona_hint">👑 ရွေးချယ်ထားသော Persona အသံသည် VIP အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။ နမူနာကို နားထောင်ကြည့်နိုင်ပြီး အသုံးပြုရန် VIP ဝယ်ယူပါ ›</div>
                                 <div class="persona-filter-row">
                                     <button type="button" class="filter-chip active" data-filter="all" onclick="filterPersonas('all')" data-i18n="persona_filter_all">🌟 အားလုံး</button>
                                     <button type="button" class="filter-chip" data-filter="male" onclick="filterPersonas('male')" data-i18n="persona_filter_male">👨 ယောက်ျားလေး</button>
@@ -793,6 +794,7 @@
 
                         <!-- Custom Reference Audio Section (PRIMARY default mode) -->
                         <div class="ref-audio-card" id="ref-audio-section">
+                            <div id="voice-own-vip-hint" class="vip-upsell-inline hidden" role="button" tabindex="0" onclick="switchTab('tab-vip')" data-i18n="voice_vip_own_hint">👑 ကိုယ်ပိုင်အသံ (My Voice Clone) သည် VIP အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။ အခမဲ့ Persona အသံ ၄ မျိုးကို နေ့စဉ် အခမဲ့ ၅ မိနစ်အထိ သုံးနိုင်ပါသည်။ VIP ဝယ်ယူရန် နှိပ်ပါ ›</div>
                             <div class="ref-sample-card" id="ref-sample-card">
                                 <div class="vcp-saved-voice-bar hidden" id="saved-custom-voice-bar">
                                     <span id="saved-custom-voice-label"></span>
@@ -1725,6 +1727,7 @@
 
                                 <!-- Own Voice (open to all users — VIP gate removed in Round 13 E3) -->
                                 <div class="recap-own-voice-wrap hidden mt-2" id="recap-own-voice-wrap">
+                                    <div id="recap-own-voice-vip-hint" class="vip-upsell-inline hidden" role="button" tabindex="0" onclick="switchTab('tab-vip')" data-i18n="recap_own_voice_vip_hint">👑 ကိုယ်ပိုင်အသံဖြင့် Recap ပြုလုပ်ခြင်းသည် VIP အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။ အခမဲ့ Persona အသံများ (သို့) VIP ဝယ်ယူ၍ သုံးနိုင်ပါသည်။ ›</div>
                                     <div class="voice-card hidden" id="recap-own-voice-card" role="button" tabindex="0" aria-pressed="false">
                                         <div class="v-info">
                                             <span class="v-name" data-i18n="recap_own_voice_name">ကိုယ်ပိုင်အသံ</span>
@@ -1750,8 +1753,13 @@
 
                                 <!-- SECOND: Persona Voices Dropdown + Full-Width Preview Button -->
                                 <div class="recap-persona-wrap mt-2" id="recap-persona-select-row">
+                                    <div id="recap-persona-vip-hint" class="vip-upsell-inline hidden" role="button" tabindex="0" onclick="switchTab('tab-vip')" data-i18n="voice_vip_persona_hint">👑 ရွေးချယ်ထားသော Persona အသံသည် VIP အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။ နမူနာကို နားထောင်ကြည့်နိုင်ပြီး အသုံးပြုရန် VIP ဝယ်ယူပါ ›</div>
                                     <span class="spec-lbl" data-i18n="recap_persona_select_label">Persona အသံများ:</span>
                                     <select id="recap-persona-select" class="studio-select glass-dropdown recap-persona-select" data-i18n-aria="recap_persona_select_label" aria-label="Persona Voices">
+                                        <option value="kobanyar" data-i18n="persona_opt_kobanyar">ကိုဗညား (ကျား)</option>
+                                        <option value="htetmyat" data-i18n="persona_opt_htetmyat">ကိုထက်မြတ် (ကျား)</option>
+                                        <option value="shoon" data-i18n="persona_opt_shoon">မရွှန်း (မ)</option>
+                                        <option value="thazin" data-i18n="persona_opt_thazin">မသဇင် (မ)</option>
                                         <option value="komin" data-i18n="persona_opt_komin">ကိုမင်း (ကျား)</option>
                                         <option value="kozayar" data-i18n="persona_opt_kozayar">ကိုဇေယျာ (ကျား)</option>
                                         <option value="koaung" data-i18n="persona_opt_koaung">ကိုအောင် (ကျား)</option>
@@ -1908,11 +1916,11 @@
         <div class="recap-adv-group hidden" id="recap-preview-speed-group">
             <div class="card-label" data-i18n="recap_speed_label">ဇာတ်လမ်းပြောနှုန်း:</div>
             <div class="speed-capsule recap-speed-grid" id="recap-speed-picker">
-                <button type="button" class="speed-seg" data-speed="-6%"><span class="seg-short">-6%</span></button>
-                <button type="button" class="speed-seg" data-speed="+0%"><span class="seg-short">+0%</span></button>
-                <button type="button" class="speed-seg active" data-speed="+12%"><span class="seg-short">+12%</span></button>
-                <button type="button" class="speed-seg" data-speed="+20%"><span class="seg-short">+20%</span></button>
-                <button type="button" class="speed-seg" data-speed="+25%"><span class="seg-short">+25%</span></button>
+                <button type="button" class="speed-seg" data-speed="-6%"><span class="seg-short">-6%</span><span class="seg-full" data-i18n="speed_m6">-6% နှေး</span></button>
+                <button type="button" class="speed-seg" data-speed="+0%"><span class="seg-short">+0%</span><span class="seg-full" data-i18n="speed_0">+0% ပုံမှန်</span></button>
+                <button type="button" class="speed-seg active" data-speed="+12%"><span class="seg-short">+12%</span><span class="seg-full" data-i18n="speed_12_capsule">+12% အကြံပြု</span></button>
+                <button type="button" class="speed-seg" data-speed="+20%"><span class="seg-short">+20%</span><span class="seg-full" data-i18n="speed_20">+20% မြန်</span></button>
+                <button type="button" class="speed-seg" data-speed="+25%"><span class="seg-short">+25%</span><span class="seg-full" data-i18n="speed_25">+25% အထူးမြန်</span></button>
             </div>
         </div>
         </div>
@@ -2686,6 +2694,34 @@
 
                                 <button type="button" class="btn secondary-btn full-width mt-3" id="btn-adm-gpu-open-settings" onclick="openAdminGpuSettingsShortcut()" data-i18n="adm_gpu_open_settings_btn">⚙️ GPU နှင့် အရန်တန်းစီ ဆက်တင် ပြင်မည် ›</button>
                             </div>
+                            <div class="adm-fg-section mt-3" id="adm-local-tts-section">
+                                <div class="adm-gpu-subhead-row">
+                                    <span class="card-label" data-i18n="adm_local_tts_title">🖥️ စက်တွင်း CPU အသံထုတ်လုပ်မှု အခြေအနေ</span>
+                                    <span class="adm-fg-status-pill is-off" id="adm-local-tts-status-pill">OFF</span>
+                                </div>
+                                <div class="adm-gpu-tiles-grid mt-2">
+                                    <div class="adm-gpu-tile">
+                                        <span class="adm-gpu-tile-lbl" data-i18n="adm_local_tts_health_lbl">ဆာဗာ အခြေအနေ</span>
+                                        <strong class="adm-gpu-tile-val" id="adm-local-tts-health-val">—</strong>
+                                        <span class="adm-gpu-tile-sub" id="adm-local-tts-health-sub">—</span>
+                                    </div>
+                                    <div class="adm-gpu-tile">
+                                        <span class="adm-gpu-tile-lbl" data-i18n="adm_local_tts_breaker_lbl">လမ်းကြောင်း အခြေအနေ</span>
+                                        <strong class="adm-gpu-tile-val" id="adm-local-tts-breaker-val">—</strong>
+                                        <span class="adm-gpu-tile-sub" id="adm-local-tts-breaker-sub">—</span>
+                                    </div>
+                                    <div class="adm-gpu-tile">
+                                        <span class="adm-gpu-tile-lbl" data-i18n="adm_local_tts_latency_lbl">ကြာချိန် · RTF</span>
+                                        <strong class="adm-gpu-tile-val" id="adm-local-tts-latency-val">—</strong>
+                                        <span class="adm-gpu-tile-sub" id="adm-local-tts-latency-sub">—</span>
+                                    </div>
+                                    <div class="adm-gpu-tile">
+                                        <span class="adm-gpu-tile-lbl" data-i18n="adm_local_tts_jobs_lbl">ယနေ့ အလုပ် · Fallback</span>
+                                        <strong class="adm-gpu-tile-val" id="adm-local-tts-jobs-val">—</strong>
+                                        <span class="adm-gpu-tile-sub" id="adm-local-tts-jobs-sub">—</span>
+                                    </div>
+                                </div>
+                            </div>
                         </div>
                     </details>
                 </div>
@@ -3402,8 +3438,8 @@
                             </div>
                             <div class="admp-field adm-set-row">
                                 <div class="adm-set-head">
-                                    <label class="input-label" for="adm-set-free-allowance" data-i18n="settings_free_allowance">အခမဲ့ နေ့စဉ် အသံချိန် · စက္ကန့် · ၁၈၀ = ၃ မိနစ်</label>
-                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 180</span>
+                                    <label class="input-label" for="adm-set-free-allowance" data-i18n="settings_free_allowance">အခမဲ့ နေ့စဉ် အသံချိန် · စက္ကန့် · ၃၀၀ = ၅ မိနစ်</label>
+                                    <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 300</span>
                                 </div>
                                 <input type="number" id="adm-set-free-allowance" class="studio-input" min="0" max="86400" step="60" inputmode="numeric">
                                 <p class="adm-set-hint text-xs text-muted" data-i18n="settings_free_allowance_hint">အခမဲ့ အသုံးပြုသူများ တစ်နေ့လျှင် ရသော အသံ ထုတ်လုပ်ချိန် — မပေါင်းပါ · စက္ကန့်</p>
@@ -3471,6 +3507,17 @@
                                 </div>
                                 <input type="number" id="adm-set-voxcpm-timeout" class="studio-input vcp-input" min="10" max="600" step="5" inputmode="numeric">
                                 <p class="adm-set-hint text-xs text-muted" data-i18n="settings_voxcpm_timeout_hint">VoxCPM တစ်ကြိမ် စောင့်ဆိုင်းချိန် အများဆုံး · 10–600 စက္ကန့်</p>
+                            </div>
+
+                            <div class="admp-field adm-set-row">
+                                <div class="admp-toggle-row">
+                                    <label class="input-label" for="adm-set-persona-tier-gate" data-i18n="adm_set_persona_tier_gate">အခမဲ့ Tier · Persona + ကိုယ်ပိုင်အသံ ကန့်သတ်ချက်</label>
+                                    <label class="switch-luxury">
+                                        <input type="checkbox" id="adm-set-persona-tier-gate">
+                                        <span class="slider round"></span>
+                                    </label>
+                                </div>
+                                <p class="adm-set-hint text-xs text-muted" data-i18n="adm_set_persona_tier_gate_hint">ဖွင့်ထားလျှင် အခမဲ့ အသုံးပြုသူများသည် အခမဲ့ Persona ၄ မျိုးကိုသာ သုံးနိုင်မည် · VIP အသုံးပြုသူများ ကိုယ်ပိုင်အသံ + Persona ၁၂ မျိုး သုံးနိုင်မည်</p>
                             </div>
 
                             <hr class="border-glass my-2">
@@ -3567,7 +3614,71 @@
                                         <option value="reserve" data-i18n="adm_gpu_acc_reserve">အရန် အကောင့်</option>
                                     </select>
                                 </div>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-gpu-recap-full-sel" data-i18n="adm_gpu_recap_full_lbl">Recap GPU အပြည့် လမ်းကြောင်း</label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> off</span>
+                                    </div>
+                                    <select id="adm-gpu-recap-full-sel" class="studio-input vcp-input">
+                                        <option value="off" data-i18n="adm_gpu_recap_mode_off">ပိတ်ထားမည်</option>
+                                        <option value="admin" data-i18n="adm_gpu_recap_mode_admin">ပိုင်ရှင် စမ်းသပ်မှုသာ</option>
+                                        <option value="paid" data-i18n="adm_gpu_recap_mode_paid">ဝယ်ယူထားသူ အားလုံး</option>
+                                    </select>
+                                </div>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-gpu-recap-cap" data-i18n="adm_gpu_recap_cap_lbl">Recap GPU နေ့စဉ် အများဆုံး · စက္ကန့်</label>
+                                        <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 7200</span>
+                                    </div>
+                                    <input type="number" id="adm-gpu-recap-cap" class="studio-input vcp-input" min="0" max="86400" step="60" inputmode="numeric">
+                                </div>
+                                <div class="admp-field adm-set-row">
+                                    <div class="adm-set-head">
+                                        <label class="input-label" for="adm-gpu-canary-ids" data-i18n="adm_gpu_canary_lbl">GPU Canary User ID များ · ကော်မာခြား</label>
+                                    </div>
+                                    <input type="text" id="adm-gpu-canary-ids" class="studio-input vcp-input" placeholder="123456, 789012">
+                                </div>
                                 <button type="button" class="btn-primary full-width" id="btn-adm-gpu-save" onclick="saveAdminGpuQuickSettings(this)" data-i18n="adm_gpu_save_btn">💾 လမ်းကြောင်း ဆက်တင် သိမ်းမည်</button>
+                                <hr class="border-glass my-2">
+                                <div id="adm-local-tts-controls-stack" class="admp-stack">
+                                    <div class="adm-gpu-subhead-row">
+                                        <span class="card-label" data-i18n="adm_local_tts_cfg_title">🖥️ စက်တွင်း CPU အသံ လမ်းကြောင်း ထိန်းချုပ်မှု</span>
+                                        <span class="adm-fg-status-pill is-off" id="adm-local-tts-settings-health">—</span>
+                                    </div>
+                                    <div class="admp-field adm-set-row">
+                                        <div class="adm-set-head">
+                                            <label class="input-label" for="adm-local-tts-mode-sel" data-i18n="adm_local_tts_mode_lbl">စက်တွင်း CPU လမ်းကြောင်း</label>
+                                            <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> off</span>
+                                        </div>
+                                        <select id="adm-local-tts-mode-sel" class="studio-input vcp-input">
+                                            <option value="off" data-i18n="adm_local_tts_mode_off">ပိတ်ထားမည်</option>
+                                            <option value="admin" data-i18n="adm_local_tts_mode_admin">ပိုင်ရှင် စမ်းသပ်မှုသာ</option>
+                                            <option value="canary" data-i18n="adm_local_tts_mode_canary">Canary အသုံးပြုသူများသာ</option>
+                                            <option value="free" data-i18n="adm_local_tts_mode_free">အခမဲ့ အသုံးပြုသူ အားလုံး</option>
+                                            <option value="all" data-i18n="adm_local_tts_mode_all">အသုံးပြုသူ အားလုံး</option>
+                                        </select>
+                                    </div>
+                                    <div class="admp-field adm-set-row">
+                                        <div class="adm-set-head">
+                                            <label class="input-label" for="adm-local-tts-canary-ids" data-i18n="adm_local_tts_canary_lbl">Canary User ID များ · ကော်မာခြား</label>
+                                        </div>
+                                        <input type="text" id="adm-local-tts-canary-ids" class="studio-input vcp-input" placeholder="123456, 789012">
+                                    </div>
+                                    <div class="admp-field adm-set-row">
+                                        <div class="adm-set-head">
+                                            <label class="input-label" for="adm-local-tts-voices" data-i18n="adm_local_tts_voices_lbl">ဖွင့်ထားသော အသံ Slug များ · ကော်မာခြား</label>
+                                            <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 4</span>
+                                        </div>
+                                        <input type="text" id="adm-local-tts-voices" class="studio-input vcp-input" placeholder="shoon,thazin,kobanyar,htetmyat">
+                                    </div>
+                                    <div class="admp-field adm-set-row">
+                                        <div class="adm-set-head">
+                                            <label class="input-label" for="adm-local-tts-timeout" data-i18n="adm_local_tts_timeout_lbl">စောင့်ဆိုင်းချိန် အများဆုံး · စက္ကန့်</label>
+                                            <span class="adm-def-badge"><span data-i18n="adm_def_lbl">မူလ</span> 20</span>
+                                        </div>
+                                        <input type="number" id="adm-local-tts-timeout" class="studio-input vcp-input" min="5" max="120" step="1" inputmode="numeric">
+                                    </div>
+                                </div>
                             </div>
 
                             <hr class="border-glass my-2">

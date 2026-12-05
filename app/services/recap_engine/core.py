@@ -8469,6 +8469,8 @@ class EdgeSmartSync:
         engine: Any,
         short_pauses: bool,
         total_segments: int,
+        use_nara: bool = False,
+        nara_engine: Any = None,
     ) -> dict[str, Any]:
         """Produce ONE segment's narration audio (Batch AL extraction).
 
@@ -8542,17 +8544,31 @@ class EdgeSmartSync:
                     fell_back = True
                     seg_provider = "edge_fallback"
 
-            # 1. Try VoxCPM 2 if selected — per-segment retry with
-            # space failover inside the engine (fix 2026-10-29).
-            # A single failing line must NOT switch the whole recap
-            # to Edge TTS: only THIS segment falls back, and only
-            # after its retries are exhausted. Other segments keep
-            # using VoxCPM.
-            # Skipped entirely when Gemini TTS is the selected
-            # engine: use_voxcpm is also true for persona voices
-            # (voice starts with "voxcpm"), and without this gate
-            # VoxCPM would overwrite the Gemini segment produced
-            # above and misreport the provider.
+            # 0b. Local CPU Burmese neural persona TTS (Nara sidecar — zero HF/GPU/Gemini calls).
+            # Always fails over cleanly to gender-matched Edge TTS (never parks).
+            if use_nara and not use_gemini and not use_voxcpm and self.voice_choice_mode is None:
+                self.progress(idx - 1, total_segments, f"Studio TTS {idx}/{total_segments}")
+                _nara_v = preset_v or (str(self.voice).removeprefix("voxcpm_").removeprefix("nara_"))
+                self.log(f"🎙️ [{idx}/{total_segments}] {base} generate via Studio TTS ({_nara_v})")
+                try:
+                    if nara_engine is None:
+                        raise RuntimeError("Local CPU voice engine is not initialized")
+                    nara_engine.synthesize_recap_segment(
+                        speak,
+                        _nara_v,
+                        dst=dst,
+                        skip_mastering=True,
+                    )
+                    produced = dst
+                    seg_provider = "nara"
+                except Exception as nara_err:
+                    self.log(
+                        f"⚠️ NARA_FALLBACK_SEGMENT: line {idx} fell back to Edge TTS "
+                        f"({nara_err}); releasing voice minutes on outcome"
+                    )
+                    fell_back = True
+                    seg_provider = "edge_fallback"
+
             # 1. VoxCPM 2 Clone Narration (HF Pool Phase 1 Part 2: unconditional
             # NO-FALLBACK invariant — Edge/persona fallback is forbidden on every
             # segment, every tier, and every error type).
@@ -8768,7 +8784,7 @@ class EdgeSmartSync:
                     ) from vox_err
                 seg_provider = "voxcpm"
 
-            # 2. Studio Persona TTS (only for Edge engine, Gemini fallback, or explicit owner `edge_all` choice)
+            # 2. Studio Persona TTS (Edge engine, Gemini fallback, Nara fallback, or explicit owner `edge_all` choice)
             if not produced or not Path(produced).is_file():
                 if self.voice_choice_mode == "edge_all":
                     fell_back = True
@@ -8779,8 +8795,16 @@ class EdgeSmartSync:
                 _edge_tls = getattr(engine, "_tls", None)
                 _seg_word_timings: list[dict[str, Any]] = []
                 try:
-                    from app.services.curated_voices import synthesize_curated_persona, get_curated_voice
-                    if get_curated_voice(curr_persona):
+                    from app.services.curated_voices import get_curated_voice, synthesize_curated_persona
+
+                    _p_meta_fb = get_curated_voice(curr_persona)
+                    if use_nara or (_p_meta_fb and _p_meta_fb.get("engine") == "nara"):
+                        if _edge_tls is not None:
+                            _edge_tls.last_word_timings = []
+                        _fb_ev = (_p_meta_fb.get("edge_voice") if _p_meta_fb else None) or base_edge_voice
+                        produced = engine.generate_channel99_voice(speak, _fb_ev)
+                        _seg_word_timings = list(getattr(_edge_tls, "last_word_timings", None) or [])
+                    elif _p_meta_fb:
                         synthesize_curated_persona(
                             text=speak,
                             persona_id=curr_persona,
@@ -8827,13 +8851,23 @@ class EdgeSmartSync:
             if produced_path != dst.resolve():
                 shutil.copy2(produced_path, dst)
                 produced_path.unlink(missing_ok=True)
+            if (use_nara or seg_provider == "edge_fallback") and seg_provider != "nara":
+                # Normalize Edge fallback segments onto 44.1 kHz mono -15 LUFS
+                # so concat_audio never mixes levels or sample rates with Nara segments.
+                try:
+                    from app.services.recap_engine.nara_tts_engine import master_edge_fallback_wav
+
+                    if use_nara or getattr(self, "_used_nara_any_pass", False):
+                        master_edge_fallback_wav(self.ffmpeg, dst, dst)
+                except Exception as _norm_fb_err:
+                    self.log(f"⚠️ Fallback audio normalize warning: {_norm_fb_err}")
             duration = probe_duration(self.ffprobe, dst)
             if duration <= 0.05:
                 raise RuntimeError(f"Generated audio duration invalid: {dst}")
             record = {
                 "fingerprint": fp,
-                "provider": seg_provider if (use_voxcpm or use_gemini) else "edge_tts",
-                "fallback": bool((use_voxcpm or use_gemini) and seg_provider == "edge_fallback"),
+                "provider": seg_provider if (use_voxcpm or use_gemini or use_nara) else "edge_tts",
+                "fallback": bool((use_voxcpm or use_gemini or use_nara) and seg_provider == "edge_fallback"),
                 "file": str(dst),
                 "duration": round(duration, 3),
                 "video_start": seg["video_start"],
@@ -9770,15 +9804,68 @@ class EdgeSmartSync:
         subtitle_only_mode = str(self.overlays.get("tts_engine") or "").strip().lower() in (
             "none", "subtitle_only", "no_voice"
         )
-        # Method 1: Check if VoxCPM Cloud Engine is requested.
-        # Note: curated persona voices have slugs starting with "voxcpm_" even when
-        # the caller explicitly selects Studio/Edge or Gemini via `overlays["tts_engine"]`.
+        # Resolve preset persona ONCE before engine selection.
+        _voice_str = str(self.voice)
+        if _voice_str.startswith("voxcpm_"):
+            _global_preset_v: str | None = _voice_str[len("voxcpm_"):]
+        elif _voice_str.startswith("nara_"):
+            _global_preset_v = _voice_str[len("nara_"):]
+        else:
+            try:
+                from app.services.curated_voices import get_curated_voice as _get_cv_preset
+                _pv_meta = _get_cv_preset(_voice_str)
+                _global_preset_v = str(_pv_meta["id"]) if _pv_meta else None
+            except Exception:
+                _global_preset_v = None
+
+        _own_voice_ref_raw: str | None = self.overlays.get("voxcpm_ref_audio") or None
+        _is_nara_preset_slot = False
+        if _global_preset_v and not _own_voice_ref_raw:
+            try:
+                from app.services.curated_voices import get_curated_voice as _get_cv_nara
+                _nv_meta = _get_cv_nara(_global_preset_v)
+                _is_nara_preset_slot = bool(_nv_meta and _nv_meta.get("engine") == "nara")
+            except Exception:
+                _is_nara_preset_slot = False
+
+        # Method 1: Check VoxCPM Cloud Engine vs Local CPU Neural Engine.
         _explicit_tts_eng = str(self.overlays.get("tts_engine") or "").strip().lower()
-        use_voxcpm = (
+        use_nara = (
             not subtitle_only_mode
+            and self.voice_choice_mode is None
             and _explicit_tts_eng not in ("edge", "edge_tts", "gemini")
             and (
-                str(self.voice).lower().startswith(("voxcpm", "vox_"))
+                _explicit_tts_eng == "nara"
+                or _voice_str.lower().startswith("nara_")
+                or (_is_nara_preset_slot and _explicit_tts_eng in ("", "voxcpm"))
+            )
+        )
+        nara_engine = None
+        if use_nara:
+            try:
+                from app.services.recap_engine.nara_tts_engine import NaraTTSEngine
+            except ImportError:
+                from nara_tts_engine import NaraTTSEngine  # type: ignore
+            try:
+                nara_engine = NaraTTSEngine(
+                    ffmpeg=self.ffmpeg,
+                    work_dir=paths.work / "nara_temp",
+                    rate=effective_rate,
+                    log=self.log,
+                )
+                self.log(f"🎙️ Initialized Studio Persona Voice Engine ({_global_preset_v or self.voice})")
+            except Exception as nara_init_err:
+                self.log(f"⚠️ Studio Persona engine init failed ({nara_init_err}) — falling back to Edge TTS")
+                nara_engine = None
+        self._used_nara_any_pass = bool(use_nara)
+        _initial_use_nara = bool(use_nara)
+
+        use_voxcpm = (
+            not subtitle_only_mode
+            and not use_nara
+            and _explicit_tts_eng not in ("edge", "edge_tts", "gemini")
+            and (
+                _voice_str.lower().startswith(("voxcpm", "vox_"))
                 or _explicit_tts_eng == "voxcpm"
             )
         )
@@ -9912,31 +9999,28 @@ class EdgeSmartSync:
                 base_edge_voice = minfo.get("edge_base", "my-MM-ThihaNeural") if minfo else "my-MM-ThihaNeural"
             except Exception:
                 base_edge_voice = "my-MM-ThihaNeural"
-        elif str(self.voice).startswith("voxcpm"):
-            base_edge_voice = "my-MM-NilarNeural" if (self.overlays.get("is_female") or "nilar" in str(self.voice).lower()) else "my-MM-ThihaNeural"
+        elif str(self.voice).startswith(("voxcpm", "nara_")) or _is_nara_preset_slot:
+            _edge_preset_cand = None
+            try:
+                from app.services.curated_voices import get_curated_voice as _get_cv_edge
+                _pv_e = _get_cv_edge(_global_preset_v or self.voice)
+                if _pv_e and _pv_e.get("edge_voice"):
+                    _edge_preset_cand = str(_pv_e["edge_voice"])
+            except Exception:
+                _edge_preset_cand = None
+            base_edge_voice = _edge_preset_cand or (
+                "my-MM-NilarNeural" if (self.overlays.get("is_female") or "nilar" in str(self.voice).lower()) else "my-MM-ThihaNeural"
+            )
 
         short_pauses = bool(self.short_pauses)
 
         # AUDIO: timestamp segment = master save unit. The user's engine may split
         # sentences internally, but only one deterministic WAV is kept per timestamp segment.
-        # Resolve preset persona ONCE before the segment loop (used by both VoxCPM and fallback)
-        _voice_str = str(self.voice)
-        if _voice_str.startswith("voxcpm_"):
-            _global_preset_v: str | None = _voice_str.replace("voxcpm_", "")
-        elif _voice_str in (
-            "komin", "kozayar", "kothura", "koaung", "mahnin",
-            "manadi", "mamay", "komyat", "kophone", "mayoon",
-            "machaw", "mathiri"
-        ):
-            _global_preset_v = _voice_str
-        else:
-            _global_preset_v = None
 
-        # Convert Edge-TTS rate string (e.g. "+12%") → VoxCPM float speed (e.g. 1.12)
+        # Convert Edge-TTS rate string (e.g. "+12%") -> VoxCPM float speed (e.g. 1.12)
         voxcpm_speed_float = resolve_speed_tempo(effective_rate)
 
         # Persona / own-voice reference clip — VoxCPM clones THIS voice for every segment.
-        _own_voice_ref_raw: str | None = self.overlays.get("voxcpm_ref_audio") or None
         persona_ref_wav: str | None = _own_voice_ref_raw
         persona_ref_text: str = str(self.overlays.get("voxcpm_ref_text") or "")
         _recap_gender_preset = str(self.overlays.get("gender_preset") or "").strip().lower()
@@ -10406,7 +10490,10 @@ class EdgeSmartSync:
             self.log(f"📝 Subtitle-Only mode (no voice synthesis) · {len(timing)} segments · duration={cursor:.2f}s")
         else:
           for _tts_pass in range(2):
-            engine_provider = "gemini" if use_gemini else ("voxcpm" if use_voxcpm else "edge_tts")
+            engine_provider = (
+                "gemini" if use_gemini
+                else ("voxcpm" if use_voxcpm else ("nara" if use_nara else "edge_tts"))
+            )
             if use_gemini:
                 # Gemini lines must never reuse persona/VoxCPM cache
                 # entries (or vice versa): the fingerprint names the
@@ -10506,6 +10593,8 @@ class EdgeSmartSync:
                         base_edge_voice=base_edge_voice,
                         engine=engine, short_pauses=short_pauses,
                         total_segments=len(segments),
+                        use_nara=use_nara,
+                        nara_engine=nara_engine,
                     )
                 except BaseException as _exc:
                     _tts_errors[_idx] = _exc
@@ -10537,6 +10626,8 @@ class EdgeSmartSync:
             if use_voxcpm and not use_gemini and self.voice_choice_mode is None:
                 # Part 4 (#2): VoxCPM recap TTS workers capped at 2 (Edge/Gemini keep 6).
                 _max_stage_workers = min(_max_stage_workers, VOXCPM_TTS_WORKERS)
+            elif use_nara and not use_gemini and self.voice_choice_mode is None:
+                _max_stage_workers = min(_max_stage_workers, 2)
             _worker_count = max(1, min(_max_stage_workers, len(segments)))
             if use_gemini and gem_engine is not None:
                 _own_eng = getattr(gem_engine, "own_engine", None)
@@ -10619,23 +10710,21 @@ class EdgeSmartSync:
 
             if (
                 _tts_pass == 0
-                and use_gemini
+                and (use_gemini or use_nara)
                 and fallback_segments
                 and len(fallback_segments) < len(segments)
             ):
-                # Batch CS: the Gemini pass fell back on SOME lines
-                # (pool exhaustion mid-job) — shipping it would mix
-                # two voices in one narration. Restart the TTS stage
-                # uniformly on the Studio Persona engine instead: the
-                # whole-job rule the TTS tab adopted in Batch CE.
+                # Batch CS + Nara: partial fallback in pass 0 would mix two distinct
+                # timbres in one recap; restart uniformly on Edge TTS so one voice speaks throughout.
+                _fb_src_lbl = "Gemini TTS" if use_gemini else "Studio TTS"
                 self.log(
-                    f"🔁 Gemini TTS fell back on {len(fallback_segments)}/{len(segments)} "
-                    "lines — restarting narration uniformly on the Studio Persona "
-                    "engine so the recap speaks with one voice"
+                    f"🔁 {_fb_src_lbl} fell back on {len(fallback_segments)}/{len(segments)} "
+                    "lines — restarting narration uniformly on Edge TTS "
+                    "so the recap speaks with one voice"
                 )
                 # Preserve pass 0's routed Gemini draws for the CG
                 # settle before the route context is dropped.
-                if self.gemini_route is not None and self._gemini_routed is not None:
+                if use_gemini and self.gemini_route is not None and self._gemini_routed is not None:
                     _routed0 = self._gemini_routed
                     self._gemini_outcome = {
                         "route": "uniform_restart",
@@ -10646,9 +10735,8 @@ class EdgeSmartSync:
                     }
                 restart_uniform = True
                 use_gemini = False
-                # The persona engine is also the VoxCPM branch's
-                # fallback target; pass 2 must run it as the PRIMARY
-                # engine, not as 100% "fallback" bookkeeping.
+                use_nara = False
+                nara_engine = None
                 use_voxcpm = False
                 gem_engine = None
                 checkpoint["uniform_restart"] = True
@@ -10695,10 +10783,22 @@ class EdgeSmartSync:
             checkpoint["tts_provider"] = (
                 "gemini" if use_gemini and not fallback_segments
                 else "gemini+persona_fallback" if use_gemini
+                else "nara" if use_nara and not fallback_segments
+                else "nara+edge_fallback" if use_nara
                 else "voxcpm" if use_voxcpm and not fallback_segments
                 else "voxcpm+edge_fallback" if use_voxcpm
                 else "edge_tts"
             )
+            if _initial_use_nara:
+                try:
+                    from app.services.recap_engine.nara_tts_engine import record_nara_job_outcome
+
+                    record_nara_job_outcome(
+                        kind="recap",
+                        fell_back=bool(checkpoint.get("uniform_restart") or fallback_segments),
+                    )
+                except Exception:
+                    pass
             _stage_timings["tts"] = round(max(0.0, time.monotonic() - _t_tts_stage0), 3)
             checkpoint["stage_timings"] = dict(_stage_timings)
             atomic_write_json(paths.checkpoint, checkpoint)
@@ -10755,6 +10855,14 @@ class EdgeSmartSync:
                          f"(~0.25 s between lines; picture never cut for it)")
             self.log("🔗 Timestamp audio parts concat...")
             concat_audio(self.ffmpeg, audio_parts, paths.voice, paths.work, total_duration=cursor)
+            if _initial_use_nara:
+                try:
+                    from app.services.recap_engine.nara_tts_engine import master_nara_wav
+
+                    self.log("🎚️ Mastering assembled narration track (-15 LUFS)...")
+                    master_nara_wav(self.ffmpeg, paths.voice, paths.voice, sample_rate=48000, channels=2)
+                except Exception as _m_err:
+                    self.log(f"⚠️ Concatenated narration master warning: {_m_err}")
             final_audio_duration = probe_duration(self.ffprobe, paths.voice)
             self.log(f"✅ {paths.voice.name} = {final_audio_duration:.2f}s")
 
@@ -10812,8 +10920,10 @@ class EdgeSmartSync:
             _actual_voice = _actual_edge_voice if _all_segments_fell_back else str(gemini_voice_name or "")
         elif _actual_tts_provider == "voxcpm":
             _actual_voice = str(self.voice)
-        elif _actual_tts_provider == "voxcpm+edge_fallback":
-            _actual_voice = _actual_edge_voice if _all_segments_fell_back else str(self.voice)
+        elif _actual_tts_provider == "nara":
+            _actual_voice = str(_global_preset_v or self.voice)
+        elif _actual_tts_provider in ("voxcpm+edge_fallback", "nara+edge_fallback"):
+            _actual_voice = _actual_edge_voice if _all_segments_fell_back else str(_global_preset_v or self.voice)
         else:
             _actual_voice = _actual_edge_voice
         _voice_outcome: dict[str, Any] = {

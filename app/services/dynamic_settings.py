@@ -193,6 +193,12 @@ SETTING_TYPES: dict[str, type] = {
     "free_gpu_promote_after_resumes": int,
     "free_gpu_queue_paused": bool,
     "free_gpu_flush_requested_at": float,
+    # Local CPU TTS sidecar gating (NARA_TTS_URL stays env-only — never registered here).
+    "nara_tts_mode": str,
+    "nara_canary_user_ids": str,
+    "nara_enabled_voices": str,
+    "nara_tier_restructure_enabled": bool,
+    "nara_request_timeout_s": int,
     "ai_prompt_profile": str,
     "myanmar_drift_repair_mode": str,
     "voxcpm_timeout": int,

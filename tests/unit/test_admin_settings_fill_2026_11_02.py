@@ -50,7 +50,7 @@ ADMIN_ID = 999002
 # and retired free_daily_job_limit).
 INT_KEYS = {
     "character_limit_purchased": 15000,
-    "free_daily_allowance_seconds": 180,
+    "free_daily_allowance_seconds": 300,
     "recap_free_max_duration_seconds": 120,
     "recap_max_duration_seconds": 600,
 }

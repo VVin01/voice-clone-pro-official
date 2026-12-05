@@ -404,11 +404,12 @@ def test_eta_i18n_keys_exist_in_both_locales():
 
 # ── Item 6: fact-sheet steering clause ──────────────────────────────
 
-def test_fact_sheet_pairs_daily_allowance_with_steering_clause():
-    # Limits round + Part H: Free Voice Clone is 180s/day (non-accumulating) with explicit anti-unlimited steering.
+def test_fact_sheet_pairs_daily_allowance_with_steering_clause(monkeypatch):
+    # Limits round + Part H + Nara: Free Voice Clone is 300s/day (non-accumulating) with explicit anti-unlimited steering.
+    monkeypatch.setattr(settings, "free_daily_allowance_seconds", 300)
     sheet = gai.build_fact_sheet()
     assert int(settings.voice_daily_limit_minutes_free) == 0
-    assert "နေ့စဉ် အခမဲ့ 180 စက္ကန့်" in sheet
+    assert "နေ့စဉ် အခမဲ့ 300 စက္ကန့်" in sheet
     assert "သတိပြုရန် (Free Voice Clone)" in sheet
     assert "'အကန့်အသတ် မရှိ' ဟု မပြောပါနှင့်" in sheet
 

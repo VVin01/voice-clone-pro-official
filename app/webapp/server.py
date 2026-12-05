@@ -458,6 +458,20 @@ async def lifespan(app: FastAPI):
 
         logging.getLogger(__name__).warning("Local Bot API startup probe error: %s", lba_err)
 
+    # Fail-open startup probe for Local CPU TTS sidecar (when NARA_TTS_URL is set).
+    try:
+        from app.services.recap_engine.nara_tts_engine import (
+            get_nara_base_url,
+            probe_nara_health_async,
+        )
+
+        if get_nara_base_url():
+            await probe_nara_health_async(ttl=0.0)
+    except Exception as nara_err:
+        import logging
+
+        logging.getLogger(__name__).warning("Local CPU TTS startup probe error: %s", nara_err)
+
     # Initialize database tables and metadata
     try:
         await init_db()
@@ -1097,11 +1111,11 @@ async def serve_index():
         monolith_css = STATIC_DIR / "css" / "monolith.css"
         if monolith_css.is_file() and "/static/css/monolith.css" not in html:
             style_link = f'<link rel="stylesheet" href="/static/css/style.css?v={tag}">'
-            mono_link = f'{style_link}\n    <link rel="stylesheet" href="/static/css/monolith.css?m={tag}">'
+            mono_link = f'{style_link}\n    <link rel="stylesheet" href="/static/css/monolith.css?m={tag}&v={tag}">'
             if style_link in html:
                 html = html.replace(style_link, mono_link, 1)
             else:
-                html = html.replace("</head>", f'    <link rel="stylesheet" href="/static/css/monolith.css?m={tag}">\n</head>', 1)
+                html = html.replace("</head>", f'    <link rel="stylesheet" href="/static/css/monolith.css?m={tag}&v={tag}">\n</head>', 1)
         return HTMLResponse(
             html,
             headers={

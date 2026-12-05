@@ -53,21 +53,22 @@ from app.services.queue import create_voice_clone_job
 
 
 @pytest.mark.asyncio
-async def test_free_user_welcome_bonus_default_zero(db_session):
-    """Under current settings, welcome_bonus_seconds is 0. New Free users receive strictly 180s daily free."""
+async def test_free_user_welcome_bonus_default_zero(db_session, monkeypatch):
+    """Under current settings, welcome_bonus_seconds is 0. New Free users receive strictly 300s daily free."""
     assert settings.welcome_bonus_seconds == 0
+    monkeypatch.setattr(settings, "free_daily_allowance_seconds", 300)
 
     user, _ = await get_or_create_user(db_session, telegram_id=987654321)
-    # Limits round (2026-11-23): daily free allowance (180s) replaced monthly free allowance.
+    # Limits round + Nara (2026-12-05): daily free allowance (300s) replaced monthly free allowance.
     await grant_daily_free_allowance(db_session, user.id)
 
     # Calling award_welcome_bonus directly with 0s returns False
     ok, bal = await award_welcome_bonus(db_session, user.id, seconds=settings.welcome_bonus_seconds)
     assert ok is False
     assert bal.welcome_seconds == 0
-    assert bal.daily_free_seconds == 180
+    assert bal.daily_free_seconds == 300
     assert bal.purchased_seconds == 0
-    assert bal.total_usable_seconds == 180  # Exactly 3.0 minutes, NOT 8.0 minutes!
+    assert bal.total_usable_seconds == 300  # Exactly 5.0 minutes!
 
     # Gate verification also must not award welcome bonus when welcome_bonus_seconds == 0
     # Fail-closed gate (security branch): gate IDs must be set in the test,
@@ -84,7 +85,7 @@ async def test_free_user_welcome_bonus_default_zero(db_session):
 
     balance_after = await get_minute_balance(db_session, user.id)
     assert balance_after.welcome_seconds == 0
-    assert balance_after.total_usable_seconds == 180
+    assert balance_after.total_usable_seconds == 300
 
 
 

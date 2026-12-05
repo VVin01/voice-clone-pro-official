@@ -28,8 +28,10 @@ from app.services.queue import create_voice_clone_job
 
 
 @pytest.mark.asyncio
-async def test_daily_free_allowance_idempotency(db_session):
-    """Limits round (2026-11-23): daily free allowance (180s) replaces monthly (which is a no-op)."""
+async def test_daily_free_allowance_idempotency(db_session, monkeypatch):
+    """Limits round + Nara (2026-12-05): daily free allowance (300s) replaces monthly (which is a no-op)."""
+    from app.config import settings
+    monkeypatch.setattr(settings, "free_daily_allowance_seconds", 300)
     user, _ = await get_or_create_user(db_session, telegram_id=555001)
     # Legacy monthly grant is intentionally a no-op.
     granted_m, _ = await grant_monthly_free_allowance(db_session, user.id)
@@ -40,19 +42,19 @@ async def test_daily_free_allowance_idempotency(db_session):
     # Initial grant for today
     granted1, bal = await grant_daily_free_allowance(db_session, user.id, day=today)
     assert granted1 is True
-    assert bal.daily_free_seconds == 180
+    assert bal.daily_free_seconds == 300
     assert bal.last_daily_grant_date == today
 
     # Subsequent call for same day returns (False, bal) without duplicate grant
     granted, bal_again = await grant_daily_free_allowance(db_session, user.id, day=today)
     assert granted is False
-    assert bal_again.daily_free_seconds == 180
+    assert bal_again.daily_free_seconds == 300
 
-    # Next day resets (non-accumulating) to 180s
+    # Next day resets (non-accumulating) to 300s
     next_day = "2099-01-01"
     granted_next, bal_next = await grant_daily_free_allowance(db_session, user.id, day=next_day)
     assert granted_next is True
-    assert bal_next.daily_free_seconds == 180
+    assert bal_next.daily_free_seconds == 300
     assert bal_next.last_daily_grant_date == next_day
 
 

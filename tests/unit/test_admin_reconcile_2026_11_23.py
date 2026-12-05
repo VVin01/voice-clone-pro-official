@@ -107,7 +107,9 @@ async def test_admin_settings_endpoint_omits_retired_keys_and_user_me_reads_live
 
     assert resp["character_limit_free"] == 3000
     assert resp["character_limit_purchased"] == 15000
-    assert resp["free_daily_allowance_seconds"] == 180
+    monkeypatch.setattr(settings, "free_daily_allowance_seconds", 300)
+    resp_300 = await api_mod.get_admin_settings(admin=admin, db=db_session)
+    assert resp_300["free_daily_allowance_seconds"] == 300
     assert resp["paid_gemini_taste_minutes"] == 10
 
     # Verify knowledge-sheet save returns char_limit == 20000 (not stale 8000)

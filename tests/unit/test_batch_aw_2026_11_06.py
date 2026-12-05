@@ -153,10 +153,11 @@ def _engine_clamp_logs(caplog):
     return [r for r in caplog.records if "Recap TTS engine clamped" in r.getMessage()]
 
 
-def test_aw_clamp_free_voxcpm_allowed_for_persona_no_clamp(caplog):
-    # Phase 5 owner ruling: FREE users may use the 12 Persona voices on
-    # VoxCPM when holding enough Recap Credits + Voice Clone Minutes;
-    # Own Clone Voice (voice_ref_id) stays paid-only via _clamp_recap_voice_ref.
+def test_aw_clamp_free_voxcpm_allowed_for_persona_no_clamp(caplog, monkeypatch):
+    # Pre-restructure dark default + post-restructure Nara free persona:
+    # FREE users keep client engine "voxcpm" ("Voice Clone"); when restructured,
+    # free default persona swaps to an enabled free voice ("kobanyar") while
+    # Paid personas ("komin") stay available to Paid/VIP users.
     req = _req("voxcpm")
     free = SimpleNamespace(id=558101, account_category=AccountCategory.FREE.value)
     with caplog.at_level(logging.INFO, logger="app.webapp.api"):
@@ -164,6 +165,15 @@ def test_aw_clamp_free_voxcpm_allowed_for_persona_no_clamp(caplog):
     assert applied == "voxcpm"
     assert req.tts_engine == "voxcpm"
     assert _engine_clamp_logs(caplog) == []
+
+    monkeypatch.setattr(settings, "nara_tts_mode", "all")
+    monkeypatch.setattr(settings, "nara_enabled_voices", "kobanyar,htetmyat,shoon,thazin")
+    monkeypatch.setattr(settings, "nara_tier_restructure_enabled", True)
+    req_restruct = _req("voxcpm")
+    assert api_mod._clamp_recap_tts_engine(req_restruct, user=free, user_id=free.id) == "voxcpm"
+    from app.services.recap_engine.nara_tts_engine import is_nara_voice_enabled
+    free_default = next((v for v in ("kobanyar", "htetmyat", "shoon", "thazin") if is_nara_voice_enabled(v)), "kobanyar")
+    assert free_default == "kobanyar"
 
 
 @pytest.mark.parametrize("engine", ["gemini", "edge"])

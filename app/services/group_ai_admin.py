@@ -1020,7 +1020,7 @@ def build_fact_sheet() -> str:
     from app.config import settings
     from app.services.payments import PLAN_CATALOGUE
 
-    free_seconds = int(getattr(settings, "free_daily_allowance_seconds", 180) or 180)
+    free_seconds = int(getattr(settings, "free_daily_allowance_seconds", 300) or 300)
     free_minutes = free_seconds // 60
     tts_daily_free = int(getattr(settings, "tts_daily_limit_minutes_free", 15) or 0)
     tts_daily_paid = int(getattr(settings, "tts_daily_limit_minutes_paid", 60) or 0)

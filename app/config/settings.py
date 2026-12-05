@@ -144,7 +144,7 @@ class Settings(BaseSettings):
     data_root: Path = ROOT / "data"
 
     # User Account Policies
-    free_daily_allowance_seconds: int = Field(default=180, alias="FREE_DAILY_ALLOWANCE_SECONDS")  # 3 minutes/Asia/Yangon day, non-accumulating
+    free_daily_allowance_seconds: int = Field(default=300, alias="FREE_DAILY_ALLOWANCE_SECONDS")  # 5 minutes/Asia/Yangon day, non-accumulating
     free_monthly_allowance_seconds: int = Field(default=180, alias="FREE_MONTHLY_ALLOWANCE_SECONDS")  # Retired (no longer grants)
     welcome_bonus_seconds: int = Field(default=0, alias="WELCOME_BONUS_SECONDS")  # Retired in V2 (default 0)
     character_limit_free: int = Field(default=3000, alias="CHARACTER_LIMIT_FREE")  # Free tier: 3000 chars/generation
@@ -465,6 +465,14 @@ class Settings(BaseSettings):
     runpod_gpu_cost_per_hour_usd: float = Field(default=0.39, alias="RUNPOD_GPU_COST_PER_HOUR_USD")
     storage_cost_per_gb_month_usd: float = Field(default=0.15, alias="STORAGE_COST_PER_GB_MONTH_USD")
     bandwidth_cost_per_gb_usd: float = Field(default=0.09, alias="BANDWIDTH_COST_PER_GB_USD")
+
+    # Local CPU Burmese Neural TTS sidecar (DARK by default; Round 1B)
+    nara_tts_mode: str = Field(default="off", alias="NARA_TTS_MODE")  # off | admin | canary | free | all
+    nara_canary_user_ids: str = Field(default="", alias="NARA_CANARY_USER_IDS")
+    nara_enabled_voices: str = Field(default="shoon,thazin,kobanyar,htetmyat", alias="NARA_ENABLED_VOICES")
+    nara_tier_restructure_enabled: bool = Field(default=False, alias="NARA_TIER_RESTRUCTURE_ENABLED")
+    nara_tts_url: str = Field(default="", alias="NARA_TTS_URL")
+    nara_request_timeout_s: int = Field(default=20, alias="NARA_REQUEST_TIMEOUT_S")
 
     @property
     def admin_ids(self) -> set[int]:

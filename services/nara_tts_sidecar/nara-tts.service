@@ -1,0 +1,22 @@
+[Unit]
+Description=VCP Local CPU Voice Sidecar (Nara Mini v1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/vcp/services/nara_tts_sidecar
+Environment="NARA_MODEL_DIR=/opt/nara-mini-v1"
+Environment="NARA_SESSION_CACHE_SLOTS=4"
+Environment="NARA_MAX_WORKERS=1"
+Environment="NARA_INTRA_OP_THREADS=2"
+Environment="NARA_INTER_OP_THREADS=1"
+Environment="NARA_WARMUP_ON_BOOT=1"
+ExecStart=/opt/nara-venv/bin/uvicorn app:app --host 127.0.0.1 --port 18090 --workers 1
+Restart=always
+RestartSec=2
+Nice=5
+MemoryMax=2.2G
+
+[Install]
+WantedBy=multi-user.target

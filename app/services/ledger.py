@@ -284,9 +284,9 @@ async def grant_daily_free_allowance(
     user_id: int,
     day: str | None = None,
 ) -> tuple[bool, MinuteBalance]:
-    """Grant the non-accumulating daily free voice allowance (default 180s) once per Asia/Yangon day.
+    """Grant the non-accumulating daily free voice allowance (default 300s) once per Asia/Yangon day.
 
-    - Free users receive `settings.free_daily_allowance_seconds` (default 180s = 3 min)
+    - Free users receive `settings.free_daily_allowance_seconds` (default 300s = 5 min)
       once per Asia/Yangon calendar day (`YYYY-MM-DD`).
     - Non-accumulating: each day stands alone. Unspent seconds from prior days are
       never carried over (effective_daily_free_seconds returns 0 once the Asia/Yangon day rolls
@@ -303,7 +303,7 @@ async def grant_daily_free_allowance(
         return False, balance
 
     current_day = day or get_current_daily_period()
-    allowance_seconds = max(0, int(getattr(settings, "free_daily_allowance_seconds", 180) or 0))
+    allowance_seconds = max(0, int(getattr(settings, "free_daily_allowance_seconds", 300) or 0))
     if allowance_seconds <= 0:
         balance = await get_minute_balance(session, user_id)
         return False, balance

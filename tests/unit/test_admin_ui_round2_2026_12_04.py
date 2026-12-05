@@ -73,9 +73,6 @@ def test_b4_overview_readonly_gpu_moved_to_settings_and_payments_shortcut():
 
     # Excluded internal flags must NOT have Settings UI
     for excluded in (
-        "recap_gpu_full_mode",
-        "recap_gpu_daily_cap_s",
-        "gpu_canary_user_ids",
         "group_command_cleanup_enabled",
     ):
         assert excluded not in tab_admin

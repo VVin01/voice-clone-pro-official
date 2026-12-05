@@ -730,6 +730,9 @@ function renderAdminOverview(stats) {
     if (typeof _monolithPaintAdminOverview === "function") {
         _monolithPaintAdminOverview(stats);
     }
+    if (stats.local_cpu_tts && typeof renderAdminLocalCpuTts === "function") {
+        renderAdminLocalCpuTts(stats.local_cpu_tts);
+    }
 }
 window.renderAdminOverview = renderAdminOverview;
 let admStageTimingsData = null;
@@ -4099,6 +4102,11 @@ const ADMIN_SETTINGS_KEY_TO_IDS = {
     character_limit_free: ["adm-set-char-limit-free"],
     character_limit_purchased: ["adm-set-char-limit-purchased"],
     free_daily_allowance_seconds: ["adm-set-free-allowance"],
+    nara_tts_mode: ["adm-local-tts-mode-sel"],
+    nara_canary_user_ids: ["adm-local-tts-canary-ids"],
+    nara_enabled_voices: ["adm-local-tts-voices"],
+    nara_tier_restructure_enabled: ["adm-set-persona-tier-gate"],
+    nara_request_timeout_s: ["adm-local-tts-timeout"],
     free_gemini_taste_minutes: ["adm-set-free-gemini-taste"],
     paid_gemini_taste_minutes: ["adm-set-paid-gemini-taste"],
     free_gemini_daily_budget_requests: ["adm-set-free-gemini-budget"],
@@ -4356,6 +4364,15 @@ async function loadAdminSettings() {
         if (s.ai_prompt_profile != null) _admPaintValue(elRtProfile, s.ai_prompt_profile);
         if (s.usd_to_mmk_rate != null) _admPaintValue(elRtFx, s.usd_to_mmk_rate);
 
+        _admPaintChecked(document.getElementById("adm-set-persona-tier-gate"), !!s.nara_tier_restructure_enabled);
+        _admPaintValue(document.getElementById("adm-local-tts-mode-sel"), s.nara_tts_mode || "off");
+        _admPaintValue(document.getElementById("adm-local-tts-canary-ids"), s.nara_canary_user_ids ?? "");
+        _admPaintValue(document.getElementById("adm-local-tts-voices"), s.nara_enabled_voices ?? "shoon,thazin,kobanyar,htetmyat");
+        if (s.nara_request_timeout_s != null) _admPaintValue(document.getElementById("adm-local-tts-timeout"), s.nara_request_timeout_s);
+        if (s.recap_gpu_full_mode != null) _admPaintValue(document.getElementById("adm-gpu-recap-full-sel"), s.recap_gpu_full_mode);
+        if (s.recap_gpu_daily_cap_s != null) _admPaintValue(document.getElementById("adm-gpu-recap-cap"), s.recap_gpu_daily_cap_s);
+        if (s.gpu_canary_user_ids != null) _admPaintValue(document.getElementById("adm-gpu-canary-ids"), s.gpu_canary_user_ids);
+
         updateTutorialUI(s);
         if (document.getElementById("adm-acc-ai-bots")?.open) {
             await loadAdminGroupAiConsole();
@@ -4600,6 +4617,21 @@ async function saveAdminSettings() {
         gemini_tts_fallback_1: getSelectOrCustom("adm-tts-fb1", "adm-tts-fb1-custom", ""),
         gemini_tts_lite_model: getSelectOrCustom("adm-tts-lite", "adm-tts-lite-custom", "gemini-3.8-flash-lite-tts"),
         gemini_tts_fallback_2: getSelectOrCustom("adm-tts-fb2", "adm-tts-fb2-custom", ""),
+        ...(document.getElementById("adm-set-persona-tier-gate")
+            ? { nara_tier_restructure_enabled: !!document.getElementById("adm-set-persona-tier-gate").checked }
+            : {}),
+        ...(document.getElementById("adm-local-tts-mode-sel")
+            ? { nara_tts_mode: document.getElementById("adm-local-tts-mode-sel").value || "off" }
+            : {}),
+        ...(document.getElementById("adm-local-tts-canary-ids")
+            ? { nara_canary_user_ids: document.getElementById("adm-local-tts-canary-ids").value.trim() }
+            : {}),
+        ...(document.getElementById("adm-local-tts-voices")
+            ? { nara_enabled_voices: document.getElementById("adm-local-tts-voices").value.trim() }
+            : {}),
+        ...(Number.isFinite(parseInt(document.getElementById("adm-local-tts-timeout")?.value, 10))
+            ? { nara_request_timeout_s: parseInt(document.getElementById("adm-local-tts-timeout").value, 10) }
+            : {}),
     };
     const keyToIds = ADMIN_SETTINGS_KEY_TO_IDS;
 
@@ -5089,6 +5121,16 @@ function renderAdminGpuStatus(d) {
     if (modeSel && d.gpu_tier_mode) modeSel.value = d.gpu_tier_mode;
     const accSel = document.getElementById("adm-gpu-account-sel");
     if (accSel && d.configured_account_setting) accSel.value = d.configured_account_setting;
+    const rfSel = document.getElementById("adm-gpu-recap-full-sel");
+    const rfMode = (d.recap_full_gpu && d.recap_full_gpu.mode) || d.recap_gpu_full_mode;
+    if (rfSel && rfMode) rfSel.value = rfMode;
+    const rcEl = document.getElementById("adm-gpu-recap-cap");
+    const rcCap = (d.recap_full_gpu && d.recap_full_gpu.daily_cap_s != null)
+        ? d.recap_full_gpu.daily_cap_s
+        : d.recap_gpu_daily_cap_s;
+    if (rcEl && rcCap != null) rcEl.value = String(rcCap);
+    const gcEl = document.getElementById("adm-gpu-canary-ids");
+    if (gcEl && d.gpu_canary_user_ids != null) gcEl.value = String(d.gpu_canary_user_ids);
 
     const jobsEl = document.getElementById("adm-gpu-jobs-list");
     if (jobsEl) {
@@ -5111,6 +5153,60 @@ function renderAdminGpuStatus(d) {
     if (d.free_overflow) {
         renderAdminFreeGpuOverflow(d.free_overflow);
     }
+    if (d.local_cpu_tts) {
+        renderAdminLocalCpuTts(d.local_cpu_tts);
+    }
+}
+
+function renderAdminLocalCpuTts(lt) {
+    if (!lt || typeof lt !== "object") return;
+    const setTxt = (id, v) => {
+        const el = document.getElementById(id);
+        if (el) el.innerText = v;
+    };
+    const mode = String(lt.mode || "off");
+    const health = lt.health || {};
+    const br = lt.breaker || {};
+    const td = lt.today || {};
+    const reachable = !!health.reachable;
+    const breakerOpen = !!br.is_open;
+    const modeLabel = mode === "off"
+        ? _admL("ပိတ်ထား", "OFF")
+        : (reachable ? _admL("ဖွင့်ထား", mode.toUpperCase()) : _admL("မရရှိ", "DOWN"));
+    for (const pillId of ["adm-local-tts-status-pill", "adm-local-tts-settings-health"]) {
+        const p = document.getElementById(pillId);
+        if (!p) continue;
+        p.classList.remove("is-on", "is-paused", "is-off");
+        if (mode === "off") p.classList.add("is-off");
+        else if (breakerOpen || !reachable) p.classList.add("is-paused");
+        else p.classList.add("is-on");
+        p.innerText = modeLabel;
+    }
+    setTxt(
+        "adm-local-tts-health-val",
+        reachable ? _admL("အဆင်သင့်", "Online") : _admL("ချိတ်ဆက်မရ", "Unreachable")
+    );
+    const rssTxt = health.rss_mb != null ? `${Math.round(Number(health.rss_mb))} MB` : "—";
+    const voicesCnt = Array.isArray(health.voices_loaded) ? health.voices_loaded.length : Number(health.voices_loaded || 0);
+    setTxt("adm-local-tts-health-sub", `${rssTxt} · ${voicesCnt} ${_admL("အသံ", "voices")}`);
+    setTxt(
+        "adm-local-tts-breaker-val",
+        breakerOpen ? _admL("ခေတ္တပိတ်", "Open") : _admL("ကောင်းမွန်", "Closed")
+    );
+    const errTxt = lt.last_error ? String(lt.last_error).slice(0, 40) : `mode ${mode}`;
+    setTxt("adm-local-tts-breaker-sub", errTxt);
+    const p50 = Math.round(Number(td.warm_latency_p50_ms || 0));
+    const p95 = Math.round(Number(td.warm_latency_p95_ms || 0));
+    const rtf = Number(td.avg_rtf || 0).toFixed(2);
+    setTxt("adm-local-tts-latency-val", `${p50} ms · p95 ${p95} ms`);
+    setTxt("adm-local-tts-latency-sub", `RTF ${rtf} · ${Number(td.audio_seconds || 0).toFixed(0)}s ${_admL("အသံ", "audio")}`);
+    const jTot = Number(td.jobs_total || 0);
+    const jStd = Number(td.jobs_standalone || 0);
+    const jRec = Number(td.jobs_recap || 0);
+    const fb = Number(td.edge_fallbacks || 0);
+    const fail = Number(td.failures || 0);
+    setTxt("adm-local-tts-jobs-val", `${jTot} · ${_admL("အရန်", "FB")} ${fb}`);
+    setTxt("adm-local-tts-jobs-sub", `${_admL("အသံ", "Voice")} ${jStd} · Recap ${jRec} · ${_admL("ပျက်", "Fail")} ${fail}`);
 }
 
 function _admFmtWaitShort(sec) {
@@ -5341,9 +5437,18 @@ function flushAdminFreeGpuQueue(btnEl) {
 async function saveAdminGpuQuickSettings(btnEl) {
     const modeSel = document.getElementById("adm-gpu-mode-sel");
     const accSel = document.getElementById("adm-gpu-account-sel");
+    const rfSel = document.getElementById("adm-gpu-recap-full-sel");
+    const rcEl = document.getElementById("adm-gpu-recap-cap");
+    const gcEl = document.getElementById("adm-gpu-canary-ids");
     const payload = {};
     if (modeSel && modeSel.value) payload.gpu_tier_mode = modeSel.value;
     if (accSel && accSel.value) payload.gpu_active_account = accSel.value;
+    if (rfSel && rfSel.value) payload.recap_gpu_full_mode = rfSel.value;
+    if (rcEl && rcEl.value !== "") {
+        const capNum = parseInt(rcEl.value, 10);
+        if (Number.isFinite(capNum)) payload.recap_gpu_daily_cap_s = capNum;
+    }
+    if (gcEl) payload.gpu_canary_user_ids = (gcEl.value || "").trim();
     const r = await _admMutate("/api/admin/settings", { method: "POST", body: payload }, btnEl);
     if (!r.ok) return;
     showStudioToast(r.data?.message || _admL("သိမ်းပြီးပါပြီ", "Saved"), "success");

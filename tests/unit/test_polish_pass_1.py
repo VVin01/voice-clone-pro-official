@@ -160,7 +160,7 @@ console.log(JSON.stringify({{ paid, free, admin }}));
 
     assert res["free"]["ttsPeriod"] == "15 မိနစ် / နေ့စဉ်"
     # Limits round (2026-11-23): Free Voice Clone allowance is 180s daily (non-accumulating).
-    assert res["free"]["voicePeriod"] == "180 စက္ကန့် / နေ့စဉ်"
+    assert res["free"]["voicePeriod"] == "300 စက္ကန့် / နေ့စဉ်"
     assert res["free"]["recapPeriod"] == "3 Credit / တစ်ကြိမ်"
     assert res["free"]["noteHidden"] is False
 

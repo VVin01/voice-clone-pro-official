@@ -376,7 +376,7 @@ def resolve_recap_voice_presentation(
     actually_all_edge = bool(
         uniform_restart
         or raw_provider in ("edge", "edge_tts")
-        or (all_fallback and raw_provider in ("gemini+persona_fallback", "voxcpm+edge_fallback"))
+        or (all_fallback and raw_provider in ("gemini+persona_fallback", "voxcpm+edge_fallback", "nara+edge_fallback"))
         or (not raw_provider and req_engine in ("edge", "edge_tts"))
     )
     if actually_all_edge:
@@ -398,6 +398,9 @@ def resolve_recap_voice_presentation(
                 "heard_name": bare_name,
                 "count": fallback_count or total_segments or 1,
             }
+        elif raw_provider == "nara":
+            note_kind = "none"
+            note_params = None
         else:
             note_kind = "none"
             note_params = None

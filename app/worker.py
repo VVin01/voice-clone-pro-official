@@ -1978,9 +1978,30 @@ async def process_single_job(
     tracker: JobProgressTracker | None = None
     try:
         # Stage 1: Validation
+        raw_engine = str(getattr(job, "engine", "") or "").strip().lower()
+        p_info_meta = None
+        if getattr(job, "preset_voice", None):
+            try:
+                from app.services.curated_voices import get_curated_voice
+                p_info_meta = get_curated_voice(job.preset_voice)
+            except Exception:
+                p_info_meta = None
+
+        is_nara = (
+            raw_engine == "nara"
+            or (
+                raw_engine in ("", None)
+                and p_info_meta is not None
+                and p_info_meta.get("engine") == "nara"
+                and not getattr(job, "source_audio_path", None)
+            )
+        )
         is_voxcpm = (
-            getattr(job, "engine", "") == "voxcpm"
-            or getattr(job, "preset_voice", None) is not None
+            (not is_nara)
+            and (
+                raw_engine == "voxcpm"
+                or getattr(job, "preset_voice", None) is not None
+            )
         )
 
         model = None
@@ -1989,13 +2010,13 @@ async def process_single_job(
             if not model:
                 model = await session.get(VoiceModel, job.model_id)
 
-        if not model and is_voxcpm:
+        if not model and (is_voxcpm or is_nara):
             stmt_v = select(VoiceModel).where(VoiceModel.slug == "voxcpm-cloud-ai")
             res_v = await session.execute(stmt_v)
             model = res_v.scalar_one_or_none()
 
         if not model:
-            if is_voxcpm:
+            if is_voxcpm or is_nara:
                 from app.models.enums import VoiceModelStatus, VoiceModelType
                 model = VoiceModel(
                     name="🎙️ VoxCPM (Cloud AI)",
@@ -2015,12 +2036,12 @@ async def process_single_job(
                 if not model:
                     raise RuntimeError("Model is missing or not authorized")
 
-        if not is_voxcpm:
+        if not is_voxcpm and not is_nara:
             is_voxcpm = (
                 getattr(model, "pth_path", "") == "voxcpm"
                 or "voxcpm" in getattr(model, "slug", "").lower()
             )
-        if not is_voxcpm:
+        if not is_voxcpm and not is_nara:
             raise RuntimeError(
                 "Legacy trained voice model is no longer supported. "
                 "Please re-clone the voice with a short reference audio using VoxCPM2."
@@ -2030,9 +2051,12 @@ async def process_single_job(
         if getattr(job, "preset_voice", None):
             try:
                 from app.services.curated_voices import get_curated_voice
-                p_info = get_curated_voice(job.preset_voice)
+                p_info = p_info_meta or get_curated_voice(job.preset_voice)
                 if p_info:
-                    display_name = f"VoxCPM ({p_info.get('name_my' if lang == 'my' else 'name_en')})"
+                    if is_nara:
+                        display_name = str(p_info.get("name_my" if lang == "my" else "name_en") or p_info["id"])
+                    else:
+                        display_name = f"VoxCPM ({p_info.get('name_my' if lang == 'my' else 'name_en')})"
             except Exception:
                 pass
 
@@ -2052,7 +2076,7 @@ async def process_single_job(
         # Stage 2: Prepare base audio & Normalize
         await tracker.update_step(2)
         norm_wav_path = temp_dir / "norm.wav"
-        if not is_voxcpm:
+        if not is_voxcpm and not is_nara:
             if getattr(job, "source_audio_path", None) and Path(job.source_audio_path).is_file():
                 logger.info("Direct audio input mode for job %s: normalizing %s", job.id, job.source_audio_path)
                 await normalize_audio_to_wav(Path(job.source_audio_path), norm_wav_path)
@@ -2066,8 +2090,11 @@ async def process_single_job(
                 )
                 await normalize_audio_to_wav(base_tts_path, norm_wav_path)
 
-        # Stage 3: Run VoxCPM2 Voice Conversion with Live Ticker & Real-time ETA
-        out_name = f"voxcpm_{job.preset_voice}" if getattr(job, "preset_voice", None) else model.name
+        # Stage 3: Synthesis (local CPU persona or VoxCPM2) with live ticker
+        if is_nara:
+            out_name = f"persona_{job.preset_voice or 'voice'}"
+        else:
+            out_name = f"voxcpm_{job.preset_voice}" if getattr(job, "preset_voice", None) else model.name
         out_filename = get_output_filename(out_name)
         converted_wav_path = temp_dir / out_filename
 
@@ -2109,7 +2136,62 @@ async def process_single_job(
         # the release unconditional instead of incidental.
         await session.commit()
         try:
-            if is_voxcpm:
+            if is_nara:
+                import functools
+                from app.services.recap_engine.nara_tts_engine import (
+                    NARA_DEFAULT_VOICE,
+                    NaraTTSEngine,
+                    master_edge_fallback_wav,
+                    record_nara_job_outcome,
+                )
+
+                _nara_t0 = time.monotonic()
+                loop = asyncio.get_running_loop()
+                try:
+                    nara_eng = NaraTTSEngine(
+                        work_dir=temp_dir,
+                        rate=job.speed_preset or DEFAULT_SPEED,
+                    )
+                    await loop.run_in_executor(
+                        None,
+                        functools.partial(
+                            nara_eng.generate_channel99_voice,
+                            clean_text,
+                            job.preset_voice or NARA_DEFAULT_VOICE,
+                            output_path=converted_wav_path,
+                        ),
+                    )
+                    record_nara_job_outcome(kind="standalone", fell_back=False)
+                except Exception as nara_err:
+                    logger.warning(
+                        "Local CPU persona synthesis failed for job %s (%s); "
+                        "falling back to gender-matched Edge TTS (0 clone minutes deducted).",
+                        job.id,
+                        nara_err,
+                    )
+                    record_nara_job_outcome(kind="standalone", fell_back=True)
+                    used_fallback = True
+                    fb_edge_voice = (
+                        (p_info_meta.get("edge_voice") if p_info_meta else None)
+                        or getattr(job, "edge_voice", None)
+                        or "my-MM-ThihaNeural"
+                    )
+                    fb_mp3 = temp_dir / "nara_fallback.mp3"
+                    await generate_edge_tts(
+                        text=clean_text,
+                        out_path=fb_mp3,
+                        voice=fb_edge_voice,
+                        speed=job.speed_preset or DEFAULT_SPEED,
+                    )
+                    await asyncio.to_thread(
+                        master_edge_fallback_wav,
+                        nara_eng.ffmpeg if "nara_eng" in locals() else "",
+                        fb_mp3,
+                        converted_wav_path,
+                    )
+                finally:
+                    _vox_runtime_seconds = round(max(0.0, time.monotonic() - _nara_t0), 3)
+            elif is_voxcpm:
                 logger.info("Starting VoxCPM 2 Cloud AI synthesis for job %s", job.id)
                 import functools
                 from app.services.voxcpm_engine import VoxCPMEngine, VoxCPMQuotaExhaustedError
@@ -3087,7 +3169,20 @@ async def process_single_job(
                 )
             )
 
-        if _use_gpu_route and not used_fallback:
+        if is_nara and not used_fallback:
+            await record_cost_telemetry(
+                session,
+                job_id=str(job.id),
+                user_id=job.user_id,
+                provider="nara_cpu",
+                model_name=str(getattr(job, "preset_voice", "") or "nara_cpu"),
+                requests_count=1,
+                audio_seconds=float(duration_seconds or 0.0),
+                runtime_seconds=float(_vox_runtime_seconds),
+                usd_override=0.0,
+                cost_basis="local_cpu",
+            )
+        elif _use_gpu_route and not used_fallback:
             await record_cost_telemetry(
                 session,
                 job_id=str(job.id),

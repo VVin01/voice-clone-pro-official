@@ -70,6 +70,11 @@ STAGE_ORDER = (
     "plan",
     "tts",
     "sync",
+    "png",
+    "overlay",
+    "mux",
+    "split",
+    "upload",
     "finalize",
 )
 
@@ -82,9 +87,14 @@ PROGRESS_BANDS = {
     "context": (30, 42),
     "translate": (42, 54),
     "plan": (54, 64),
-    "tts": (64, 82),
-    "sync": (82, 95),
-    "finalize": (95, 99),
+    "tts": (64, 78),
+    "sync": (78, 86),
+    "png": (86, 89),
+    "overlay": (89, 95),
+    "mux": (95, 97),
+    "split": (96, 98),
+    "upload": (97, 99),
+    "finalize": (98, 99),
 }
 
 # ── Calibration constants (2026-11-05 measured report) ─────────────
@@ -104,13 +114,21 @@ SEGMENTS_PER_SOURCE_SECOND = 0.12
 # band brackets the realistic spread around the ~35 s/seg average.
 NARRATION_PACE = {
     "voxcpm": (20.0, 60.0),
+    "voxcpm_gpu": (2.5, 6.0),
+    "nara": (1.0, 2.8),
     "gemini": (4.0, 10.0),
     "edge": (1.5, 4.0),
 }
 # The pace floor for the RUNNING decomposition: the job's observed
 # pace may raise the estimate, never drop it below the calibrated
 # typical (measured averages from the same report).
-NARRATION_TYPICAL_PACE = {"voxcpm": 35.0, "gemini": 7.0, "edge": 2.5}
+NARRATION_TYPICAL_PACE = {
+    "voxcpm": 35.0,
+    "voxcpm_gpu": 4.0,
+    "nara": 1.6,
+    "gemini": 7.0,
+    "edge": 2.5,
+}
 
 # Per-segment video-part encode (sync stage), seconds.
 PART_ENCODE_PER_SEGMENT = (5.0, 9.0)
@@ -143,6 +161,17 @@ def engine_class(tts_engine, voice_ref_used: bool = False) -> str:
     return "voxcpm"
 
 
+def narration_pace_key(engine: str, *, narration_route: Optional[str] = None) -> str:
+    """Resolve narration pace key (preserves 'voxcpm' HF default when route unset)."""
+    e = engine_class(engine)
+    route = str(narration_route or "").strip().lower()
+    if route == "nara" and e == "voxcpm":
+        return "nara"
+    if route == "gpu" and e == "voxcpm":
+        return "voxcpm_gpu"
+    return e
+
+
 def duration_band(duration_seconds) -> str:
     """Median-bucket band for a source duration in seconds."""
     try:
@@ -169,23 +198,35 @@ def estimate_segments(duration_seconds) -> int:
     return max(1, int(round(d * SEGMENTS_PER_SOURCE_SECOND)))
 
 
-def stage_costs(engine: str, duration_seconds, segments, quality: str) -> dict:
+def stage_costs(
+    engine: str,
+    duration_seconds,
+    segments,
+    quality: str,
+    *,
+    narration_route: Optional[str] = None,
+) -> dict:
     """Calibrated (low, high) seconds per stage for one job shape.
 
     The planning stages (context/translate/plan) share one modelled
     cost — the three sequential Gemini calls scale with the unit
-    count (prompt size), split in thirds.
+    count (prompt size), split in thirds. The post-sync tail
+    subdivides evenly across png/overlay/mux/split/upload/finalize so
+    total_range() matches calibrated totals while unknown-stage
+    fallbacks never fire mid-overlay.
     """
     e = engine_class(engine)
+    pace_key = narration_pace_key(e, narration_route=narration_route)
     try:
         d = max(0.0, float(duration_seconds or 0))
     except (TypeError, ValueError):
         d = 0.0
     n = max(1, int(segments or 1))
     planning = (15.0 + 1.2 * n, 25.0 + 2.6 * n)
-    pace = NARRATION_PACE[e]
+    pace = NARRATION_PACE[pace_key]
     qf = QUALITY_FACTOR.get(str(quality or "standard").strip().lower(), 1.0)
-    final = ((20.0 + 0.22 * d) * qf, (40.0 + 0.42 * d) * qf)
+    final_lo = (20.0 + 0.22 * d) * qf
+    final_hi = (40.0 + 0.42 * d) * qf
     return {
         "download": (8.0 + 0.06 * d, 20.0 + 0.20 * d),
         "transcribe": (5.0 + 0.03 * d, 12.0 + 0.08 * d),
@@ -194,13 +235,27 @@ def stage_costs(engine: str, duration_seconds, segments, quality: str) -> dict:
         "plan": (planning[0] / 3.0, planning[1] / 3.0),
         "tts": (pace[0] * n, pace[1] * n),
         "sync": (PART_ENCODE_PER_SEGMENT[0] * n, PART_ENCODE_PER_SEGMENT[1] * n),
-        "finalize": final,
+        "png": (final_lo * 0.12, final_hi * 0.12),
+        "overlay": (final_lo * 0.55, final_hi * 0.55),
+        "mux": (final_lo * 0.18, final_hi * 0.18),
+        "split": (final_lo * 0.05, final_hi * 0.05),
+        "upload": (final_lo * 0.05, final_hi * 0.05),
+        "finalize": (final_lo * 0.05, final_hi * 0.05),
     }
 
 
-def total_range(engine: str, duration_seconds, segments, quality: str) -> tuple:
+def total_range(
+    engine: str,
+    duration_seconds,
+    segments,
+    quality: str,
+    *,
+    narration_route: Optional[str] = None,
+) -> tuple:
     """Calibrated (low, high) TOTAL seconds for a job shape."""
-    costs = stage_costs(engine, duration_seconds, segments, quality)
+    costs = stage_costs(
+        engine, duration_seconds, segments, quality, narration_route=narration_route
+    )
     return (
         sum(c[0] for c in costs.values()),
         sum(c[1] for c in costs.values()),
@@ -243,24 +298,14 @@ def remaining_range(
     observed_pace=None,
     stage_frac=None,
     total_override: Optional[tuple] = None,
+    narration_route: Optional[str] = None,
 ) -> tuple:
-    """(low, high, point) seconds remaining for a RUNNING job.
-
-    Decomposition: the current stage's remainder + the typical costs
-    of every stage still ahead. The narration (tts) stage is computed
-    from segment counters, never from a percent: segments remaining x
-    the job's own observed pace, with the pace floored at the
-    calibrated typical and the range's low edge never below the
-    calibrated fast pace (or 85% of the observed pace when the job is
-    running slower than the calibrated band — its own deceleration is
-    the truth). ``total_override`` (a trusted median-shaped total
-    range) rescales the NON-narration stage costs to that total; the
-    narration remainder always follows the segment math.
-    """
+    """(low, high, point) seconds remaining for a RUNNING job."""
     e = engine_class(engine)
+    pace_key = narration_pace_key(e, narration_route=narration_route)
     n = int(segments_total) if segments_total else estimate_segments(duration_seconds)
     n = max(1, n)
-    costs = stage_costs(e, duration_seconds, n, quality)
+    costs = stage_costs(e, duration_seconds, n, quality, narration_route=narration_route)
     if total_override is not None:
         costs = _scaled_costs(costs, float(total_override[0]), float(total_override[1]))
 
@@ -282,17 +327,12 @@ def remaining_range(
     if stage_key == "tts":
         done = int(segments_done or 0)
         left = max(0, n - done)
-        pace_low, pace_high = NARRATION_PACE[e]
-        typical = NARRATION_TYPICAL_PACE[e]
+        pace_low, pace_high = NARRATION_PACE[pace_key]
+        typical = NARRATION_TYPICAL_PACE[pace_key]
         if observed_pace and float(observed_pace) > 0:
             obs = float(observed_pace)
-            # The range follows the job's own deceleration: the low
-            # edge never promises faster than the observed pace
-            # (discounted slightly), the high edge never below it.
             eff_low = max(pace_low, obs * 0.85)
             eff_high = max(pace_high, obs)
-            # The point pace is the observed pace, floored at the
-            # calibrated typical (the spec's floor rule).
             point_pace = max(obs, typical)
         else:
             eff_low, eff_high = pace_low, pace_high
@@ -303,8 +343,6 @@ def remaining_range(
     elif stage_key == "sync":
         done_parts = int(parts_done or 0)
         left_frac = max(0.0, (n - done_parts) / n) if n else 0.0
-        # costs["sync"] is the full parts cost for this shape (already
-        # rescaled when a total_override is in play).
         sync_lo, sync_hi = costs["sync"]
         low = tail_low + sync_lo * left_frac
         high = tail_high + sync_hi * left_frac
@@ -320,7 +358,7 @@ def remaining_range(
     # Stage minimum-remainder floor: a stage with work left can never
     # honestly promise less than its fastest possible remainder.
     if stage_key == "tts" and segments_total and int(segments_done or 0) < int(segments_total):
-        low = max(low, NARRATION_PACE[e][0])
+        low = max(low, NARRATION_PACE[pace_key][0])
     if stage_key == "finalize":
         low = max(low, 15.0)
     point = max(point, MIN_RUNNING_REMAINING_SECONDS, low)

@@ -712,7 +712,8 @@ const mk = (id, tag="div") => ({{
 for (const id of [
     "adm-gpu-bal-val","adm-gpu-bal-sub","adm-gpu-today-val","adm-gpu-today-sub",
     "adm-gpu-workers-val","adm-gpu-workers-sub","adm-gpu-breaker-val","adm-gpu-breaker-sub",
-    "adm-gpu-mode-sel","adm-gpu-account-sel","adm-gpu-jobs-list","btn-adm-gpu-save"
+    "adm-gpu-mode-sel","adm-gpu-account-sel","adm-gpu-recap-full-sel","adm-gpu-recap-cap",
+    "adm-gpu-canary-ids","adm-gpu-jobs-list","btn-adm-gpu-save"
 ]) els[id] = mk(id, id.endsWith("-sel") ? "select" : "div");
 const ctx = {{
     window: {{ addEventListener(){{}} }},
@@ -737,6 +738,9 @@ vm.runInNewContext(fs.readFileSync({json.dumps(str(STATIC / "js" / "admin.js"))}
 ctx.window.renderAdminGpuStatus({json.dumps(gpu_view)});
 els["adm-gpu-mode-sel"].value = "paid";
 els["adm-gpu-account-sel"].value = "primary";
+els["adm-gpu-recap-full-sel"].value = "admin";
+els["adm-gpu-recap-cap"].value = "3600";
+els["adm-gpu-canary-ids"].value = "101, 202";
 (async () => {{
     await ctx.window.saveAdminGpuQuickSettings(els["btn-adm-gpu-save"]);
     console.log(JSON.stringify({{
@@ -753,7 +757,13 @@ els["adm-gpu-account-sel"].value = "primary";
         assert "job_r4_gpu_c" in vm_out["jobsHtml"]
         assert vm_out["posted"] == {
             "url": "/api/admin/settings",
-            "body": {"gpu_tier_mode": "paid", "gpu_active_account": "primary"},
+            "body": {
+                "gpu_tier_mode": "paid",
+                "gpu_active_account": "primary",
+                "recap_gpu_full_mode": "admin",
+                "recap_gpu_daily_cap_s": 3600,
+                "gpu_canary_user_ids": "101, 202",
+            },
         }
 
 

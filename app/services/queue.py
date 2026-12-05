@@ -75,13 +75,20 @@ def speed_preset_factor(speed_preset) -> float:
     return resolve_speed_tempo(speed_preset)
 
 
-def estimate_voice_job_seconds(text: str, speed_preset=DEFAULT_SPEED) -> float:
+def estimate_voice_job_seconds(
+    text: str, speed_preset=DEFAULT_SPEED, *, engine: str | None = None
+) -> float:
     """Estimated spoken duration (seconds) for a voice job's text,
     including the pre-check safety margin."""
     chars = len((text or "").strip())
     if chars <= 0:
         return 0.0
-    rate = MEASURED_CHARS_PER_SECOND * speed_preset_factor(speed_preset)
+    base_cps = MEASURED_CHARS_PER_SECOND
+    if str(engine or "").strip().lower() == "nara":
+        from app.services.recap_engine.nara_tts_engine import NARA_CHARS_PER_SECOND
+
+        base_cps = NARA_CHARS_PER_SECOND
+    rate = base_cps * speed_preset_factor(speed_preset)
     return chars / rate * PRE_CHECK_SAFETY_MARGIN
 
 
@@ -161,21 +168,14 @@ async def create_voice_clone_job(
     user, _ = await get_or_create_user(session, user_id)
 
     # 1. Validate model authorization & engine resolution.
-    # VoxCPM2 is the only voice-clone engine. Any engine name other than
-    # "voxcpm" is a legacy-engine request and is rejected here; bot/API
-    # layers already give a user-facing legacy-removed message, and
-    # default voxcpm callers are mapped to VoxCPM2 below.
-    if engine not in ("voxcpm", "", None):
+    # VoxCPM2 and local-CPU curated personas ("nara" resolved server-side)
+    # are the supported Voice Clone engines. Any other engine name is rejected.
+    if engine not in ("voxcpm", "nara", "", None):
         return None, "LEGACY_MODEL_ENGINE_REMOVED"
     model = None
     if model_id is not None:
         model = await get_authorized_model(session, user_id, model_id)
     if model is not None and model.pth_path != "voxcpm":
-        # A granted custom model the production engine cannot run
-        # (legacy grant from before assign started refusing these —
-        # hunt V1): the job falls back to the cloud voice below. The
-        # behaviour is unchanged for those rows, but the remap is no
-        # longer SILENT — it is logged with the model and user ids.
         logger.warning(
             "Custom voice model %s (slug=%s, pth_path=%r) is not runnable by the "
             "production engine; voice job for user %s falls back to the cloud voice",
@@ -188,10 +188,46 @@ async def create_voice_clone_job(
         if vox_m:
             model = vox_m
             model_id = vox_m.id
-    actual_engine = "voxcpm"
+
+    is_admin = settings.is_admin(user_id)
+    is_vip_only = bool(user.account_category == AccountCategory.PURCHASED.value)
+    is_paid_tier = bool(is_admin or is_vip_only)
+
+    from app.services.curated_voices import get_curated_voice
+    from app.services.recap_engine.nara_tts_engine import (
+        get_nara_base_url,
+        is_nara_breaker_open,
+        is_nara_enabled_for_user,
+        is_nara_voice_enabled,
+        nara_tier_restructure_active,
+    )
+
+    p_info = get_curated_voice(preset_voice) if preset_voice else None
+    is_nara_slot = bool(p_info and p_info.get("engine") == "nara")
+
+    if nara_tier_restructure_active() and not is_paid_tier:
+        if source_audio_path:
+            return None, "VIP_OWN_VOICE_ONLY"
+        if preset_voice and not (
+            is_nara_slot
+            and is_nara_enabled_for_user(user_id, is_vip=is_vip_only, is_admin=is_admin)
+            and is_nara_voice_enabled(preset_voice)
+        ):
+            return None, "VIP_PERSONA_ONLY"
+
+    if is_nara_slot:
+        if (
+            not is_nara_enabled_for_user(user_id, is_vip=is_vip_only, is_admin=is_admin)
+            or not is_nara_voice_enabled(preset_voice)
+        ):
+            return None, "NARA_VOICE_DISABLED"
+        if is_nara_breaker_open() or not get_nara_base_url():
+            return None, "NARA_UNAVAILABLE"
+        actual_engine = "nara"
+    else:
+        actual_engine = "voxcpm"
 
     # 2. Check concurrency and daily job limits (admins exempt)
-    is_admin = settings.is_admin(user_id)
     if not is_admin:
         # Serialize per-user job creation (hunt #7): both limit checks
         # below are count-then-insert, so two simultaneous submits
@@ -371,7 +407,16 @@ async def create_voice_clone_job(
             return None, "INSUFFICIENT_BALANCE"
 
         if valid_text:
-            estimated_seconds = max(1, int(math.ceil(estimate_voice_job_seconds(valid_text, speed_preset))))
+            estimated_seconds = max(
+                1,
+                int(
+                    math.ceil(
+                        estimate_voice_job_seconds(
+                            valid_text, speed_preset, engine=actual_engine
+                        )
+                    )
+                ),
+            )
             if estimated_seconds > balance.clone_spendable_seconds:
                 logger.info(
                     "Voice job pre-check rejected for user %s: ~%ss estimated vs %ss clone-spendable",
@@ -383,52 +428,53 @@ async def create_voice_clone_job(
 
     if not edge_voice:
         if preset_voice:
-            from app.services.curated_voices import get_curated_voice
-            p_info = get_curated_voice(preset_voice)
+            p_info = p_info or get_curated_voice(preset_voice)
             if p_info:
                 edge_voice = p_info.get("edge_voice") or ("my-MM-NilarNeural" if p_info.get("gender") == "female" else "my-MM-ThihaNeural")
         if not edge_voice:
             edge_voice = "my-MM-NilarNeural" if gender_preset in ("m2f", "f2f") else "my-MM-ThihaNeural"
 
-    is_paid_tier = bool(
-        is_admin or user.account_category == AccountCategory.PURCHASED.value
-    )
     est_audio_float = float(
-        estimated_seconds or estimate_voice_job_seconds(valid_text or "", speed_preset)
+        estimated_seconds or estimate_voice_job_seconds(valid_text or "", speed_preset, engine=actual_engine)
     )
     from app.services.voice_chunking import is_clone_session_slices_enabled
 
-    est_units, _gate_s, needed_gpu_s = _hf_ledger.estimate_voxcpm_units_and_budget(
-        kind="clone",
-        text=valid_text or text or "",
-    )
-    if is_clone_session_slices_enabled():
-        admission = _hf_ledger.evaluate_voxcpm_admission(
-            kind="clone",
-            is_paid=is_paid_tier,
-            units=est_units,
-            est_audio_seconds=est_audio_float,
-            gate_s=_gate_s,
-            needed_gpu_s=needed_gpu_s,
-        )
+    if actual_engine == "nara":
+        admission = None
+        est_units = 0
+        needed_gpu_s = 0.0
     else:
-        admission = _hf_ledger.evaluate_voxcpm_admission(
+        est_units, _gate_s, needed_gpu_s = _hf_ledger.estimate_voxcpm_units_and_budget(
             kind="clone",
-            is_paid=is_paid_tier,
-            units=est_units,
-            est_audio_seconds=est_audio_float,
+            text=valid_text or text or "",
         )
-    if not admission.admitted and not is_paid_tier:
-        # Part 6 (#3): Free submit when pool cannot finish -> 0 deducted, no failed Job row!
-        logger.info(
-            "Free voice clone job rejected at pre-job gate for user %s (reason=%s, band=%s, needed=%.1fs, avail=%.1fs)",
-            user_id,
-            admission.reason,
-            admission.band,
-            admission.needed_gpu_s,
-            admission.available_gpu_s,
-        )
-        return None, "VOXCPM_POOL_EXHAUSTED"
+        if is_clone_session_slices_enabled():
+            admission = _hf_ledger.evaluate_voxcpm_admission(
+                kind="clone",
+                is_paid=is_paid_tier,
+                units=est_units,
+                est_audio_seconds=est_audio_float,
+                gate_s=_gate_s,
+                needed_gpu_s=needed_gpu_s,
+            )
+        else:
+            admission = _hf_ledger.evaluate_voxcpm_admission(
+                kind="clone",
+                is_paid=is_paid_tier,
+                units=est_units,
+                est_audio_seconds=est_audio_float,
+            )
+        if not admission.admitted and not is_paid_tier:
+            # Part 6 (#3): Free submit when pool cannot finish -> 0 deducted, no failed Job row!
+            logger.info(
+                "Free voice clone job rejected at pre-job gate for user %s (reason=%s, band=%s, needed=%.1fs, avail=%.1fs)",
+                user_id,
+                admission.reason,
+                admission.band,
+                admission.needed_gpu_s,
+                admission.available_gpu_s,
+            )
+            return None, "VOXCPM_POOL_EXHAUSTED"
 
     job_id = str(uuid.uuid4())
     try:
@@ -448,8 +494,9 @@ async def create_voice_clone_job(
 
     # Round 4 (§5.2): GPU-eligible paid users skip the HF submit-time park block so
     # a GPU job is never parked in WAITING_CHOICE by an HF ledger it will not use.
+    # Local CPU Nara jobs NEVER route to RunPod GPU or HF and NEVER park.
     _submit_gpu_eligible = False
-    if is_paid_tier and _gpu_mod.gpu_tier_enabled():
+    if actual_engine != "nara" and is_paid_tier and _gpu_mod.gpu_tier_enabled():
         _submit_proj_usd = _gpu_mod.projected_job_cost_usd(len(valid_text or text or ""))
         _submit_gpu_eligible = bool(
             _gpu_mod.gpu_route_for_user(
@@ -462,7 +509,7 @@ async def create_voice_clone_job(
 
     initial_status = JobStatus.QUEUED.value
     initial_choice_state: str | None = None
-    if not admission.admitted and is_paid_tier and not _submit_gpu_eligible:
+    if actual_engine != "nara" and admission is not None and not admission.admitted and is_paid_tier and not _submit_gpu_eligible:
         # Part 6 (#3) & Part 7: Paid submit when pool cannot finish -> park immediately
         # in WAITING_CHOICE (reservation held, 0 settled, live refill ETA).
         initial_status = JobStatus.WAITING_CHOICE.value
@@ -534,8 +581,17 @@ def _recap_uses_voxcpm(job: Job) -> tuple[bool, bool, dict]:
         return False, True, parsed
     cfg = parsed.get("cfg") if isinstance(parsed.get("cfg"), dict) else {}
     tts_eng = str(parsed.get("tts_engine") or cfg.get("tts_engine") or "").strip().lower()
-    if tts_eng in ("gemini", "edge", "edge_tts", "none", "subtitle_only", "no_voice"):
+    if tts_eng in ("nara", "gemini", "edge", "edge_tts", "none", "subtitle_only", "no_voice"):
         return False, False, parsed
+    voice_slug_cand = str(getattr(job, "preset_voice", "") or parsed.get("voice_slug") or cfg.get("voice_slug") or "").strip().lower()
+    if voice_slug_cand:
+        try:
+            from app.services.curated_voices import get_curated_voice
+            _pv_meta = get_curated_voice(voice_slug_cand)
+            if _pv_meta and _pv_meta.get("engine") == "nara" and not getattr(job, "recap_ref_audio_path", None):
+                return False, False, parsed
+        except Exception:
+            pass
     if tts_eng == "voxcpm":
         return True, False, parsed
     voice_str = str(parsed.get("voice") or cfg.get("voice") or "").strip().lower()
@@ -549,12 +605,16 @@ def is_job_voxcpm_bound(job: Job) -> bool:
     if _is_recap_row(job):
         uses_vox, script_ready, _ = _recap_uses_voxcpm(job)
         return bool(uses_vox and not script_ready)
+    if str(getattr(job, "engine", "") or "").lower() == "nara":
+        return False
     return bool(job.engine == "voxcpm" or job.job_type == JobType.VOICE_CLONE.value)
 
 
 def is_job_gpu_routed(job: Job) -> bool:
     """True when `job` is actively assigned to the RunPod GPU route (`route='gpu'`)
     and `gpu_tier_mode` is not `off` (§5.1 / §5.2)."""
+    if str(getattr(job, "engine", "") or "").lower() == "nara":
+        return False
     if not _gpu_mod.gpu_tier_enabled():
         return False
     if _is_recap_row(job):

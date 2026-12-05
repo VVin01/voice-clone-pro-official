@@ -1281,6 +1281,7 @@ const RECAP_STAGE_KEY_TO_STEP = {
     mux: 4,
     finalize: 4,
     split: 4,
+    upload: 4,
 };
 function resolveRecapStageIndex(job) {
     if (!job) return 0;
@@ -2679,6 +2680,9 @@ function applyAccountPrefs(prefs) {
     if (typeof window.resyncRecapControlsAfterPrefs === "function") {
         try { window.resyncRecapControlsAfterPrefs(); } catch (e) {}
     }
+    if (typeof applyPersonaTierDefaultsAndGates === "function" && state.user) {
+        try { applyPersonaTierDefaultsAndGates(state.user); } catch (e) {}
+    }
     // Batch BB-8: seed the saved-snapshot from what was just applied
     // (after the control resync, so DOM-derived fields match state),
     // so the first delegated save attempt after launch — typically a
@@ -3947,6 +3951,7 @@ async function loadUserProfile() {
         refreshLogoUi();
         refreshRecapQualityLock();
         refreshRecapEngineLock();
+        applyPersonaTierDefaultsAndGates(data);
         paintTtsTodaySurfaces(data);
         if (document.body) { document.body.removeAttribute("data-profile-loading"); document.body.classList.remove("profile-loading"); }
         // Batch BW: repaint the TTS counter now the per-user limit is
@@ -4089,7 +4094,10 @@ function formatPersonaOptionLabel(v) {
     const suffix = g === "female"
         ? ` (${t("persona_gender_female")})`
         : (g === "male" ? ` (${t("persona_gender_male")})` : "");
-    return `${shortNm}${suffix}`;
+    const vipTag = (v && v.tier_required === "paid" && !(state.user && (state.user.is_vip || state.user.is_admin)))
+        ? " · 👑 VIP"
+        : "";
+    return `${shortNm}${suffix}${vipTag}`;
 }
 
 function renderCuratedVoices() {
@@ -4126,9 +4134,10 @@ function renderCuratedVoices() {
             voiceSel.dataset.vcpWired = "1";
             voiceSel.addEventListener("change", () => {
                 haptic("selection");
-                state.selectedPersona = voiceSel.value || "komin";
+                state.selectedPersona = voiceSel.value || getDefaultPersonaSlug();
                 updateSelectedVoiceSummary();
                 setPersonaPickerOpen(false);
+                updateVoiceTabTierGate();
                 if (typeof saveAccountPrefsSoon === "function") saveAccountPrefsSoon();
             });
         }
@@ -4136,29 +4145,117 @@ function renderCuratedVoices() {
 
     const recapSel = document.getElementById("recap-persona-select");
     if (recapSel && voices.length) {
-        const byId = new Map(voices.map(v => [v.id, v]));
-        if (recapSel.options.length) {
-            Array.from(recapSel.options).forEach(opt => {
-                const v = byId.get(opt.value);
-                if (v) opt.textContent = formatPersonaOptionLabel(v);
-            });
-        } else {
-            voices.forEach(v => {
-                const opt = document.createElement("option");
-                opt.value = v.id;
-                opt.textContent = formatPersonaOptionLabel(v);
-                recapSel.appendChild(opt);
-            });
-        }
-        const chosenRecap = state.recapVoice || "komin";
+        recapSel.innerHTML = "";
+        voices.forEach(v => {
+            const opt = document.createElement("option");
+            opt.value = v.id;
+            opt.textContent = formatPersonaOptionLabel(v);
+            recapSel.appendChild(opt);
+        });
+        const chosenRecap = state.recapVoice || getDefaultPersonaSlug();
         if (Array.from(recapSel.options).some(o => o.value === chosenRecap)) {
             recapSel.value = chosenRecap;
+        } else if (recapSel.options.length) {
+            state.recapVoice = recapSel.options[0].value;
+            recapSel.value = state.recapVoice;
         }
         if (typeof resyncRecapPersonaSelect === "function") resyncRecapPersonaSelect();
         else if (typeof refreshRecapStep4Choices === "function") refreshRecapStep4Choices();
     }
 
     updateSelectedVoiceSummary();
+    if (typeof updateVoiceTabTierGate === "function") updateVoiceTabTierGate();
+    if (typeof updateRecapPersonaVipGate === "function") updateRecapPersonaVipGate();
+}
+
+function isFreePersonaSlug(slug) {
+    const v = (state.curatedVoices || []).find(x => x.id === slug);
+    if (v && v.tier_required) return v.tier_required === "free";
+    return ["kobanyar", "htetmyat", "shoon", "thazin"].includes(slug);
+}
+
+function getDefaultPersonaSlug(u = state.user) {
+    if (u && !u.is_vip && !u.is_admin && u.free_default_persona) {
+        return u.free_default_persona;
+    }
+    return "komin";
+}
+
+function isPersonaTierGateActive(u = state.user) {
+    if (!u || u.is_vip || u.is_admin) return false;
+    return !!u.persona_tier_gate_enabled;
+}
+
+function _applyTierButtonLock(btn, blocked) {
+    if (!btn) return;
+    if (blocked) {
+        btn.disabled = true;
+        btn.dataset.tierGateLocked = "1";
+    } else if (btn.dataset.tierGateLocked === "1") {
+        btn.disabled = false;
+        btn.dataset.tierGateLocked = "";
+    }
+}
+
+function updateVoiceTabTierGate() {
+    const gated = isPersonaTierGateActive();
+    const ownHint = document.getElementById("voice-own-vip-hint");
+    const personaHint = document.getElementById("voice-persona-vip-hint");
+    const btnGen = document.getElementById("btn-generate-voice");
+    const isCustom = state.voxcpmSubMode === "custom";
+    const ownBlocked = gated && isCustom;
+    const personaBlocked = gated && !isCustom && !isFreePersonaSlug(state.selectedPersona);
+    if (ownHint) ownHint.classList.toggle("hidden", !ownBlocked);
+    if (personaHint) personaHint.classList.toggle("hidden", !personaBlocked);
+    _applyTierButtonLock(btnGen, ownBlocked || personaBlocked);
+}
+
+function updateRecapPersonaVipGate() {
+    const gated = isPersonaTierGateActive();
+    const eng = state.recapTtsEngine || "voxcpm";
+    const ownHint = document.getElementById("recap-own-voice-vip-hint");
+    const personaHint = document.getElementById("recap-persona-vip-hint");
+    const btnStart = document.getElementById("btn-start-recap");
+    const ownBlocked = gated && eng === "voxcpm" && !!state.recapOwnVoiceSelected;
+    const personaBlocked = gated && eng === "voxcpm" && !state.recapOwnVoiceSelected && !isFreePersonaSlug(state.recapVoice);
+    if (ownHint) ownHint.classList.toggle("hidden", !ownBlocked);
+    if (personaHint) personaHint.classList.toggle("hidden", !personaBlocked);
+    _applyTierButtonLock(btnStart, ownBlocked || personaBlocked);
+}
+
+function applyPersonaTierDefaultsAndGates(u) {
+    if (!u || typeof u !== "object") return;
+    if (!u.is_vip && !u.is_admin) {
+        const freeDef = u.free_default_persona || "kobanyar";
+        const curList = state.curatedVoices || [];
+        const freeInCatalog = freeDef && (
+            !curList.length || curList.some(v => v.id === freeDef)
+        );
+        if (freeInCatalog) {
+            if (!state.selectedPersona || state.selectedPersona === "komin" || (u.persona_tier_gate_enabled && !isFreePersonaSlug(state.selectedPersona))) {
+                state.selectedPersona = freeDef;
+            }
+            if (!state.recapVoice || state.recapVoice === "komin" || (u.persona_tier_gate_enabled && !isFreePersonaSlug(state.recapVoice))) {
+                state.recapVoice = freeDef;
+            }
+        }
+        if (u.persona_tier_gate_enabled) {
+            if (!state._userPickedVoiceSubMode && state.voxcpmSubMode === "custom" && typeof switchVoxCPMSubMode === "function") {
+                switchVoxCPMSubMode("curated", { auto: true });
+            }
+            if (state.recapOwnVoiceSelected && typeof deselectRecapOwnVoice === "function") {
+                deselectRecapOwnVoice();
+            }
+        }
+    }
+    if (typeof renderCuratedVoices === "function") {
+        try { renderCuratedVoices(); } catch (e) {}
+    }
+    if (typeof resyncRecapPersonaSelect === "function") {
+        try { resyncRecapPersonaSelect(); } catch (e) {}
+    }
+    updateVoiceTabTierGate();
+    updateRecapPersonaVipGate();
 }
 
 // ── Compact Voice UX: selected-voice summary chip + collapsible picker ────
@@ -4609,6 +4706,9 @@ window.deleteSavedCustomVoice = function() {
 
 // ── Voice Studio Controls & Sub-Modes ──────────────────────────────────────
 function switchVoxCPMSubMode(mode) {
+    const opts = arguments.length > 1 ? arguments[1] : null;
+    const isAuto = !!(opts && opts.auto);
+    if (!isAuto) state._userPickedVoiceSubMode = true;
     haptic("selection");
     state.voxcpmSubMode = mode;
     const btnCurated = document.getElementById("btn-submode-curated");
@@ -4647,6 +4747,7 @@ function switchVoxCPMSubMode(mode) {
         if (pickerCard) pickerCard.classList.add("hidden");
         if (selectedRow) selectedRow.classList.add("hidden");
     }
+    if (typeof updateVoiceTabTierGate === "function") updateVoiceTabTierGate();
 }
 
 function toggleResultAudioPlay() {
@@ -5313,6 +5414,7 @@ function paintCachedUserHeader(data) {
     refreshLogoUi();
     refreshRecapQualityLock();
     refreshRecapEngineLock();
+    if (typeof applyPersonaTierDefaultsAndGates === "function") applyPersonaTierDefaultsAndGates(data);
     paintTtsTodaySurfaces(data);
     if (document.body) { document.body.removeAttribute("data-profile-loading"); document.body.classList.remove("profile-loading"); }
 }
@@ -5462,6 +5564,7 @@ function syncRecapEngineAreas() {
     if (ow) ow.classList.toggle("hidden", eng !== "voxcpm" || !ownActive);
     const personaRow = document.getElementById("recap-persona-select-row");
     if (personaRow) personaRow.classList.toggle("hidden", eng !== "voxcpm" || ownActive);
+    if (typeof updateRecapPersonaVipGate === "function") updateRecapPersonaVipGate();
 }
 function switchRecapCloneMode(mode) {
     haptic("selection");
@@ -6512,6 +6615,7 @@ function syncRecapStepsWithSource(ready) {
 
 function _cleanStep4VoiceName(raw) {
     let s = String(raw || "").trim();
+    s = s.replace(/\s*[·•]?\s*👑\s*VIP\b/gi, "").trim();
     if (typeof stripPanelEmoji === "function") s = stripPanelEmoji(s);
     // Drop trailing parenthetical descriptor or English/gender tag (e.g. "(Ko Min)", "(ကျား)", "(Male)")
     s = s.replace(/\s*[\(（][^\)）]*[\)）]\s*/g, " ").replace(/\s{2,}/g, " ").trim();
@@ -10088,12 +10192,13 @@ function setupRecapVisualEditor() {
     const voiceCards = document.querySelectorAll("#recap-top-voices .voice-card, #recap-all-voices-grid .voice-card");
     const recapPersonaSel = document.getElementById("recap-persona-select");
     function resyncRecapPersonaSelect() {
-        const chosen = state.recapVoice || "komin";
+        const chosen = state.recapVoice || getDefaultPersonaSlug();
         if (recapPersonaSel) {
             const has = Array.from(recapPersonaSel.options).some(o => o.value === chosen);
             if (has) recapPersonaSel.value = chosen;
         }
         voiceCards.forEach(c => c.classList.toggle("active", c.getAttribute("data-voice") === chosen));
+        if (typeof updateRecapPersonaVipGate === "function") updateRecapPersonaVipGate();
         if (typeof refreshRecapStep4Choices === "function") refreshRecapStep4Choices();
     }
     window.resyncRecapPersonaSelect = resyncRecapPersonaSelect;
@@ -10922,6 +11027,9 @@ function renderRecapFormProgress(job) {
             const stepBits = [];
             if (resolvedStage >= 1) {
                 stepBits.push(`${t("recap_step_label")} ${resolvedStage}/${stageTotal}`);
+            }
+            if (job.status === "RUNNING" && job.progress_sub && /^\d+\/\d+$/.test(String(job.progress_sub).trim())) {
+                stepBits.push(String(job.progress_sub).trim());
             }
             if (typeof job.queue_position === "number" && job.queue_position > 0) {
                 stepBits.push(tf("recap_queue_ahead", { count: job.queue_position }));

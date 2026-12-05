@@ -741,6 +741,7 @@ def run_recap_pipeline(
     # Step 2: RENDER (Edge TTS or VoxCPM 2 + Smart Sync Video)
     tts_lbl = {
         "voxcpm": "VoxCPM 2 Cloud Voice",
+        "nara": "Studio TTS Voice",
         "gemini": "Gemini TTS",
         "none": "Subtitle Only (No Voice)",
         "subtitle_only": "Subtitle Only (No Voice)",

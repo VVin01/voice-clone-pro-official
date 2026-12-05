@@ -65,9 +65,9 @@ def test_plan_categories_are_three_and_per_unit_falls():
 
 
 def test_curated_count_stays_twelve_and_all_human():
-    assert len(CURATED_VOICES) == 12
-    assert len(list_curated_voices("my")) == 12
-    assert len(list_curated_voices("en")) == 12
+    assert len(CURATED_VOICES) == 16
+    assert len(list_curated_voices("my")) == 16
+    assert len(list_curated_voices("en")) == 16
     banned = ("သရဲ", "Spooky", "Anime", "👻", "ghost", "cartoon")
     for vid, v in CURATED_VOICES.items():
         shown = " ".join(
