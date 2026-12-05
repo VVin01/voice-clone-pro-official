@@ -6430,6 +6430,261 @@ html[data-theme] body #income-detail-sheet .live-job-row {
   }
 }
 
+/* ── GATE 3 FOLLOW-UP (2026-12-05): ITEMS A, B, C & ITEM 3 (STEP 4 + APP-WIDE MY WORD-BREAK AUDIT) ── */
+.vcp-glyph-check,
+.vcp-glyph-x,
+.vcp-glyph-warn {
+  vertical-align: -0.15em;
+}
+#adm-analytics-body .vcp-glyph-svg,
+#adm-detail-jobs .vcp-glyph-svg,
+#adm-gpu-workers-sub .vcp-glyph-svg,
+#adm-fg-batches-sub .vcp-glyph-svg,
+#adm-fg-floor-sub .vcp-glyph-svg {
+  width: 12px;
+  height: 12px;
+  margin-right: 1px;
+}
+
+/* Item 3 follow-up: Step 4 choice key labels never break mid-syllable on desktop/phone or dark/light */
+html[lang="my"] .recap-choice-label,
+html[lang="my"][data-theme] body #tab-recap #recap-step-4 #recap-step4-choices .recap-choice-label {
+  white-space: nowrap !important;
+  word-break: keep-all !important;
+  overflow-wrap: normal !important;
+  flex: 0 0 auto !important;
+}
+html[lang="my"] .recap-step4-choice-title,
+html[lang="my"] .recap-step4-choice-voice,
+html[lang="my"] .recap-step4-choice-ratio,
+html[lang="my"][data-theme] body #tab-recap #recap-step-4 #recap-step4-choices .recap-step4-choice-title,
+html[lang="my"][data-theme] body #tab-recap #recap-step-4 #recap-step4-choices .recap-step4-choice-voice,
+html[lang="my"][data-theme] body #tab-recap #recap-step-4 #recap-step4-choices .recap-step4-choice-ratio {
+  white-space: nowrap !important;
+  word-break: keep-all !important;
+  overflow: hidden !important;
+  text-overflow: ellipsis !important;
+  min-width: 0 !important;
+}
+
+/* Item 3 audit: Keep Burmese words intact across Recap Steps 1-4 & app-wide labels/hints/accordions */
+html[lang="my"] .recap-steps-nav-name,
+html[lang="my"] .source-tab-btn,
+html[lang="my"] .drop-text,
+html[lang="my"] .drop-desktop-hint,
+html[lang="my"] .recap-free-terms,
+html[lang="my"] .recap-info-title,
+html[lang="my"] .mini-tag,
+html[lang="my"] .recap-url-error-title,
+html[lang="my"] .recap-url-error-body,
+html[lang="my"] .recap-overlimit-notice,
+html[lang="my"] .recap-rights-note,
+html[lang="my"] .preview-empty-title,
+html[lang="my"] .preview-empty-desc,
+html[lang="my"] .canvas-source-label,
+html[lang="my"] .hint-tag,
+html[lang="my"] .canvas-no-thumb-text,
+html[lang="my"] .canvas-preview-loading-text,
+html[lang="my"] .seek-title,
+html[lang="my"] .recap-detail-group-title,
+html[lang="my"] .recap-fine-title,
+html[lang="my"] .recap-step2-summary,
+html[lang="my"] .style-lbl,
+html[lang="my"] .spec-lbl,
+html[lang="my"] .slider-header,
+html[lang="my"] .script-review-hint,
+html[lang="my"] .script-review-main-text,
+html[lang="my"] .recap-demand-hint,
+html[lang="my"] .seg-title,
+html[lang="my"] .v-name,
+html[lang="my"] .v-desc,
+html[lang="my"] .ref-desc,
+html[lang="my"] .pill-main,
+html[lang="my"] .recap-output-caption,
+html[lang="my"] .recap-output-caption-card,
+html[lang="my"] .recap-format-fact-label,
+html[lang="my"] .recap-step4-quote-label,
+html[lang="my"] .recap-step4-quote-unit,
+html[lang="my"] .vcp-quote-balance-math,
+html[lang="my"] .vcp-quote-voice-settle-note,
+html[lang="my"] .vcp-quote-credit-only-note,
+html[lang="my"] .recap-step4-quote-breakdown,
+html[lang="my"] .recap-step4-eta,
+html[lang="my"] .vcp-quality-surcharge-tag,
+html[lang="my"] .vcp-insuf-min-title,
+html[lang="my"] .vcp-insuf-min-desc,
+html[lang="my"] .script-hint,
+html[lang="my"] .result-title,
+html[lang="my"] .vcp-refund-badge,
+html[lang="my"] #tab-recap .pill-btn,
+html[lang="my"] #tab-recap .card-label,
+html[lang="my"] #tab-recap .dd-acc-title,
+html[lang="my"] #tab-recap .t-lbl,
+html[lang="my"] #tab-recap .ratio-name,
+html[lang="my"] #tab-recap .ratio-sub,
+html[lang="my"] #tab-recap .ratio-dims,
+html[lang="my"] #tab-recap summary,
+html[lang="my"] .card-label,
+html[lang="my"] .step-title,
+html[lang="my"] .dd-acc-title,
+html[lang="my"] .t-lbl,
+html[lang="my"] .ctrl-title,
+html[lang="my"] .persona-category,
+html[lang="my"] .persona-desc,
+html[lang="my"] .seg-desc,
+html[lang="my"] .plan-name,
+html[lang="my"] .plan-desc,
+html[lang="my"] .plan-sub,
+html[lang="my"] .vcp-hero-title,
+html[lang="my"] .vcp-hero-tagline,
+html[lang="my"] .home-greeting-text,
+html[lang="my"] .vcp-bal-head,
+html[lang="my"] .vcp-bal-lbl,
+html[lang="my"] .vcp-bal-val,
+html[lang="my"] .vcp-bal-ref-note,
+html[lang="my"] .home-tile-name,
+html[lang="my"] .home-tile-hint,
+html[lang="my"] .home-tut-name,
+html[lang="my"] .home-tut-desc,
+html[lang="my"] .home-help-entry-title,
+html[lang="my"] .home-help-entry-desc,
+html[lang="my"] .vcp-card__title,
+html[lang="my"] .vcp-card__subtitle,
+html[lang="my"] .vcp-section-hint,
+html[lang="my"] .buy-terms-list li,
+html[lang="my"] .vcp-tx-row > div,
+html[lang="my"] .adm-ov-tile-lbl,
+html[lang="my"] .adm-ov-tile-sub,
+html[lang="my"] .adm-triage-title,
+html[lang="my"] .adm-triage-sub,
+html[lang="my"] .adm-acc-title,
+html[lang="my"] .adm-set-head .input-label,
+html[lang="my"] .adm-set-hint,
+html[lang="my"] .adm-users-row-lbl,
+html[lang="my"] .adm-audit-detail,
+html[lang="my"] .adm-gpu-tile-lbl,
+html[lang="my"] .adm-gpu-tile-sub,
+html[lang="my"] .adm-gpu-subhead,
+html[lang="my"] .stat-lbl,
+html[lang="my"] .stat-label,
+html[lang="my"] .adm-stat-cue,
+html[lang="my"] .hub-row-title,
+html[lang="my"] .hub-row-meta,
+html[lang="my"] .hub-meta-voice,
+html[lang="my"] .history-item-body,
+html[lang="my"] .history-error-snippet,
+html[lang="my"] .live-job-row-title,
+html[lang="my"] .live-job-row-meta,
+html[lang="my"] .queue-item-body,
+html[lang="my"] .queue-item-error,
+html[lang="my"] .toast-msg,
+html[lang="my"] .submit-confirm-card p,
+html[lang="my"] .submit-confirm-hint,
+html[lang="my"] .floating-alert-title,
+html[lang="my"] .floating-alert-desc {
+  word-break: keep-all !important;
+  overflow-wrap: break-word !important;
+  line-break: strict;
+}
+
+/* Item B: Home balance card "အကန့်အသတ်မရှိ" & neighbouring period badges (strictly Burmese; English untouched) */
+html[lang="my"][data-theme] body #tab-home #home-free-card,
+html[lang="my"][data-theme] body #tab-home .vcp-balance-trio {
+  gap: 6px !important;
+}
+html[lang="my"][data-theme] body #tab-home .vcp-bal-tile,
+html[lang="my"][data-theme] body #tab-home #home-free-card .vcp-bal-tile {
+  padding: 9px 4px 11px !important;
+  min-width: 0 !important;
+}
+html[lang="my"][data-theme] body #tab-home .vcp-bal-period,
+html[lang="my"][data-theme] body #tab-home .vcp-bal-tile .vcp-bal-period,
+html[lang="my"][data-theme] body #tab-home .home-free-period-badge {
+  font-size: clamp(8.5px, 2.5vw, 10px) !important;
+  padding: 3px 4px 5px !important;
+  line-height: 1.55 !important;
+  letter-spacing: -0.01em !important;
+  white-space: normal !important;
+  word-break: keep-all !important;
+  overflow-wrap: normal !important;
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+html[lang="my"][data-theme] body #tab-home .vcp-bal-period[data-vcp-unlimited="1"],
+html[lang="my"][data-theme] body #tab-home .home-free-period-badge[data-vcp-unlimited="1"] {
+  white-space: nowrap !important;
+  word-break: keep-all !important;
+  overflow-wrap: normal !important;
+}
+
+/* Item C: Speed pill active suffix & narrow widths (390px, 384px, 360px) across Voice, TTS & Recap */
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg,
+html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg {
+  white-space: nowrap !important;
+  word-break: keep-all !important;
+}
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active,
+html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active .seg-full,
+html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active .seg-full {
+  white-space: nowrap !important;
+  word-break: keep-all !important;
+  overflow: visible !important;
+  text-overflow: clip !important;
+}
+@media (max-width: 405px) {
+  html[lang="my"][data-theme] body #tab-voice #speed-selector.speed-capsule,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker.speed-capsule {
+    padding: 4px !important;
+    gap: 1px !important;
+  }
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg {
+    font-size: 10.5px !important;
+    padding: 7px 1px 10px !important;
+    min-height: 44px !important;
+    white-space: nowrap !important;
+  }
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active {
+    flex: 1 0 auto !important;
+    min-width: max-content !important;
+    font-size: 11px !important;
+    padding: 7px 8px 10px !important;
+    min-height: 44px !important;
+    white-space: nowrap !important;
+  }
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active .seg-full,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active .seg-full {
+    font-size: 11px !important;
+    white-space: nowrap !important;
+  }
+  html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg {
+    font-size: 11.5px !important;
+    white-space: nowrap !important;
+  }
+}
+@media (max-width: 368px) {
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg {
+    font-size: 10px !important;
+    padding: 6px 1px 9px !important;
+  }
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active {
+    font-size: 10.5px !important;
+    padding: 6px 7px 9px !important;
+    white-space: nowrap !important;
+  }
+  html[lang="my"][data-theme] body #tab-voice #speed-selector .speed-seg.active .seg-full,
+  html[lang="my"][data-theme] body #tab-tts #tts-speed-picker .speed-seg.active .seg-full {
+    font-size: 10.5px !important;
+    white-space: nowrap !important;
+  }
+}
+
+
 
 
 

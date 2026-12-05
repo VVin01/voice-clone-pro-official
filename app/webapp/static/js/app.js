@@ -12362,23 +12362,31 @@ function paintHomeTilePeriods(data, quota) {
             ? Math.round(u.tts_daily_limit_seconds / 60)
             : (isVip ? 60 : 15));
 
+    const _markUnl = (el, on) => {
+        if (!el || typeof el.setAttribute !== "function") return;
+        if (on) el.setAttribute("data-vcp-unlimited", "1");
+        else if (typeof el.removeAttribute === "function") el.removeAttribute("data-vcp-unlimited");
+    };
     const ttsPeriod = document.querySelector('#home-free-card [data-i18n="home_free_tts_period"]');
     if (ttsPeriod) {
         ttsPeriod.textContent = isUnlimited
             ? t("home_tile_period_unlimited")
             : tf("home_tile_tts_period_cap", { min: dailyCapMin });
+        _markUnl(ttsPeriod, isUnlimited);
     }
     const voicePeriod = document.querySelector('#home-free-card [data-i18n="home_free_voice_period"]');
     if (voicePeriod) {
         voicePeriod.textContent = isAdmin
             ? t("home_tile_period_unlimited")
             : (isVip ? t("home_tile_voice_period_paid") : t("home_free_voice_period"));
+        _markUnl(voicePeriod, isAdmin);
     }
     const recapPeriod = document.querySelector('#home-free-card [data-i18n="home_free_recap_period"]');
     if (recapPeriod) {
         recapPeriod.textContent = isAdmin
             ? t("home_tile_period_unlimited")
             : (isVip ? t("home_tile_recap_period_paid") : t("home_free_recap_period"));
+        _markUnl(recapPeriod, isAdmin);
     }
 }
 

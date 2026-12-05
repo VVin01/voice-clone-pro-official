@@ -15,6 +15,14 @@ let admLoadedSections = {};
 
 const _admIsMy = () => (typeof currentLang === "string" ? currentLang !== "en" : (localStorage.getItem("studio_lang") || localStorage.getItem("vcp_lang") || "my") !== "en");
 const _admL = (my, en) => (_admIsMy() ? my : en);
+const _ADM_SVG_CHECK = '<svg class="vcp-glyph-svg vcp-glyph-check" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+const _ADM_SVG_X = '<svg class="vcp-glyph-svg vcp-glyph-x" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
+const _ADM_SVG_WARN = '<svg class="vcp-glyph-svg vcp-glyph-warn" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>';
+function _admSetHtmlWithText(el, html, fallbackText) {
+    if (!el) return;
+    el.innerHTML = html;
+    if (typeof Element === "undefined" || !(el instanceof Element)) el.innerText = fallbackText;
+}
 const _admAskConfirm = (msg, onOk, onCancel) => {
     if (typeof showStudioConfirm === "function") showStudioConfirm(msg, onOk, onCancel);
     else if (onOk) onOk();
@@ -1900,7 +1908,11 @@ function renderAdminUserDetail(u) {
     }
     set("adm-detail-balance", admFmtSecs(u.balance_seconds || 0));
     set("adm-detail-credits", admFmtCredits(u.recap_credits ?? 0) + " Credit");
-    set("adm-detail-jobs", `${u.jobs_total ?? 0} (${u.jobs_success ?? 0}✓ / ${u.jobs_failed ?? 0}✗)`);
+    _admSetHtmlWithText(
+        document.getElementById("adm-detail-jobs"),
+        `${Number(u.jobs_total ?? 0)} (${Number(u.jobs_success ?? 0)}${_ADM_SVG_CHECK} / ${Number(u.jobs_failed ?? 0)}${_ADM_SVG_X})`,
+        `${u.jobs_total ?? 0} (${u.jobs_success ?? 0} / ${u.jobs_failed ?? 0})`
+    );
     set("adm-detail-lastjob", admFmtDate(u.last_job_at));
     ["adm-adj-minutes", "adm-adj-credits"].forEach(id => {
         const el = document.getElementById(id);
@@ -3605,7 +3617,7 @@ function renderBankAccountsList() {
             ? `<span class="admp-badge admp-badge-ok">● ${escapeHtml(_admL("ဖွင့်ထားသည်", "Active"))}</span>`
             : `<span class="admp-badge admp-badge-err">● ${escapeHtml(_admL("ပိတ်ထားသည်", "Disabled"))}</span>`;
         const br = acc.bank_branch ? ` · ${escapeHtml(acc.bank_branch)}` : "";
-        const qrBadge = acc.has_qr ? `<span class="admp-badge admp-badge-ok">📷 QR ✓</span>` : "";
+        const qrBadge = acc.has_qr ? `<span class="admp-badge admp-badge-ok">📷 QR ${_ADM_SVG_CHECK}</span>` : "";
         return `<div class="admp-card-item admp-bank-item" style="border-left-color:${col}">
             <div class="admp-between">
                 <div><b>${ic} ${escapeHtml(acc.provider)}</b></div>
@@ -3977,7 +3989,7 @@ function renderAdminAnalytics(d) {
             <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_cost_lbl"))}</span><span class="stat-num">$${(c.total_cost_usd || 0).toFixed(2)} · ${escapeHtml(admFmtMmk(c.total_cost_mmk || 0))}</span></div>
             <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_arpu_lbl"))}</span><span class="stat-num" style="font-size:13px;">${escapeHtml(admFmtMmk(c.arpu_mmk || 0))} / ${escapeHtml(admFmtMmk(avgJobMmk))}</span></div>
         </div>
-        <div class="mt-2 text-xs text-muted">${escapeHtml(_admL("အလုပ်စုစုပေါင်း", "Jobs"))}: ${usg.total_jobs || 0} (✓${usg.success_jobs || 0} / ✗${usg.failed_jobs || 0}) • ${admFmtCredits(usg.total_recap_credits_consumed || 0)} Credit, ${admFmtSecs(Number(usg.total_voice_minutes_consumed || 0) * 60)} • ${escapeHtml(_admL("ပြန်အမ်း", "Refunds"))}: ${admFmtCredits(usg.refunded_recap_credits || 0)} Credit</div>
+        <div class="mt-2 text-xs text-muted">${escapeHtml(_admL("အလုပ်စုစုပေါင်း", "Jobs"))}: ${Number(usg.total_jobs || 0)} (${_ADM_SVG_CHECK}${Number(usg.success_jobs || 0)} / ${_ADM_SVG_X}${Number(usg.failed_jobs || 0)}) • ${admFmtCredits(usg.total_recap_credits_consumed || 0)} Credit, ${admFmtSecs(Number(usg.total_voice_minutes_consumed || 0) * 60)} • ${escapeHtml(_admL("ပြန်အမ်း", "Refunds"))}: ${admFmtCredits(usg.refunded_recap_credits || 0)} Credit</div>
         <div class="adm-cost-row mt-2"><span>${escapeHtml(t("adm_exp_lbl"))} · ${escapeHtml(_admL("၇ ရက်အတွင်း", "≤7d"))}: <b>${exp.expiring_7d_count || 0}</b></span><b>-${admFmtCredits(exp.expired_recap_credits || 0)} Credit · -${admFmtSecs(Number(exp.expired_voice_minutes || 0) * 60)}</b></div>
         ${top ? `<div class="mt-2"><div class="text-xs font-bold">${escapeHtml(t("adm_top_pkg_lbl"))}</div>${topPkgsHtml}</div>` : ""}
         <div class="mt-2">
@@ -5058,9 +5070,10 @@ function renderAdminGpuStatus(d) {
     const wInit = Number(w.initializing || 0);
     const wThr = Number(w.throttled || 0);
     setTxt("adm-gpu-workers-val", `${wRun} ${_admL("လုပ်ဆောင်ဆဲ", "run")} · ${wIdle + wReady} ${_admL("အသင့်", "warm")}`);
-    setTxt(
-        "adm-gpu-workers-sub",
-        `${_admL("စတင်ဆဲ", "init")} ${wInit} · ${_admL("ကန့်သတ်", "throttled")} ${wThr} · ✓${Number(hj.completed || 0)} / ✗${Number(hj.failed || 0)}`
+    _admSetHtmlWithText(
+        document.getElementById("adm-gpu-workers-sub"),
+        `${escapeHtml(_admL("စတင်ဆဲ", "init"))} ${wInit} · ${escapeHtml(_admL("ကန့်သတ်", "throttled"))} ${wThr} · ${_ADM_SVG_CHECK}${Number(hj.completed || 0)} / ${_ADM_SVG_X}${Number(hj.failed || 0)}`,
+        `${_admL("စတင်ဆဲ", "init")} ${wInit} · ${_admL("ကန့်သတ်", "throttled")} ${wThr} · ${Number(hj.completed || 0)} / ${Number(hj.failed || 0)}`
     );
 
     const brTxt = !d.configured
@@ -5178,12 +5191,14 @@ function renderAdminFreeGpuOverflow(fg) {
     const floorUsd = Math.round(Number(bal.min_balance_usd ?? 3.0) * 100) / 100;
     const balTxt = bal.balance_est_usd != null ? `$${(Math.round(Number(bal.balance_est_usd) * 100) / 100).toFixed(2)}` : "—";
     setTxt("adm-fg-floor-val", `${balTxt} / $${floorUsd.toFixed(2)}`);
-    setTxt(
-        "adm-fg-floor-sub",
-        bal.balance_est_usd == null
-            ? _admL("လက်ကျန် မသိရသေး", "Balance unknown")
-            : (bal.above_floor ? _admL("✓ ကြမ်းခင်းအထက်", "✓ Above floor") : _admL("⚠ ကြမ်းခင်းအောက်", "⚠ Below floor"))
-    );
+    const floorSubEl = document.getElementById("adm-fg-floor-sub");
+    if (bal.balance_est_usd == null) {
+        setTxt("adm-fg-floor-sub", _admL("လက်ကျန် မသိရသေး", "Balance unknown"));
+    } else if (bal.above_floor) {
+        _admSetHtmlWithText(floorSubEl, `${_ADM_SVG_CHECK} ${escapeHtml(_admL("ကြမ်းခင်းအထက်", "Above floor"))}`, _admL("ကြမ်းခင်းအထက်", "Above floor"));
+    } else {
+        _admSetHtmlWithText(floorSubEl, `${_ADM_SVG_WARN} ${escapeHtml(_admL("ကြမ်းခင်းအောက်", "Below floor"))}`, _admL("ကြမ်းခင်းအောက်", "Below floor"));
+    }
 
     const reasonKey = String(fg.last_block_reason || "").trim();
     const reasonLabels = {
