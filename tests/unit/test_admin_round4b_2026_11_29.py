@@ -54,13 +54,16 @@ def test_part2_and_part5_dom_progressive_disclosure_and_no_parens():
     assert acc1_tag is not None
     assert " open" not in acc1_tag.group(0)
 
-    # Part 2.1: Developer fold collapsed by default inside #adm-acc-diagnostics with warning + 8 model selects
-    diag_html = tab_admin.split('id="adm-acc-diagnostics"', 1)[1].split('id="adm-settings-save-bar"', 1)[0]
-    dev_fold_tag = re.search(r'<details\b[^>]*id="adm-dev-advanced-fold"[^>]*>', diag_html)
+    # Part 2.1 (R2 Settings Unnesting): Developer fold collapsed by default inside Group A
+    # #adm-acc-models-runtime with warning + 8 model selects & runtime controls;
+    # #admin-stage-timings-card sits at top level of Group B (#adm-settings-group-diag), closed by default.
+    config_grp_html = tab_admin.split('id="adm-settings-group-config"', 1)[1].split('id="adm-settings-group-diag"', 1)[0]
+    models_rt_html = config_grp_html.split('id="adm-acc-models-runtime"', 1)[1]
+    dev_fold_tag = re.search(r'<details\b[^>]*id="adm-dev-advanced-fold"[^>]*>', models_rt_html)
     assert dev_fold_tag is not None
     assert "adm-accordion" in dev_fold_tag.group(0)
     assert " open" not in dev_fold_tag.group(0)
-    dev_fold_body = diag_html.split('id="adm-dev-advanced-fold"', 1)[1]
+    dev_fold_body = models_rt_html.split('id="adm-dev-advanced-fold"', 1)[1]
     assert 'data-i18n="adm_dev_fold_title"' in dev_fold_body
     assert 'data-i18n="adm_dev_fold_warn"' in dev_fold_body
     for model_sel_id in (
@@ -75,9 +78,13 @@ def test_part2_and_part5_dom_progressive_disclosure_and_no_parens():
         "admp-rt-profile",
         "admp-rt-timeout",
         "admp-rt-conc",
-        "admin-stage-timings-card",
     ):
         assert f'id="{model_sel_id}"' in dev_fold_body, f"{model_sel_id} must be inside #adm-dev-advanced-fold"
+    assert 'id="admin-stage-timings-card"' not in dev_fold_body
+    diag_grp_html = tab_admin.split('id="adm-settings-group-diag"', 1)[1].split('id="adm-settings-save-bar"', 1)[0]
+    timings_tag = re.search(r'<details\b[^>]*id="admin-stage-timings-card"[^>]*>', diag_grp_html)
+    assert timings_tag is not None
+    assert " open" not in timings_tag.group(0)
 
     # A1 (Part 1.1): 3 redundant inline Save buttons removed; only single sticky Save bar remains
     for removed_save in (

@@ -65,7 +65,7 @@ def test_part_b1_settings_7_accordions_single_column_no_legacy_kpay_wave_or_pare
     tab_admin = _tab_admin_html()
     settings_html = tab_admin.split('id="adm-screen-settings"', 1)[1]
 
-    # Exact 8 top-level details.adm-accordion accordions (including GPU Tier & Free Overflow)
+    # Exact 10 top-level details.adm-accordion accordions (Group A: 8 editable config; Group B: 2 read-only diagnostics)
     top_accs = re.findall(
         r'<details\b[^>]*class="[^"]*adm-accordion[^"]*"[^>]*id="([^"]+)"',
         settings_html,
@@ -78,7 +78,9 @@ def test_part_b1_settings_7_accordions_single_column_no_legacy_kpay_wave_or_pare
         "adm-acc-quotas-gates",
         "adm-acc-gpu",
         "adm-acc-tutorials",
+        "adm-acc-models-runtime",
         "adm-acc-diagnostics",
+        "admin-stage-timings-card",
     ]
 
     # Zero multi-column layout classes inside #tab-admin
@@ -109,7 +111,7 @@ def test_part_b2_b4_diagnostics_drawer_lazy_single_fetch_and_overview_clean():
     assert 'id="admp-ops-health-card"' not in overview_html
     assert 'id="admin-stage-timings-card"' not in overview_html
 
-    diag_html = tab_admin.split('id="adm-acc-diagnostics"', 1)[1].split('id="adm-settings-save-bar"', 1)[0]
+    diag_html = tab_admin.split('id="adm-acc-diagnostics"', 1)[1].split('id="admin-stage-timings-card"', 1)[0]
     sub_diags = re.findall(
         r'<details\b[^>]*class="[^"]*adm-diag-sub[^"]*"[^>]*id="([^"]+)"',
         diag_html,
@@ -118,10 +120,8 @@ def test_part_b2_b4_diagnostics_drawer_lazy_single_fetch_and_overview_clean():
         "adm-settings-keys-details",
         "admp-ops-health-card",
         "adm-settings-activity-details",
-        "adm-acc-models-runtime",
-        "admin-stage-timings-card",
     ]
-    # All 5 sub-panels start collapsed (no open attribute on <details class="adm-diag-sub"...>)
+    # All 3 diagnostics sub-panels start collapsed (no open attribute on <details class="adm-diag-sub"...>)
     for tag in re.findall(r'<details\b[^>]*class="[^"]*adm-diag-sub[^"]*"[^>]*>', diag_html):
         assert " open" not in tag
 
