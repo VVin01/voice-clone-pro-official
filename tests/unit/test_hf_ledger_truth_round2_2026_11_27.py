@@ -644,7 +644,7 @@ def test_part3_probe_outcomes_numeric_success_and_generic_followups(tmp_path):
                 if self.token == tok_gen_cap:
                     raise RuntimeError("ZeroGPU quota exceeded")
                 if self.token == tok_gen_adm:
-                    return SimpleNamespace(result=lambda **_k: (str(gen_wav), 18.0))  # debit = 19.0
+                    return SimpleNamespace(result=lambda **_k: (str(gen_wav), 18.0))  # debit = 28.0
                 raise AssertionError(f"Unexpected follow-up for {self.token}")
             raise AssertionError(f"Unexpected endpoint {api_name}")
 
@@ -681,10 +681,10 @@ def test_part3_probe_outcomes_numeric_success_and_generic_followups(tmp_path):
     assert r_cap["outcome"] == "generic_capped_45" and r_cap["after_s"] == pytest.approx(44.0)
     assert hf_ledger.get_token_refused_gate_s(tok_gen_cap, state=st_after, now_ts=now) == pytest.approx(45.0)
 
-    # 4. Generic refusal follow-up #2 (admitted, debit 19.0s): `50.0 - 19.0 = 31.0s`, truth stamped!
+    # 4. Generic refusal follow-up #2 (admitted, debit 28.0s): `50.0 - 28.0 = 22.0s`, truth stamped!
     r_adm = rows_by_slot[3]
-    assert r_adm["outcome"] == "followup_admitted" and r_adm["gpu_cost_s"] == pytest.approx(19.0)
-    assert r_adm["after_s"] == pytest.approx(31.0)
+    assert r_adm["outcome"] == "followup_admitted" and r_adm["gpu_cost_s"] == pytest.approx(28.0)
+    assert r_adm["after_s"] == pytest.approx(22.0)
     assert hf_ledger.get_token_last_truth_ts(tok_gen_adm) == pytest.approx(now)
 
     # 5. 3rd generic refusal & `< 45s` generic refusal: `generic_unprobed`, 0 follow-up calls, balances unchanged!
@@ -692,7 +692,7 @@ def test_part3_probe_outcomes_numeric_success_and_generic_followups(tmp_path):
     assert rows_by_slot[5]["outcome"] == "generic_unprobed" and rows_by_slot[5]["after_s"] == pytest.approx(20.0)
     followup_calls = [tok for tok, ep in calls_log if ep == "/generate_session"]
     assert len(followup_calls) == 2  # strictly capped at 2 per sweep!
-    assert rep["totals"]["total_probe_gpu_cost_s"] == pytest.approx(1.8 + 19.0)
+    assert rep["totals"]["total_probe_gpu_cost_s"] == pytest.approx(1.8 + 28.0)
 
 
 def test_part3_hard_caps_gpu_wall_and_transport_abort():

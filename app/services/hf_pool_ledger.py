@@ -119,6 +119,11 @@ LEGACY_DECLARED_MIN_GPU_S = 25.0
 LEGACY_DECLARED_MAX_GPU_S = 55.0
 GPU_REPORTED_OVERHEAD_PAD_S = 1.0
 MIN_REPORTED_GPU_DEBIT_S = 1.0
+# ZeroGPU `zero-a10g` (Half-Blackwell / H200 tier) applies a 1.5x hardware billing
+# multiplier to actual GPU runtime (matching `SESSION_ADMISSION_GATE_MULTIPLIER`),
+# whereas unmultiplied Python wall-clock `gpu_s + 1.0` under-debited by ~33% and
+# caused ledger<->HF drift (home-key consult §2.2 / §4.8).
+ZERO_A10G_DEBIT_MULTIPLIER = 1.5
 
 
 def session_call_gate_s(chars: int) -> float:
@@ -160,9 +165,10 @@ def legacy_declared_door_s(chars: int) -> float:
 
 
 def compute_method1_debit_s(gpu_s: float, *, session_mode: bool, chars: int) -> float:
-    """Method 1 debit rule: `clamp(gpu_s + 1.0, 1.0, declared_door_s)`."""
+    """Method 1 debit rule: `clamp(gpu_s * ZERO_A10G_DEBIT_MULTIPLIER + 1.0, 1.0, declared_door_s)`."""
     door_s = session_admission_gate_s(chars) if session_mode else legacy_declared_door_s(chars)
-    return round(min(float(door_s), max(MIN_REPORTED_GPU_DEBIT_S, float(gpu_s) + GPU_REPORTED_OVERHEAD_PAD_S)), 2)
+    scaled = float(gpu_s) * ZERO_A10G_DEBIT_MULTIPLIER + GPU_REPORTED_OVERHEAD_PAD_S
+    return round(min(float(door_s), max(MIN_REPORTED_GPU_DEBIT_S, scaled)), 2)
 
 
 def _is_cpu_demo_space_name(space_name: str | None) -> bool:

@@ -389,15 +389,15 @@ def test_part4_method1_success_debit_clamp_fallbacks_and_cache_hit(tmp_path, mon
     )
     gen_wav = _make_wav(tmp_path / "ok.wav")
 
-    # Unit-check clamp math: `clamp(gpu_s + 1.0, 1.0, declared_door_s)`
+    # Unit-check clamp math: `clamp(gpu_s * 1.5 + 1.0, 1.0, declared_door_s)`
     # Session 849 chars -> door 137.0s
-    assert hf_ledger.compute_method1_debit_s(31.4, session_mode=True, chars=849) == 32.4
+    assert hf_ledger.compute_method1_debit_s(31.4, session_mode=True, chars=849) == 48.1
     assert hf_ledger.compute_method1_debit_s(0.0, session_mode=True, chars=849) == 1.0
     assert hf_ledger.compute_method1_debit_s(220.0, session_mode=True, chars=849) == 137.0
     # Legacy 100 chars -> declared `min(55, max(25, 18 + 15)) = 33.0`, door `33 * 1.5 = 49.5s`
     assert hf_ledger.legacy_declared_s(100) == 33.0
     assert hf_ledger.legacy_declared_door_s(100) == 49.5
-    assert hf_ledger.compute_method1_debit_s(18.25, session_mode=False, chars=100) == 19.25
+    assert hf_ledger.compute_method1_debit_s(18.25, session_mode=False, chars=100) == 28.38
     assert hf_ledger.compute_method1_debit_s(90.0, session_mode=False, chars=100) == 49.5
 
     sp = "awints001/voxcpm2-a"
@@ -435,22 +435,22 @@ def test_part4_method1_success_debit_clamp_fallbacks_and_cache_hit(tmp_path, mon
 
     eng = vox_mod.VoxCPMEngine(work_dir=tmp_path / "w_m1", spaces=[sp], hf_tokens=[tok])
 
-    # 1. Session slice with `gpu_s = 27.5` -> debits `28.5s` (NOT 91.0s formula!)
+    # 1. Session slice with `gpu_s = 27.5` -> debits `42.25s` (NOT 91.0s formula!)
     eng.synthesize("က" * 849, tmp_path / "s1.wav", skip_mastering=True, allow_fallback=False, session_mode=True)
-    assert hf_ledger.get_token_remaining_s(tok) == pytest.approx(300.0 - 28.5)
+    assert hf_ledger.get_token_remaining_s(tok) == pytest.approx(300.0 - 42.25)
 
-    # 2. Legacy/recap call with `gpu_s = 16.0` -> debits `17.0s` (NOT 83s `space_gates`!)
+    # 2. Legacy/recap call with `gpu_s = 16.0` -> debits `25.0s` (NOT 83s `space_gates`!)
     ret_box["result"] = (str(gen_wav), 16.0)
     eng.synthesize("ခ" * 100, tmp_path / "l1.wav", skip_mastering=True, allow_fallback=False, session_mode=False)
-    assert hf_ledger.get_token_remaining_s(tok) == pytest.approx(300.0 - 28.5 - 17.0)
+    assert hf_ledger.get_token_remaining_s(tok) == pytest.approx(300.0 - 42.25 - 25.0)
 
     # 3. Fallback when `gpu_s is None`: legacy uses `space_gates[sp] == 83`, session uses `session_call_gate_s(59) == 24`
     ret_box["result"] = str(gen_wav)
     eng.synthesize("ဂ" * 100, tmp_path / "l2.wav", skip_mastering=True, allow_fallback=False, session_mode=False)
-    assert hf_ledger.get_token_remaining_s(tok) == pytest.approx(300.0 - 28.5 - 17.0 - 83.0)
+    assert hf_ledger.get_token_remaining_s(tok) == pytest.approx(300.0 - 42.25 - 25.0 - 83.0)
 
     eng.synthesize("ဃ" * 59, tmp_path / "s2.wav", skip_mastering=True, allow_fallback=False, session_mode=True)
-    assert hf_ledger.get_token_remaining_s(tok) == pytest.approx(300.0 - 28.5 - 17.0 - 83.0 - 24.0)
+    assert hf_ledger.get_token_remaining_s(tok) == pytest.approx(300.0 - 42.25 - 25.0 - 83.0 - 24.0)
 
     # 4. `openbmb/VoxCPM-Demo` fallback -> 0.0 debit
     before_demo = hf_ledger.get_token_remaining_s(tok)
@@ -525,7 +525,7 @@ def test_part5_queue_timeout_reclassification_and_maximum_allowed_non_dead(tmp_p
     assert eng.quota_refusals == 0
     assert hf_ledger.is_space_cooling(sp_busy) is True
     assert eng.job_memory.token_dead(tok) is False
-    assert hf_ledger.get_token_remaining_s(tok) == pytest.approx(250.0 - 11.0)
+    assert hf_ledger.get_token_remaining_s(tok) == pytest.approx(250.0 - 16.0)
 
     # 2. Exit 2 `"maximum allowed"` (`ZeroGPUIllegalDuration`) sets ceiling, 0 debit, does NOT dead-mark token!
     tok_max = "hf_tok_illegal_dur"
@@ -766,7 +766,7 @@ def test_part5_failure_debit_class_table_mocked_status_guardrail_and_baseline_pr
     _run_attempt(_job_502_12s)
     assert hf_ledger.get_token_remaining_s(tok, now_ts=clock["t"]) == pytest.approx(250.0 - 12.0)
 
-    # (D) Exit 6 Malformed/empty WAV: tuple `(empty_wav, 9.5)` -> `10.5s`; bare `empty_wav` + `PROCESSING` (0.5s) -> `2.0s` floor
+    # (D) Exit 6 Malformed/empty WAV: tuple `(empty_wav, 9.5)` -> `15.25s`; bare `empty_wav` + `PROCESSING` (0.5s) -> `2.0s` floor
     _reset_tok(250.0)
     _run_attempt(
         lambda: SimpleNamespace(
@@ -775,7 +775,7 @@ def test_part5_failure_debit_class_table_mocked_status_guardrail_and_baseline_pr
             result=lambda: (str(empty_wav), 9.5),
         )
     )
-    assert hf_ledger.get_token_remaining_s(tok, now_ts=clock["t"]) == pytest.approx(250.0 - 10.5)
+    assert hf_ledger.get_token_remaining_s(tok, now_ts=clock["t"]) == pytest.approx(250.0 - 15.25)
 
     _reset_tok(250.0)
     _run_attempt(
