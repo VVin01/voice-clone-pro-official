@@ -3683,6 +3683,9 @@ function switchTab(tabId) {
     if (tabId === "tab-history" && typeof loadUserHistory === "function") {
         loadUserHistory();
     }
+    if ((tabId === "tab-voice" || tabId === "tab-recap") && typeof refreshVoicePoolLockStatus === "function") {
+        refreshVoicePoolLockStatus(false);
+    }
     if (tabId === "tab-profile") {
         if (typeof paintProfileView === "function") paintProfileView(state.user);
         if (typeof paintTtsGeminiKeyState === "function" && typeof _cgQuotaCache !== "undefined" && _cgQuotaCache) {
@@ -3947,6 +3950,7 @@ async function loadUserProfile() {
         }
         const data = await res.json();
         state.user = data;
+        state.voicePoolLock = data.voice_pool_lock || { locked: false, variant: null, reset_at_utc: null };
         paintHomeExpiryPill(data);
         // Custom logo (paid-only): profile flags drive the settings
         // UI; the signed thumbnail URL comes from the logo endpoint.
@@ -3956,6 +3960,7 @@ async function loadUserProfile() {
         refreshRecapQualityLock();
         refreshRecapEngineLock();
         applyPersonaTierDefaultsAndGates(data);
+        if (typeof syncVoicePoolLockUi === "function") syncVoicePoolLockUi();
         paintTtsTodaySurfaces(data);
         if (document.body) { document.body.removeAttribute("data-profile-loading"); document.body.classList.remove("profile-loading"); }
         // Batch BW: repaint the TTS counter now the per-user limit is
@@ -4088,17 +4093,231 @@ async function loadUserProfile() {
     }
 }
 
-// ── API: Curated Voices (12 VoxCPM Personas) ───────────────────────────────
-state.personaFilter = "all";
+// ── API: Curated Voices & Pool-State Picker Lock ───────────────────────────
+const _VCP_YANGON_OFFSET_MS = (6 * 60 + 30) * 60 * 1000;
+const _VCP_MY_DIGITS = ["၀", "၁", "၂", "၃", "၄", "၅", "၆", "၇", "၈", "၉"];
 
-function filterPersonas(filter) {
-    haptic("selection");
-    state.personaFilter = filter;
-    document.querySelectorAll(".filter-chip").forEach(btn => {
-        btn.classList.toggle("active", btn.getAttribute("data-filter") === filter);
-    });
-    renderCuratedVoices();
+function toBurmeseDigits(val) {
+    return String(val ?? "").replace(/[0-9]/g, (d) => _VCP_MY_DIGITS[Number(d)] || d);
 }
+
+function nextYangonMidnightIso(nowMs) {
+    const baseMs = Number.isFinite(nowMs) ? Number(nowMs) : Date.now();
+    const shifted = new Date(baseMs + _VCP_YANGON_OFFSET_MS);
+    const nextMidShiftedUtc = Date.UTC(
+        shifted.getUTCFullYear(),
+        shifted.getUTCMonth(),
+        shifted.getUTCDate() + 1,
+        0, 0, 0, 0
+    );
+    return new Date(nextMidShiftedUtc - _VCP_YANGON_OFFSET_MS).toISOString();
+}
+
+function formatYangonTimeI18n(isoOrEpoch, lang, nowMs) {
+    const effLang = String(lang || (typeof currentLang !== "undefined" ? currentLang : "my")).toLowerCase();
+    const refNow = Number.isFinite(nowMs) ? Number(nowMs) : Date.now();
+    let tgtMs = NaN;
+    if (typeof isoOrEpoch === "number" && Number.isFinite(isoOrEpoch)) {
+        tgtMs = isoOrEpoch < 1e12 ? isoOrEpoch * 1000 : isoOrEpoch;
+    } else if (isoOrEpoch) {
+        const raw = String(isoOrEpoch).trim();
+        tgtMs = Date.parse(/Z$|[+-]\d{2}:?\d{2}$/i.test(raw) ? raw : (raw + "Z"));
+    }
+    if (!Number.isFinite(tgtMs)) {
+        tgtMs = Date.parse(nextYangonMidnightIso(refNow));
+    }
+    const tgtMmt = new Date(tgtMs + _VCP_YANGON_OFFSET_MS);
+    const dayDelta = Math.floor((tgtMs + _VCP_YANGON_OFFSET_MS) / 86400000)
+        - Math.floor((refNow + _VCP_YANGON_OFFSET_MS) / 86400000);
+    const h24 = tgtMmt.getUTCHours();
+    const minute = tgtMmt.getUTCMinutes();
+    const h12 = (h24 % 12) || 12;
+    const minPad = minute < 10 ? `0${minute}` : String(minute);
+
+    if (effLang.startsWith("en")) {
+        const ampm = h24 < 12 ? "AM" : "PM";
+        const dayEn = dayDelta <= 0 ? "today" : (dayDelta === 1 ? "tomorrow" : `in ${dayDelta} days`);
+        return `${h12}:${minPad} ${ampm} ${dayEn}`;
+    }
+
+    const dictMy = (typeof translations !== "undefined" && translations && translations.my) ? translations.my : null;
+    const _tm = (k) => (dictMy && dictMy[k]) ? dictMy[k] : t(k);
+    let periodKey = "yangon_period_night";
+    if (h24 >= 5 && h24 <= 10) periodKey = "yangon_period_morning";
+    else if (h24 >= 11 && h24 <= 12) periodKey = "yangon_period_noon";
+    else if (h24 >= 13 && h24 <= 16) periodKey = "yangon_period_afternoon";
+    else if (h24 >= 17 && h24 <= 18) periodKey = "yangon_period_evening";
+    const periodMy = _tm(periodKey);
+    const clockMy = toBurmeseDigits(`${h12}:${minPad}`);
+    const dayMy = dayDelta <= 0
+        ? _tm("yangon_day_today")
+        : (dayDelta === 1 ? _tm("yangon_day_tomorrow") : String(_tm("yangon_day_in_n")).replace("{n}", toBurmeseDigits(dayDelta)));
+    return `${dayMy} ${periodMy} ${clockMy}`;
+}
+if (typeof window !== "undefined") window.formatYangonTimeI18n = formatYangonTimeI18n;
+
+function getActiveVoicePoolLock() {
+    const u = state.user;
+    if (u && (u.is_vip || u.is_admin)) {
+        return { locked: false, variant: null, reset_at_utc: null };
+    }
+    const lk = state.voicePoolLock || (u && u.voice_pool_lock) || null;
+    if (lk && lk.locked) {
+        return {
+            locked: true,
+            variant: lk.variant === "daily_cap" ? "daily_cap" : "pool_exhausted",
+            reset_at_utc: lk.reset_at_utc || null,
+        };
+    }
+    return { locked: false, variant: null, reset_at_utc: null };
+}
+
+function isFreeVoxcpmLocked() {
+    return !!getActiveVoicePoolLock().locked;
+}
+if (typeof window !== "undefined") window.isFreeVoxcpmLocked = isFreeVoxcpmLocked;
+
+function isVoiceSlugPoolLocked(slug) {
+    if (!isFreeVoxcpmLocked()) return false;
+    const v = (state.curatedVoices || []).find(x => x && x.id === slug);
+    if (v && typeof v.pool_dependent === "boolean") return v.pool_dependent;
+    return !["kobanyar", "htetmyat", "shoon", "thazin"].includes(String(slug || ""));
+}
+
+function getFirstUnlockedPersonaSlug(preferredGender) {
+    const voices = Array.isArray(state.curatedVoices) ? state.curatedVoices : [];
+    const unlocked = voices.filter(v => v && (typeof v.pool_dependent === "boolean" ? !v.pool_dependent : ["kobanyar", "htetmyat", "shoon", "thazin"].includes(v.id)));
+    if (preferredGender && unlocked.length) {
+        const byGender = unlocked.find(v => String(v.gender || "").toLowerCase() === String(preferredGender).toLowerCase());
+        if (byGender) return byGender.id;
+    }
+    if (unlocked.length) return unlocked[0].id;
+    return (state.user && state.user.free_default_persona) || "kobanyar";
+}
+
+function getVoicePoolLockResetLabel(explicitIso) {
+    const lk = getActiveVoicePoolLock();
+    const iso = explicitIso || lk.reset_at_utc || nextYangonMidnightIso();
+    return formatYangonTimeI18n(iso);
+}
+
+function getVoicePoolLockReasonText() {
+    const lk = getActiveVoicePoolLock();
+    if (!lk.locked) return "";
+    if (lk.variant === "daily_cap") {
+        return tf("picker_lock_cap_reason", { reset_time: getVoicePoolLockResetLabel() });
+    }
+    return t("picker_lock_pool_reason");
+}
+
+function flashPoolLockBanner(scope) {
+    const bannerId = scope === "recap" ? "recap-pool-lock-banner" : "voice-pool-lock-banner";
+    const banner = document.getElementById(bannerId);
+    if (banner && !banner.classList.contains("hidden")) {
+        banner.classList.remove("is-flashing");
+        void banner.offsetWidth;
+        banner.classList.add("is-flashing");
+        try { banner.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (_e) {}
+    }
+    const reason = getVoicePoolLockReasonText();
+    if (reason && typeof showStudioToast === "function") {
+        showStudioToast(reason, "warning", 4200);
+    }
+}
+
+function syncVoicePoolLockUi() {
+    const lk = getActiveVoicePoolLock();
+    const reason = lk.locked ? getVoicePoolLockReasonText() : "";
+    const upgLabel = t("picker_lock_btn_upgrade");
+
+    const voiceBanner = document.getElementById("voice-pool-lock-banner");
+    const voiceText = document.getElementById("voice-pool-lock-text");
+    const voiceBtn = document.getElementById("btn-voice-pool-upgrade");
+    if (voiceText) voiceText.textContent = reason;
+    if (voiceBtn) voiceBtn.textContent = upgLabel;
+    if (voiceBanner) voiceBanner.classList.toggle("hidden", !lk.locked);
+
+    const recapBanner = document.getElementById("recap-pool-lock-banner");
+    const recapText = document.getElementById("recap-pool-lock-text");
+    const recapBtn = document.getElementById("btn-recap-pool-upgrade");
+    if (recapText) recapText.textContent = reason;
+    if (recapBtn) recapBtn.textContent = upgLabel;
+    if (recapBanner) recapBanner.classList.toggle("hidden", !(lk.locked && (state.recapTtsEngine || "voxcpm") === "voxcpm" && !state.recapOwnVoiceSelected));
+
+    if (lk.locked) {
+        if (isVoiceSlugPoolLocked(state.selectedPersona)) {
+            state.selectedPersona = getFirstUnlockedPersonaSlug();
+        }
+        if (isVoiceSlugPoolLocked(state.recapVoice)) {
+            state.recapVoice = getFirstUnlockedPersonaSlug();
+        }
+    }
+}
+if (typeof window !== "undefined") window.syncVoicePoolLockUi = syncVoicePoolLockUi;
+
+let _lastVoicePoolLockFetchAt = 0;
+async function refreshVoicePoolLockStatus(force = false) {
+    if (typeof fetch !== "function") return;
+    const now = Date.now();
+    if (!force && _lastVoicePoolLockFetchAt && (now - _lastVoicePoolLockFetchAt) < 15000) return;
+    _lastVoicePoolLockFetchAt = now;
+    try {
+        const res = await fetch("/api/voxcpm/pool-status", { headers: getAuthHeaders() });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.voice_pool_lock) {
+            const prevJson = JSON.stringify(state.voicePoolLock || null);
+            state.voicePoolLock = data.voice_pool_lock;
+            if (JSON.stringify(state.voicePoolLock) !== prevJson) {
+                renderCuratedVoices();
+            }
+            syncVoicePoolLockUi();
+        }
+    } catch (_e) {}
+}
+if (typeof window !== "undefined") window.refreshVoicePoolLockStatus = refreshVoicePoolLockStatus;
+
+function openClientVoxcpmLockNotice(context) {
+    const lk = getActiveVoicePoolLock();
+    if (!lk.locked) return false;
+    haptic("warning");
+    const suggested = getFirstUnlockedPersonaSlug();
+    const isCap = lk.variant === "daily_cap";
+    const resetTime = getVoicePoolLockResetLabel();
+    const payload = {
+        code: "FREE_VOXCPM_NOTICE",
+        variant: lk.variant,
+        context: context || "clone",
+        title: isCap ? t("hk_notice_daily_cap_title") : t("hk_notice_pool_exhausted_title"),
+        detail: isCap
+            ? tf("hk_notice_daily_cap_body", { reset_time: resetTime })
+            : t("hk_notice_pool_exhausted_body"),
+        reset_at_utc: lk.reset_at_utc,
+        is_own_voice: true,
+        suggested_local_voice: suggested,
+        labels: {
+            continue_local_voice: t("hk_btn_continue_local_voice"),
+            upgrade_vip: t("hk_btn_upgrade_vip"),
+            cancel: t("hk_btn_cancel"),
+        },
+    };
+    openHkVoxcpmNoticeModal(payload, (chosenSlug) => {
+        const fallbackSlug = chosenSlug || getFirstUnlockedPersonaSlug();
+        if (context === "recap") {
+            state.recapVoice = fallbackSlug;
+            if (typeof switchRecapCloneMode === "function") switchRecapCloneMode("persona");
+            if (typeof resyncRecapPersonaSelect === "function") resyncRecapPersonaSelect();
+        } else {
+            state.selectedPersona = fallbackSlug;
+            if (typeof switchVoxCPMSubMode === "function") switchVoxCPMSubMode("curated");
+            const voiceSel = document.getElementById("voice-persona-select");
+            if (voiceSel) voiceSel.value = fallbackSlug;
+            if (typeof updateVoiceTabTierGate === "function") updateVoiceTabTierGate();
+        }
+    });
+    return true;
+}
+if (typeof window !== "undefined") window.openClientVoxcpmLockNotice = openClientVoxcpmLockNotice;
 
 function formatPersonaOptionLabel(v) {
     const shortNm = personaShortName(v && v.name) || (v && v.name) || "";
@@ -4106,18 +4325,20 @@ function formatPersonaOptionLabel(v) {
     const suffix = g === "female"
         ? ` (${t("persona_gender_female")})`
         : (g === "male" ? ` (${t("persona_gender_male")})` : "");
-    const vipTag = (v && v.tier_required === "paid" && !(state.user && (state.user.is_vip || state.user.is_admin)))
-        ? " · 👑 VIP"
-        : "";
-    return `${shortNm}${suffix}${vipTag}`;
+    const u = state.user;
+    const lk = (state && state.voicePoolLock) || (u && u.voice_pool_lock) || null;
+    const isFreeUser = !(u && (u.is_vip || u.is_admin));
+    const poolDep = v
+        ? (typeof v.pool_dependent === "boolean"
+            ? v.pool_dependent
+            : !["kobanyar", "htetmyat", "shoon", "thazin"].includes(String(v.id || "")))
+        : false;
+    const lockPrefix = (isFreeUser && lk && lk.locked && poolDep) ? "🔒 " : "";
+    return `${lockPrefix}${shortNm}${suffix}`;
 }
 
 function renderCuratedVoices() {
     const voices = Array.isArray(state.curatedVoices) ? state.curatedVoices : [];
-    const filter = state.personaFilter || "all";
-    const filtered = (filter === "all")
-        ? voices
-        : voices.filter(v => v.gender === filter);
 
     const errBox = document.getElementById("voice-persona-load-error");
     if (errBox && voices.length) {
@@ -4125,47 +4346,60 @@ function renderCuratedVoices() {
         errBox.classList.add("hidden");
     }
 
-    const populateGrouped = (selEl, arr) => {
-        const freeItems = arr.filter(v => v && v.tier_required === "free");
-        const vipItems = arr.filter(v => !v || v.tier_required !== "free");
-        const groups = [
-            [freeItems, "voice_group_free"],
-            [vipItems, "voice_group_vip"],
-        ];
-        groups.forEach(([items, lblKey]) => {
-            if (!items.length) return;
-            const og = document.createElement("optgroup");
-            og.label = t(lblKey);
-            og.setAttribute("data-i18n-label", lblKey);
-            items.forEach(v => {
-                const opt = document.createElement("option");
-                opt.value = v.id;
-                opt.textContent = formatPersonaOptionLabel(v);
-                og.appendChild(opt);
-            });
-            selEl.appendChild(og);
+    const u = state.user;
+    const lk = (state && state.voicePoolLock) || (u && u.voice_pool_lock) || null;
+    const isFreeLocked = !!(!(u && (u.is_vip || u.is_admin)) && lk && lk.locked);
+    const isItemLocked = (v) => {
+        if (!isFreeLocked || !v) return false;
+        return typeof v.pool_dependent === "boolean"
+            ? v.pool_dependent
+            : !["kobanyar", "htetmyat", "shoon", "thazin"].includes(String(v.id || ""));
+    };
+    const firstUnlocked = voices.find(v => v && !isItemLocked(v));
+
+    const populateFlat = (selEl, arr) => {
+        arr.forEach(v => {
+            if (!v) return;
+            const opt = document.createElement("option");
+            opt.value = v.id;
+            opt.textContent = formatPersonaOptionLabel(v);
+            if (isItemLocked(v)) {
+                opt.dataset.poolLocked = "1";
+            }
+            selEl.appendChild(opt);
         });
     };
 
     const voiceSel = document.getElementById("voice-persona-select");
     if (voiceSel) {
         voiceSel.innerHTML = "";
-        const list = filtered.length ? filtered : voices;
-        populateGrouped(voiceSel, list);
-        const hasVal = list.some(v => v && v.id === state.selectedPersona);
-        if (hasVal) {
+        populateFlat(voiceSel, voices);
+        const curVoiceObj = voices.find(v => v && v.id === state.selectedPersona);
+        if (curVoiceObj && !isItemLocked(curVoiceObj)) {
             voiceSel.value = state.selectedPersona;
-        } else if (list.length) {
-            state.selectedPersona = list[0].id;
-            voiceSel.value = list[0].id;
+        } else if (firstUnlocked) {
+            state.selectedPersona = firstUnlocked.id;
+            voiceSel.value = firstUnlocked.id;
+        } else if (voices.length) {
+            state.selectedPersona = voices[0].id;
+            voiceSel.value = voices[0].id;
         }
         if (!voiceSel.dataset.vcpWired) {
             voiceSel.dataset.vcpWired = "1";
             voiceSel.addEventListener("change", () => {
+                const picked = voiceSel.value || getDefaultPersonaSlug();
+                if (typeof isVoiceSlugPoolLocked === "function" && isVoiceSlugPoolLocked(picked)) {
+                    haptic("warning");
+                    const safeSlug = (!isVoiceSlugPoolLocked(state.selectedPersona) && state.selectedPersona)
+                        ? state.selectedPersona
+                        : getFirstUnlockedPersonaSlug();
+                    state.selectedPersona = safeSlug;
+                    voiceSel.value = safeSlug;
+                    if (typeof flashPoolLockBanner === "function") flashPoolLockBanner("voice");
+                    return;
+                }
                 haptic("selection");
-                state.selectedPersona = voiceSel.value || getDefaultPersonaSlug();
-                updateSelectedVoiceSummary();
-                setPersonaPickerOpen(false);
+                state.selectedPersona = picked;
                 updateVoiceTabTierGate();
                 if (typeof saveAccountPrefsSoon === "function") saveAccountPrefsSoon();
             });
@@ -4175,10 +4409,14 @@ function renderCuratedVoices() {
     const recapSel = document.getElementById("recap-persona-select");
     if (recapSel && voices.length) {
         recapSel.innerHTML = "";
-        populateGrouped(recapSel, voices);
+        populateFlat(recapSel, voices);
         const chosenRecap = state.recapVoice || getDefaultPersonaSlug();
-        if (voices.some(v => v && v.id === chosenRecap)) {
+        const curRecapObj = voices.find(v => v && v.id === chosenRecap);
+        if (curRecapObj && !isItemLocked(curRecapObj)) {
             recapSel.value = chosenRecap;
+        } else if (firstUnlocked) {
+            state.recapVoice = firstUnlocked.id;
+            recapSel.value = state.recapVoice;
         } else if (voices.length) {
             state.recapVoice = voices[0].id;
             recapSel.value = state.recapVoice;
@@ -4187,10 +4425,11 @@ function renderCuratedVoices() {
         else if (typeof refreshRecapStep4Choices === "function") refreshRecapStep4Choices();
     }
 
-    updateSelectedVoiceSummary();
+    if (typeof syncVoicePoolLockUi === "function") syncVoicePoolLockUi();
     if (typeof updateVoiceTabTierGate === "function") updateVoiceTabTierGate();
     if (typeof updateRecapPersonaVipGate === "function") updateRecapPersonaVipGate();
 }
+if (typeof window !== "undefined") window.renderCuratedVoices = renderCuratedVoices;
 
 function isFreePersonaSlug(slug) {
     const v = (state.curatedVoices || []).find(x => x.id === slug);
@@ -4299,37 +4538,6 @@ function personaCategoryName(name) {
     const m = String(name || "").match(/[\(（]([^\)）]*)[\)）]\s*$/);
     return m ? m[1].trim() : "";
 }
-
-function updateSelectedVoiceSummary() {
-    const nameEl = document.getElementById("voice-selected-name");
-    const avatarEl = document.getElementById("voice-selected-avatar");
-    if (!nameEl) return;
-    const v = (state.curatedVoices || []).find(x => x.id === state.selectedPersona);
-    if (v) {
-        nameEl.innerText = personaShortName(v.name) || v.name;
-        if (avatarEl) avatarEl.innerText = v.avatar || "🎙️";
-    } else {
-        nameEl.innerText = state.selectedPersona || "—";
-        if (avatarEl) avatarEl.innerText = "🎙️";
-    }
-}
-
-function setPersonaPickerOpen(open) {
-    const card = document.getElementById("persona-picker-card");
-    if (!card) return;
-    card.classList.toggle("picker-collapsed", !open);
-    // The picker now expands in place under the summary row, so the
-    const toggle = document.getElementById("btn-change-voice");
-    if (toggle) toggle.setAttribute("aria-expanded", open ? "true" : "false");
-}
-
-function togglePersonaPicker() {
-    haptic("selection");
-    const card = document.getElementById("persona-picker-card");
-    if (!card) return;
-    setPersonaPickerOpen(card.classList.contains("picker-collapsed"));
-}
-window.togglePersonaPicker = togglePersonaPicker;
 
 async function loadCuratedVoices() {
     try {
@@ -4748,7 +4956,6 @@ function switchVoxCPMSubMode(mode) {
     const curatedCard = document.getElementById("curated-personas-card");
     const refSection = document.getElementById("ref-audio-section");
     const pickerCard = document.getElementById("persona-picker-card");
-    const selectedRow = document.getElementById("voice-selected-row");
 
     if (mode === "curated") {
         if (state.selectedReferenceFile || state.savedCustomVoiceActiveId) {
@@ -4769,16 +4976,14 @@ function switchVoxCPMSubMode(mode) {
         if (curatedCard) curatedCard.classList.remove("hidden");
         if (refSection) refSection.classList.add("hidden");
         if (pickerCard) pickerCard.classList.remove("hidden");
-        if (selectedRow) selectedRow.classList.remove("hidden");
     } else {
         if (btnCustom) btnCustom.classList.add("active");
         if (btnCurated) btnCurated.classList.remove("active");
         if (curatedCard) curatedCard.classList.add("hidden");
         if (refSection) refSection.classList.remove("hidden");
-        // Custom mode has no persona picker / summary chip.
         if (pickerCard) pickerCard.classList.add("hidden");
-        if (selectedRow) selectedRow.classList.add("hidden");
     }
+    if (typeof syncVoicePoolLockUi === "function") syncVoicePoolLockUi();
     if (typeof updateVoiceTabTierGate === "function") updateVoiceTabTierGate();
 }
 
@@ -4850,9 +5055,30 @@ function setupVoiceStudio() {
     const refFileInput = document.getElementById("ref-audio-input");
     const refLabel = document.getElementById("ref-audio-label");
     const btnClearRef = document.getElementById("btn-clear-ref-audio");
-    const fileUploadBtn = document.querySelector(".btn-file-upload");
+    const fileUploadBtn = document.querySelector('label[for="ref-audio-input"]') || document.querySelector(".btn-file-upload");
+    if (fileUploadBtn) {
+        fileUploadBtn.addEventListener("click", (e) => {
+            if (typeof isFreeVoxcpmLocked === "function" && isFreeVoxcpmLocked()) {
+                e.preventDefault();
+                e.stopPropagation();
+                openClientVoxcpmLockNotice("clone");
+            }
+        });
+    }
     if (refFileInput) {
+        refFileInput.addEventListener("click", (e) => {
+            if (typeof isFreeVoxcpmLocked === "function" && isFreeVoxcpmLocked()) {
+                e.preventDefault();
+                e.stopPropagation();
+                openClientVoxcpmLockNotice("clone");
+            }
+        });
         refFileInput.addEventListener("change", (e) => {
+            if (typeof isFreeVoxcpmLocked === "function" && isFreeVoxcpmLocked()) {
+                refFileInput.value = "";
+                openClientVoxcpmLockNotice("clone");
+                return;
+            }
             const file = e.target.files && e.target.files[0];
             if (file) {
                 state.selectedReferenceFile = file;
@@ -5566,6 +5792,14 @@ async function refreshVoxcpmPoolDemandHint(force = false) {
         const res = await fetch("/api/voxcpm/pool-status", { headers: getAuthHeaders() });
         if (!res.ok) return;
         const data = await res.json();
+        if (data && data.voice_pool_lock) {
+            const prevJson = JSON.stringify(state.voicePoolLock || null);
+            state.voicePoolLock = data.voice_pool_lock;
+            if (JSON.stringify(state.voicePoolLock) !== prevJson) {
+                renderCuratedVoices();
+            }
+            if (typeof syncVoicePoolLockUi === "function") syncVoicePoolLockUi();
+        }
         _lastPoolHighDemand = !!(data && data.high_demand);
         if (data && data.hint_text) hintEl.textContent = data.hint_text;
         hintEl.classList.toggle("hidden", !(_lastPoolHighDemand && (state.recapTtsEngine || "voxcpm") === "voxcpm"));
@@ -5596,6 +5830,7 @@ function syncRecapEngineAreas() {
     if (ow) ow.classList.toggle("hidden", eng !== "voxcpm" || !ownActive);
     const personaRow = document.getElementById("recap-persona-select-row");
     if (personaRow) personaRow.classList.toggle("hidden", eng !== "voxcpm" || ownActive);
+    if (typeof syncVoicePoolLockUi === "function") syncVoicePoolLockUi();
     if (typeof updateRecapPersonaVipGate === "function") updateRecapPersonaVipGate();
 }
 function switchRecapCloneMode(mode) {
@@ -5723,6 +5958,12 @@ function previewRecapOwnVoice(e) {
 window.previewRecapOwnVoice = previewRecapOwnVoice;
 
 async function uploadRecapOwnVoiceFile(file) {
+    if (typeof isFreeVoxcpmLocked === "function" && isFreeVoxcpmLocked()) {
+        const input = document.getElementById("recap-own-voice-input");
+        if (input) input.value = "";
+        openClientVoxcpmLockNotice("recap");
+        return;
+    }
     state.recapOwnVoiceFile = file;
     state.recapOwnVoiceFileName = file.name || "";
     state.recapOwnVoiceRefId = null;
@@ -5761,9 +6002,31 @@ function initRecapOwnVoice() {
             }
         });
     }
+    const uploadLbl = document.getElementById("recap-own-voice-upload-btn");
+    if (uploadLbl) {
+        uploadLbl.addEventListener("click", (e) => {
+            if (typeof isFreeVoxcpmLocked === "function" && isFreeVoxcpmLocked()) {
+                e.preventDefault();
+                e.stopPropagation();
+                openClientVoxcpmLockNotice("recap");
+            }
+        });
+    }
     const input = document.getElementById("recap-own-voice-input");
     if (input) {
+        input.addEventListener("click", (e) => {
+            if (typeof isFreeVoxcpmLocked === "function" && isFreeVoxcpmLocked()) {
+                e.preventDefault();
+                e.stopPropagation();
+                openClientVoxcpmLockNotice("recap");
+            }
+        });
         input.addEventListener("change", (e) => {
+            if (typeof isFreeVoxcpmLocked === "function" && isFreeVoxcpmLocked()) {
+                input.value = "";
+                openClientVoxcpmLockNotice("recap");
+                return;
+            }
             const file = e.target.files && e.target.files[0];
             if (file) uploadRecapOwnVoiceFile(file);
         });
@@ -6057,15 +6320,27 @@ function openHkVoxcpmNoticeModal(data, onContinueLocal) {
     const labels = (data && data.labels) || {};
 
     const isDailyCap = variant === "daily_cap";
+    if (data && data.variant && !(state.user && (state.user.is_vip || state.user.is_admin))) {
+        state.voicePoolLock = {
+            locked: true,
+            variant: isDailyCap ? "daily_cap" : "pool_exhausted",
+            reset_at_utc: (data && data.reset_at_utc) || null,
+        };
+        if (typeof renderCuratedVoices === "function") renderCuratedVoices();
+        if (typeof syncVoicePoolLockUi === "function") syncVoicePoolLockUi();
+    }
     if (titleEl) {
         titleEl.textContent =
             (data && data.title) ||
             (isDailyCap ? t("hk_notice_daily_cap_title") : t("hk_notice_pool_exhausted_title"));
     }
     if (bodyEl) {
+        const fallbackCapBody = typeof getVoicePoolLockResetLabel === "function"
+            ? tf("hk_notice_daily_cap_body", { reset_time: getVoicePoolLockResetLabel(data && data.reset_at_utc) })
+            : t("hk_notice_daily_cap_body");
         bodyEl.textContent =
             (data && data.detail) ||
-            (isDailyCap ? t("hk_notice_daily_cap_body") : t("hk_notice_pool_exhausted_body"));
+            (isDailyCap ? fallbackCapBody : t("hk_notice_pool_exhausted_body"));
     }
     if (btnLocal) btnLocal.textContent = labels.continue_local_voice || t("hk_btn_continue_local_voice");
     if (btnVip) btnVip.textContent = labels.upgrade_vip || t("hk_btn_upgrade_vip");
@@ -6749,6 +7024,7 @@ function syncRecapStepsWithSource(ready) {
 
 function _cleanStep4VoiceName(raw) {
     let s = String(raw || "").trim();
+    s = s.replace(/^🔒\s*/, "").trim();
     s = s.replace(/\s*[·•]?\s*👑\s*VIP\b/gi, "").trim();
     if (typeof stripPanelEmoji === "function") s = stripPanelEmoji(s);
     // Drop trailing parenthetical descriptor or English/gender tag (e.g. "(Ko Min)", "(ကျား)", "(Male)")
@@ -10348,8 +10624,21 @@ function setupRecapVisualEditor() {
     if (recapPersonaSel && !recapPersonaSel.dataset.vcpWired) {
         recapPersonaSel.dataset.vcpWired = "1";
         recapPersonaSel.addEventListener("change", () => {
+            const picked = recapPersonaSel.value || getDefaultPersonaSlug();
+            if (typeof isVoiceSlugPoolLocked === "function" && isVoiceSlugPoolLocked(picked)) {
+                haptic("warning");
+                const safeSlug = (!isVoiceSlugPoolLocked(state.recapVoice) && state.recapVoice)
+                    ? state.recapVoice
+                    : getFirstUnlockedPersonaSlug();
+                state.recapVoice = safeSlug;
+                recapPersonaSel.value = safeSlug;
+                deselectRecapOwnVoice();
+                resyncRecapPersonaSelect();
+                if (typeof flashPoolLockBanner === "function") flashPoolLockBanner("recap");
+                return;
+            }
             haptic("selection");
-            state.recapVoice = recapPersonaSel.value || "komin";
+            state.recapVoice = picked;
             deselectRecapOwnVoice();
             resyncRecapPersonaSelect();
         });
@@ -13569,6 +13858,7 @@ function hubStatusBorder(status) {
     switch ((status || "").toUpperCase()) {
         case "SUCCESS": return "border-success-dim";
         case "FAILED": return "border-failed-dim";
+        case "CANCELLED": return "border-cancelled-dim";
         case "RUNNING": return "border-running-dim";
         case "QUEUED": return "border-warning-dim";
         default: return "";
@@ -13726,6 +14016,12 @@ function hubHistoryDetailHtml(j) {
             }
         }
         actions += ` <button type="button" onclick="deleteHistoryItem('${j.id}')" class="history-dl-link">${t("btn_delete_history")}</button>`;
+    } else if (j.status === "CANCELLED") {
+        actions = `<span class="vcp-badge vcp-badge-warning status-cancelled">🚫 ${escapeHtml(t("hist_status_cancelled"))}</span>`;
+        if (isRecap && j.recap_config) {
+            actions += ` <button type="button" onclick="rerunRecapFromHistory('${j.id}')" class="history-dl-link">${t("btn_rerun_recap")}</button>`;
+        }
+        actions += ` <button type="button" onclick="deleteHistoryItem('${j.id}')" class="history-dl-link">${t("btn_delete_history")}</button>`;
     } else if (j.status === "RUNNING" || j.status === "QUEUED") {
         actions = isRecap
             ? `<button type="button" onclick="openRecapDetail('${j.id}')" class="history-dl-link">${t("hist_track_recap")}</button> <button type="button" onclick="cancelRecapJob('${j.id}')" class="history-dl-link">${t("btn_cancel_job")}</button>`
@@ -13758,8 +14054,8 @@ function hubHistoryDetailHtml(j) {
         // the detail opens (see wireHubDetailAudio).
         inner += `<div class="hub-detail-player"><audio class="hub-detail-audio" controls preload="none" data-auth-src="${j.download_url}"></audio></div>`;
     }
-    // Batch L: terminal SUCCESS/CANCELLED items also get re-run
-    if (j.status === "SUCCESS" || j.status === "CANCELLED") {
+    // Batch L: terminal SUCCESS items also get re-run/delete (CANCELLED handled above)
+    if (j.status === "SUCCESS") {
         if (isRecap && j.recap_config) {
             actions += ` <button type="button" onclick="rerunRecapFromHistory('${j.id}')" class="history-dl-link">${t("btn_rerun_recap")}</button>`;
         }
@@ -14541,6 +14837,10 @@ window.syncSavedCustomVoiceUi = syncSavedCustomVoiceUi;
 
 function applySavedCustomVoiceToVoice() {
     if (!state.savedCustomVoiceId) return;
+    if (typeof isFreeVoxcpmLocked === "function" && isFreeVoxcpmLocked()) {
+        openClientVoxcpmLockNotice("clone");
+        return;
+    }
     if (typeof switchVoxCPMSubMode === "function") switchVoxCPMSubMode("custom");
     state.selectedReferenceFile = null;
     state.savedCustomVoiceActiveId = state.savedCustomVoiceId;
@@ -14557,6 +14857,10 @@ window.applySavedCustomVoiceToVoice = applySavedCustomVoiceToVoice;
 
 function applySavedCustomVoiceToRecap() {
     if (!state.savedCustomVoiceId) return;
+    if (typeof isFreeVoxcpmLocked === "function" && isFreeVoxcpmLocked()) {
+        openClientVoxcpmLockNotice("recap");
+        return;
+    }
     state.recapOwnVoiceRefId = state.savedCustomVoiceId;
     state.recapOwnVoiceFile = null;
     state.recapOwnVoiceFileName = state.savedCustomVoiceName || "Saved Custom Voice";

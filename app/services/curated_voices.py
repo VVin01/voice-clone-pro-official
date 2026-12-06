@@ -717,6 +717,7 @@ def list_curated_voices(
             "avatar": v["avatar"],
             "sample_audio_url": f"/api/voices/sample/{v['id']}",
             "tier_required": tier_req,
+            "pool_dependent": not is_nara_slot,
         })
     return result
 

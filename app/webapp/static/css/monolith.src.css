@@ -7281,6 +7281,277 @@ body.lang-my #tab-admin {
 .hk-notice-actions .btn {
   width: 100%;
 }
+/* ── UI Round (2026-12-07): Simplified Persona Pickers, Pool Lock Banner & History Fixes ── */
+#tab-voice #persona-picker-card:not(.hidden) {
+    display: block;
+    margin-top: 8px;
+}
+#tab-voice #curated-personas-card:not(.hidden) {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+}
+#tab-voice #voice-persona-select-row,
+#tab-recap #recap-persona-select-row:not(.hidden) {
+    width: 100%;
+}
+#tab-recap #recap-persona-select-row:not(.hidden) {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+}
+#tab-voice #curated-personas-card .preview-btn-row {
+    margin-top: 0 !important;
+    width: 100%;
+}
+#tab-voice #btn-voice-persona-preview,
+#tab-recap #btn-recap-persona-preview {
+    width: 100%;
+}
+
+.vcp-pool-lock-banner {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
+    margin: 0 0 4px 0;
+    border-radius: 14px;
+    background: rgba(254, 243, 199, 0.86);
+    border: 1px solid rgba(217, 119, 6, 0.34);
+    color: #78350F;
+    box-sizing: border-box;
+}
+.vcp-pool-lock-banner.hidden {
+    display: none !important;
+}
+html[data-theme="dark"] .vcp-pool-lock-banner,
+html[data-theme="dark"] body .vcp-pool-lock-banner {
+    background: rgba(120, 53, 15, 0.32);
+    border-color: rgba(251, 191, 36, 0.38);
+    color: #FEF3C7;
+}
+html.lite .vcp-pool-lock-banner {
+    background: #FFFBEB !important;
+}
+html[data-theme="dark"].lite .vcp-pool-lock-banner {
+    background: #291D12 !important;
+}
+.vcp-pool-lock-text {
+    font-size: 12.5px;
+    line-height: 1.62;
+    font-weight: 600;
+    word-break: break-word;
+}
+html[lang="my"] .vcp-pool-lock-text,
+body.lang-my .vcp-pool-lock-text {
+    font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, sans-serif;
+    line-height: 1.78;
+}
+.vcp-pool-lock-cta {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    min-height: 36px;
+    padding: 6px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    font-weight: 700;
+    line-height: 1.45;
+    color: #FFFFFF !important;
+    background: linear-gradient(135deg, #D97706 0%, #B45309 100%) !important;
+    border: 1px solid rgba(255, 255, 255, 0.22) !important;
+    cursor: pointer;
+    white-space: nowrap;
+    box-sizing: border-box;
+    transition: transform 0.14s ease, opacity 0.14s ease;
+}
+html[lang="my"] .vcp-pool-lock-cta,
+body.lang-my .vcp-pool-lock-cta {
+    font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, sans-serif;
+    line-height: 1.68;
+    padding: 6px 14px 8px;
+}
+.vcp-pool-lock-cta:active {
+    transform: translateY(1px);
+}
+@media (min-width: 520px) {
+    .vcp-pool-lock-banner {
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+    }
+    .vcp-pool-lock-cta {
+        width: auto;
+        flex: 0 0 auto;
+    }
+}
+@keyframes vcpPoolBannerFlash {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, 0); }
+    45% { box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.45); }
+}
+.vcp-pool-lock-banner.is-flashing {
+    animation: vcpPoolBannerFlash 0.55s ease 2;
+}
+@media (prefers-reduced-motion: reduce) {
+    .vcp-pool-lock-banner.is-flashing {
+        animation: none;
+        outline: 2px solid rgba(245, 158, 11, 0.65);
+    }
+}
+
+/* §2.1 History heading beside Back button in one balanced row */
+#tab-history .pane-header,
+html[data-theme] body #tab-history .pane-header,
+html.lite[data-theme] body #tab-history .pane-header {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    gap: 12px !important;
+    padding: 4px 2px 6px !important;
+    margin-bottom: 0 !important;
+    overflow: visible !important;
+}
+#tab-history .pane-header .vcp-subview-back-btn,
+html[data-theme] body #tab-history .pane-header .vcp-subview-back-btn,
+html.lite[data-theme] body #tab-history .pane-header .vcp-subview-back-btn {
+    align-self: center !important;
+    flex: 0 0 auto !important;
+    margin: 0 !important;
+    min-height: 38px !important;
+}
+#tab-history .pane-header h2,
+html[data-theme] body #tab-history .pane-header h2,
+html.lite[data-theme] body #tab-history .pane-header h2 {
+    margin: 0 !important;
+    padding: 2px 0 !important;
+    font-size: 19px !important;
+    font-weight: 800 !important;
+    line-height: 1.65 !important;
+    white-space: nowrap !important;
+    overflow: visible !important;
+}
+html[lang="my"] #tab-history .pane-header h2,
+html[lang="my"][data-theme] body #tab-history .pane-header h2 {
+    font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, sans-serif !important;
+    line-height: 1.78 !important;
+    padding: 3px 0 4px !important;
+}
+
+/* §2.2 History filter pills — strictly ONE non-wrapping row at 360/384/390px and desktop */
+#tab-history .hub-filter-row,
+html[data-theme] body #tab-history .hub-filter-row,
+html.lite[data-theme] body #tab-history .hub-filter-row {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    gap: 5px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    padding: 2px 0 4px !important;
+    box-sizing: border-box !important;
+    overflow: visible !important;
+}
+#tab-history .hub-filter-chip,
+#tab-history .hub-refresh-chip,
+html[data-theme] body #tab-history .hub-filter-chip,
+html[data-theme] body #tab-history .hub-refresh-chip,
+html.lite[data-theme] body #tab-history .hub-filter-chip,
+html.lite[data-theme] body #tab-history .hub-refresh-chip {
+    flex: 0 0 auto !important;
+    min-width: 0 !important;
+    white-space: nowrap !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+}
+@media (max-width: 430px) {
+    #tab-history .hub-filter-row,
+    html[data-theme] body #tab-history .hub-filter-row,
+    html.lite[data-theme] body #tab-history .hub-filter-row {
+        justify-content: space-between !important;
+        gap: 3px !important;
+    }
+    #tab-history .hub-filter-chip,
+    #tab-history .hub-refresh-chip,
+    html[data-theme] body #tab-history .hub-filter-chip,
+    html[data-theme] body #tab-history .hub-refresh-chip,
+    html.lite[data-theme] body #tab-history .hub-filter-chip,
+    html.lite[data-theme] body #tab-history .hub-refresh-chip {
+        min-height: 36px !important;
+        padding: 5px 6px !important;
+        gap: 2.5px !important;
+        font-size: 10.75px !important;
+        line-height: 1.45 !important;
+        margin-left: 0 !important;
+    }
+    html[lang="my"] #tab-history .hub-filter-chip,
+    html[lang="my"] #tab-history .hub-refresh-chip,
+    html[lang="my"][data-theme] body #tab-history .hub-filter-chip,
+    html[lang="my"][data-theme] body #tab-history .hub-refresh-chip,
+    html.lite[lang="my"][data-theme] body #tab-history .hub-filter-chip,
+    html.lite[lang="my"][data-theme] body #tab-history .hub-refresh-chip {
+        min-height: 37px !important;
+        padding: 4px 5.5px 7px !important;
+        font-size: 10.25px !important;
+        line-height: 1.72 !important;
+    }
+}
+@media (max-width: 372px) {
+    #tab-history .hub-filter-row,
+    html[data-theme] body #tab-history .hub-filter-row,
+    html.lite[data-theme] body #tab-history .hub-filter-row {
+        gap: 2px !important;
+    }
+    #tab-history .hub-filter-chip,
+    #tab-history .hub-refresh-chip,
+    html[data-theme] body #tab-history .hub-filter-chip,
+    html[data-theme] body #tab-history .hub-refresh-chip,
+    html.lite[data-theme] body #tab-history .hub-filter-chip,
+    html.lite[data-theme] body #tab-history .hub-refresh-chip {
+        padding: 4px 5px !important;
+        gap: 2px !important;
+        font-size: 10.25px !important;
+    }
+    html[lang="my"] #tab-history .hub-filter-chip,
+    html[lang="my"] #tab-history .hub-refresh-chip,
+    html[lang="my"][data-theme] body #tab-history .hub-filter-chip,
+    html[lang="my"][data-theme] body #tab-history .hub-refresh-chip,
+    html.lite[lang="my"][data-theme] body #tab-history .hub-filter-chip,
+    html.lite[lang="my"][data-theme] body #tab-history .hub-refresh-chip {
+        padding: 4px 4.5px 6.5px !important;
+        font-size: 9.85px !important;
+        line-height: 1.70 !important;
+    }
+}
+
+/* §2.3 Cancelled job card & chip styling */
+.hub-row.border-cancelled-dim,
+.history-item.border-cancelled-dim {
+    border-color: rgba(100, 116, 139, 0.34) !important;
+}
+html[data-theme="dark"] .hub-row.border-cancelled-dim,
+html[data-theme="dark"] .history-item.border-cancelled-dim {
+    border-color: rgba(148, 163, 184, 0.36) !important;
+}
+.vcp-badge.status-cancelled {
+    background: rgba(100, 116, 139, 0.14) !important;
+    color: #334155 !important;
+    border: 1px solid rgba(100, 116, 139, 0.30) !important;
+}
+html[data-theme="dark"] .vcp-badge.status-cancelled,
+html[data-theme="dark"] body .vcp-badge.status-cancelled {
+    background: rgba(148, 163, 184, 0.18) !important;
+    color: #E2E8F0 !important;
+    border-color: rgba(148, 163, 184, 0.34) !important;
+}
+
 
 
 

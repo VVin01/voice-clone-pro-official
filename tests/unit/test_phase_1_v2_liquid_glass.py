@@ -181,6 +181,11 @@ _RETIRED_VIP_STATIC_IDS = {
     # Admin / UI Fix Round (2026-12-03 A1: status/timeframe pill rows replaced with dual selects)
     "adm-hist-timeframe-chips", "adm-jobs-status-filters",
     "cnt-active", "cnt-failed", "cnt-success", "cnt-total",
+    # UI Round (2026-12-07 §1.1: simplified flat persona picker removes summary row & change button)
+    "btn-change-voice",
+    "voice-selected-avatar",
+    "voice-selected-name",
+    "voice-selected-row",
 }
 _RETIRED_VIP_STATIC_ONCLICKS = {
     "copyAccount('09790760003')",
@@ -231,6 +236,11 @@ _RETIRED_VIP_STATIC_ONCLICKS = {
     "setAdminHistFilter('timeframe', 'all')", "setAdminJobsStatus('FAILED')",
     "setAdminJobsStatus('SUCCESS')", "setAdminJobsStatus('active')",
     "setAdminJobsStatus('all')",
+    # UI Round (2026-12-07 §1.1: simplified flat persona picker removes gender filter chips & collapse toggle)
+    "filterPersonas('all')",
+    "filterPersonas('female')",
+    "filterPersonas('male')",
+    "togglePersonaPicker()",
 }
 
 

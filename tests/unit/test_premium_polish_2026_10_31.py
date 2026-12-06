@@ -131,10 +131,8 @@ def test_sticky_cta_bars_mirror_real_buttons():
 # ── P8/P9/P10/P12 ──────────────────────────────────────────────────────
 
 def test_p8_filter_chips_and_expander_i18n():
-    for key in ("persona_filter_all", "persona_filter_male", "persona_filter_female",
-                "voices_show_all", "voices_hide_all"):
+    for key in ("voices_show_all", "voices_hide_all"):
         assert f'data-i18n="{key}"' in INDEX_HTML or key in APP_JS
-    assert 'data-i18n="persona_filter_all"' in INDEX_HTML
     assert 'data-i18n="voices_show_all"' in INDEX_HTML
     assert 't("voices_hide_all")' in APP_JS
 

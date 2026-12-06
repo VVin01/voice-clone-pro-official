@@ -3248,6 +3248,85 @@ def yangon_day_start_utc(now_ts: float | None = None) -> datetime:
     return mmt_midnight.astimezone(timezone.utc)
 
 
+_MY_DIGITS_MAP = str.maketrans("0123456789", "၀၁၂၃၄၅၆၇၈၉")
+
+
+def to_burmese_digits(val: Any) -> str:
+    """Convert ASCII digits ``0-9`` in ``val`` to Burmese numerals ``၀-၉``."""
+    return str(val).translate(_MY_DIGITS_MAP)
+
+
+def next_yangon_midnight_utc(now_ts: float | None = None) -> datetime:
+    """Return UTC-aware ``datetime`` corresponding to the next 00:00:00 ``Asia/Yangon``."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    mmt_dt = datetime.fromtimestamp(ts, tz=_yangon_tz())
+    next_mmt_midnight = mmt_dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    return next_mmt_midnight.astimezone(timezone.utc)
+
+
+def _yangon_period_word_my(hour24: int) -> str:
+    """Return Yangon local time period word per §1.4:
+    မနက် 05:00–10:59, နေ့လယ် 11:00–12:59, နေ့ခင်း 13:00–16:59,
+    ညနေ 17:00–18:59, ည 19:00–04:59.
+    """
+    h = int(hour24) % 24
+    if 5 <= h <= 10:
+        return "မနက်"
+    if 11 <= h <= 12:
+        return "နေ့လယ်"
+    if 13 <= h <= 16:
+        return "နေ့ခင်း"
+    if 17 <= h <= 18:
+        return "ညနေ"
+    return "ည"
+
+
+def format_yangon_time_i18n(
+    target_ts: float | datetime,
+    *,
+    now_ts: float | None = None,
+    lang: str = "my",
+) -> str:
+    """Format ``target_ts`` in ``Asia/Yangon`` per §1.4 with zero mixed-language tokens."""
+    tz = _yangon_tz()
+    now_epoch = time.time() if now_ts is None else float(now_ts)
+    if isinstance(target_ts, datetime):
+        tgt_dt = (
+            target_ts.astimezone(tz)
+            if target_ts.tzinfo is not None
+            else target_ts.replace(tzinfo=timezone.utc).astimezone(tz)
+        )
+    else:
+        tgt_dt = datetime.fromtimestamp(float(target_ts), tz=tz)
+    now_dt = datetime.fromtimestamp(now_epoch, tz=tz)
+    day_delta = (tgt_dt.date() - now_dt.date()).days
+
+    h24 = tgt_dt.hour
+    minute = tgt_dt.minute
+    h12 = h24 % 12 or 12
+
+    if str(lang or "my").lower().startswith("en"):
+        ampm = "AM" if h24 < 12 else "PM"
+        clock_en = f"{h12}:{minute:02d} {ampm}"
+        if day_delta <= 0:
+            day_en = "today"
+        elif day_delta == 1:
+            day_en = "tomorrow"
+        else:
+            day_en = f"in {day_delta} days"
+        return f"{clock_en} {day_en}"
+
+    period_my = _yangon_period_word_my(h24)
+    clock_my = to_burmese_digits(f"{h12}:{minute:02d}")
+    if day_delta <= 0:
+        day_my = "ဒီနေ့"
+    elif day_delta == 1:
+        day_my = "မနက်ဖြန်"
+    else:
+        day_my = f"နောက် {to_burmese_digits(day_delta)} ရက်"
+    return f"{day_my} {period_my} {clock_my}"
+
+
 def _parse_id_csv(raw: Any) -> set[int]:
     if isinstance(raw, (set, list, tuple)):
         out: set[int] = set()
@@ -3768,6 +3847,9 @@ __all__ = [
     "estimate_refill_eta_label",
     "estimate_voxcpm_units_and_budget",
     "evaluate_voxcpm_admission",
+    "format_yangon_time_i18n",
+    "next_yangon_midnight_utc",
+    "to_burmese_digits",
     "get_drift_stats",
     "get_session_space_floor",
     "get_space_cooldown_until",

@@ -564,14 +564,14 @@
     "refer_share_btn": "📤 Share",
     "refer_share_invite_text": "Try Voice Clone Pro — AI Voice Cloning · Movie Recap · Media Downloader!",
     "dp_btn_local_voice": "🎙️ Continue now with a free system voice",
-    "hk_notice_daily_cap_title": "Today's free clone minutes are finished",
-    "hk_notice_daily_cap_body": "Your {cap_min} min free Voice Clone allowance for today is used up. You can continue right now using a free system voice from your remaining daily minutes, upgrade to VIP for unlimited Voice Clone, or cancel (0 seconds deducted).",
-    "hk_notice_pool_exhausted_title": "Today's free clone pool is finished",
-    "hk_notice_pool_exhausted_body": "Today's free Voice Clone pool is finished and returns tomorrow. You can continue right now with a free system voice, upgrade to VIP for priority access, or cancel (0 seconds deducted).",
-    "hk_btn_continue_local_voice": "Continue with a free system voice",
-    "hk_btn_upgrade_vip": "Upgrade to VIP",
+    "hk_notice_daily_cap_title": "Daily Clone voice time reached",
+    "hk_notice_daily_cap_body": "Your daily Clone voice time is used up and resets at {reset_time}. Choose another voice right now or upgrade to Paid to continue (0 seconds deducted).",
+    "hk_notice_pool_exhausted_title": "Clone voices are currently busy",
+    "hk_notice_pool_exhausted_body": "Clone voices are temporarily busy due to high demand. Choose another voice right now or upgrade to Paid for priority access (0 seconds deducted).",
+    "hk_btn_continue_local_voice": "Choose another voice",
+    "hk_btn_upgrade_vip": "Upgrade to Paid",
     "hk_btn_cancel": "Cancel",
-    "hk_own_voice_runtime_prompt": "We did not switch your own voice automatically (0 seconds deducted). If you want, tap below to render your saved text in a free system voice instead.",
-    "hk_local_optin_queued": "Queued with a free system voice!",
-    "hk_local_optin_failed": "Could not queue with a free system voice. Please check your remaining balance."
+    "hk_own_voice_runtime_prompt": "We did not switch your own voice automatically (0 seconds deducted). Tap below if you would like to render your saved text with another voice instead.",
+    "hk_local_optin_queued": "Queued with the selected voice!",
+    "hk_local_optin_failed": "Could not queue job. Please check your remaining balance."
 }

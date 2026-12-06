@@ -3757,6 +3757,92 @@ def _serialize_voice_choice_meta(raw_state: Any, lang: str = "my") -> Optional[d
     return out
 
 
+def _eval_free_pool_exhausted_sync(uid: int, hk_active: bool) -> bool:
+    """Thread-safe sync helper mirroring submit-time VoxCPM pool admission for free users."""
+    from app.services.voice_chunking import is_clone_session_slices_enabled
+
+    slices_on = is_clone_session_slices_enabled()
+    est_units, gate_s, needed_gpu_s = _hf_ledger.estimate_voxcpm_units_and_budget(
+        kind="clone",
+        text="မင်္ဂလာပါ",
+    )
+    if slices_on:
+        admission = _hf_ledger.evaluate_voxcpm_admission(
+            kind="clone",
+            is_paid=False,
+            units=est_units,
+            est_audio_seconds=5.0,
+            gate_s=gate_s,
+            needed_gpu_s=needed_gpu_s,
+        )
+    else:
+        admission = _hf_ledger.evaluate_voxcpm_admission(
+            kind="clone",
+            is_paid=False,
+            units=est_units,
+            est_audio_seconds=5.0,
+        )
+    if admission.admitted:
+        return False
+    if hk_active:
+        from app.services.voxcpm_engine import get_available_hf_tokens
+
+        if _hf_ledger.has_eligible_or_assigned_home_key(uid, get_available_hf_tokens()):
+            return False
+    return True
+
+
+async def _compute_free_voxcpm_picker_lock(
+    db: Optional[AsyncSession],
+    user: Optional[User],
+    *,
+    is_paid_override: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Compute picker-level VoxCPM lock state for free users (§1.2 State A / State B).
+    Paid and Admin accounts are never locked."""
+    unlocked = {"locked": False, "variant": None, "reset_at_utc": None}
+    if user is None or getattr(user, "id", None) is None:
+        return unlocked
+    uid = int(user.id)
+    is_paid = (
+        bool(is_paid_override)
+        if is_paid_override is not None
+        else (
+            getattr(user, "account_category", None) == AccountCategory.PURCHASED.value
+            or settings.is_admin(uid)
+        )
+    )
+    if is_paid:
+        return unlocked
+
+    hk_active = _hf_ledger.is_hf_home_key_active_for_user(uid)
+    if hk_active and db is not None:
+        from app.services.queue import get_user_daily_voxcpm_used_seconds
+
+        cap_s = _hf_ledger.get_free_daily_voxcpm_cap_seconds()
+        if cap_s > 0:
+            used_s = await get_user_daily_voxcpm_used_seconds(db, uid)
+            if (float(cap_s) - float(used_s)) < 1.0:
+                next_mid = _hf_ledger.next_yangon_midnight_utc()
+                return {
+                    "locked": True,
+                    "variant": "daily_cap",
+                    "reset_at_utc": next_mid.isoformat(),
+                    "voxcpm_cap_seconds": int(cap_s),
+                }
+
+    if db is not None:
+        await _end_clean_readonly_txn(db)
+    pool_locked = await asyncio.to_thread(_eval_free_pool_exhausted_sync, uid, hk_active)
+    if pool_locked:
+        return {
+            "locked": True,
+            "variant": "pool_exhausted",
+            "reset_at_utc": None,
+        }
+    return unlocked
+
+
 def _build_free_voxcpm_notice_response(
     *,
     variant: str,
@@ -3781,6 +3867,8 @@ def _build_free_voxcpm_notice_response(
         preset_voice=preset_voice,
         gender_preset=gender_preset,
     )
+    next_mid = _hf_ledger.next_yangon_midnight_utc()
+    reset_label = _hf_ledger.format_yangon_time_i18n(next_mid, lang=lang)
     if variant == "daily_cap":
         title_key = "hk_notice_daily_cap_title"
         body_key = "hk_notice_daily_cap_body"
@@ -3794,7 +3882,13 @@ def _build_free_voxcpm_notice_response(
             "variant": variant,
             "context": context,
             "title": t(title_key, lang),
-            "detail": t(body_key, lang, cap_min=max(1, round(cap_s / 60.0))),
+            "detail": t(
+                body_key,
+                lang,
+                cap_min=max(1, round(cap_s / 60.0)),
+                reset_time=reset_label,
+            ),
+            "reset_at_utc": next_mid.isoformat() if variant == "daily_cap" else None,
             "is_own_voice": bool(is_own_voice),
             "suggested_local_voice": suggested_local,
             "voxcpm_cap_seconds": cap_s,
@@ -4239,6 +4333,11 @@ async def get_user_profile(
 
     is_vip = (wallet_snap["account_category"] == "PURCHASED") or is_admin
     seconds_left = int(wallet_snap["available_voice_seconds"])
+    voice_pool_lock = await _compute_free_voxcpm_picker_lock(
+        db,
+        user,
+        is_paid_override=is_vip,
+    )
 
     return {
         "id": user.id,
@@ -4281,6 +4380,7 @@ async def get_user_profile(
         "character_limit_purchased": int(getattr(settings, "character_limit_purchased", 15000) or 15000),
         "free_daily_allowance_seconds": int(getattr(settings, "free_daily_allowance_seconds", 300) or 300),
         "persona_tier_gate_enabled": bool(getattr(settings, "nara_tier_restructure_enabled", False)),
+        "voice_pool_lock": voice_pool_lock,
         "free_default_persona": (
             next(
                 (v for v in ("kobanyar", "htetmyat", "shoon", "thazin") if is_nara_voice_enabled(v)),
@@ -5383,15 +5483,17 @@ class VoiceChoiceActionRequest(BaseModel):
 @api_router.get("/voxcpm/pool-status")
 async def get_voxcpm_pool_status(
     user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db_session),
 ):
-    """Return read-only VoxCPM pool watermark status for Mini App Recap Step 3 (Part 7).
+    """Return read-only VoxCPM pool watermark status and picker lock state.
     Never exposes raw tokens or token digests."""
     lang = user.language_code or "my"
+    voice_pool_lock = await _compute_free_voxcpm_picker_lock(db, user)
+    await _end_clean_readonly_txn(db)
 
     def _read_pool_status() -> tuple[Any, str]:
         m = _hf_ledger.compute_pool_metrics()
-        e = _hf_ledger.estimate_refill_eta_label() if m.seeded else ""
-        return m, e
+        return m, ""
 
     metrics, eta = await asyncio.to_thread(_read_pool_status)
     return {
@@ -5403,6 +5505,7 @@ async def get_voxcpm_pool_status(
         "high_demand": bool(metrics.high_demand_hint),
         "eta": eta,
         "hint_text": t("recap_clone_high_demand_hint", lang) if metrics.high_demand_hint else "",
+        "voice_pool_lock": voice_pool_lock,
     }
 
 
@@ -14841,7 +14944,7 @@ async def get_user_history(
         .where(
             Job.user_id == user.id,
             Job.created_at >= cutoff,
-            Job.status.in_([JobStatus.SUCCESS.value, JobStatus.FAILED.value]),
+            Job.status.in_([JobStatus.SUCCESS.value, JobStatus.FAILED.value, JobStatus.CANCELLED.value]),
         )
         .order_by(Job.created_at.desc())
         .limit(60)
@@ -14980,7 +15083,7 @@ async def get_user_history(
             else:
                 _fb_used, _fb_segs = False, []
         else:
-            _fb_used, _fb_segs = j.engine == "edge_fallback", []
+            _fb_used, _fb_segs = (j.status == JobStatus.SUCCESS.value and j.engine == "edge_fallback"), []
             # Batch BU: the persisted reference auto-trim flag (voice
             # jobs only; recap entries never carry one).
             _ref_trimmed = bool(getattr(j, "reference_trimmed", False))

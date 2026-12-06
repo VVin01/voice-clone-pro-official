@@ -1139,15 +1139,20 @@ def _queued_job_eligibility_predicates(
             ]
         )
     if engine_filter:
+        engine_pred = (
+            Job.engine.in_(("voxcpm", "nara"))
+            if engine_filter == "voxcpm"
+            else (Job.engine == engine_filter)
+        )
         if allow_recap:
             preds.append(
-                (Job.engine == engine_filter)
+                engine_pred
                 | (Job.job_type == JobType.RECAP.value)
                 | (Job.engine == "recap")
                 | (Job.id.startswith("rc_"))
             )
         else:
-            preds.append(Job.engine == engine_filter)
+            preds.append(engine_pred)
 
     if skip_local_source:
         preds.append(

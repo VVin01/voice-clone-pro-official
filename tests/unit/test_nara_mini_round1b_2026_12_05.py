@@ -529,8 +529,8 @@ function mkEl(id, tag = "div") {{
 const els = {{}};
 for (const id of [
     "voice-persona-select", "recap-persona-select", "btn-submode-curated", "btn-submode-custom",
-    "curated-personas-card", "ref-audio-section", "persona-picker-card", "voice-selected-row",
-    "voice-selected-name", "voice-selected-avatar", "voice-own-vip-hint", "voice-persona-vip-hint",
+    "curated-personas-card", "ref-audio-section", "persona-picker-card",
+    "voice-own-vip-hint", "voice-persona-vip-hint",
     "btn-generate-voice", "btn-voice-persona-preview", "recap-own-voice-vip-hint",
     "recap-persona-vip-hint", "btn-start-recap", "btn-recap-persona-preview",
     "recap-own-voice-wrap", "recap-persona-select-row", "btn-recap-clone-own", "btn-recap-clone-persona",
@@ -576,7 +576,7 @@ const neededFns = [
     "personaShortName", "formatPersonaOptionLabel", "renderCuratedVoices", "isFreePersonaSlug",
     "getDefaultPersonaSlug", "isPersonaTierGateActive", "_applyTierButtonLock",
     "updateVoiceTabTierGate", "updateRecapPersonaVipGate", "applyPersonaTierDefaultsAndGates",
-    "updateSelectedVoiceSummary", "setPersonaPickerOpen", "switchVoxCPMSubMode",
+    "switchVoxCPMSubMode",
     "syncRecapEngineAreas", "_cleanStep4VoiceName",
 ];
 // Extract function declarations via regex slice from app.js
@@ -601,7 +601,11 @@ const freeSwappedPersona = ctx.state.selectedPersona;
 const freeSwappedRecap = ctx.state.recapVoice;
 const freeSubMode = ctx.state.voxcpmSubMode;
 const vipLabel = ctx.formatPersonaOptionLabel(ctx.state.curatedVoices[1]);
-const cleanVipLabel = ctx._cleanStep4VoiceName(vipLabel);
+ctx.state.voicePoolLock = {{ locked: true, variant: "pool_exhausted", reset_at_utc: null }};
+const lockedVipLabel = ctx.formatPersonaOptionLabel(ctx.state.curatedVoices[1]);
+const unlockedLocalLabel = ctx.formatPersonaOptionLabel(ctx.state.curatedVoices[0]);
+ctx.state.voicePoolLock = {{ locked: false, variant: null, reset_at_utc: null }};
+const cleanVipLabel = ctx._cleanStep4VoiceName(lockedVipLabel);
 
 // Free picks VIP persona -> hint shown, Generate disabled, Preview stays unlocked!
 ctx.state.selectedPersona = "komin";
@@ -635,7 +639,7 @@ ctx.renderAdminLocalCpuTts({{
 }});
 
 console.log(JSON.stringify({{
-    freeSwappedPersona, freeSwappedRecap, freeSubMode, vipLabel, cleanVipLabel,
+    freeSwappedPersona, freeSwappedRecap, freeSubMode, vipLabel, lockedVipLabel, unlockedLocalLabel, cleanVipLabel,
     ownHintHiddenWhenCurated, personaHintHiddenWhenVip, voiceBtnDisabledVip, voicePreviewDisabled,
     admHealth: els["adm-local-tts-health-val"].innerText,
     admJobs: els["adm-local-tts-jobs-val"].innerText,
@@ -647,8 +651,10 @@ console.log(JSON.stringify({{
     assert out["freeSwappedPersona"] == "kobanyar"
     assert out["freeSwappedRecap"] == "kobanyar"
     assert out["freeSubMode"] == "curated"
-    assert "👑 VIP" in out["vipLabel"]
-    assert "👑" not in out["cleanVipLabel"] and "VIP" not in out["cleanVipLabel"]
+    assert "👑 VIP" not in out["vipLabel"] and out["vipLabel"] == "ကိုမင်း (ကျား)"
+    assert out["lockedVipLabel"].startswith("🔒 ") and "👑 VIP" not in out["lockedVipLabel"]
+    assert not out["unlockedLocalLabel"].startswith("🔒 ")
+    assert "🔒" not in out["cleanVipLabel"] and "👑" not in out["cleanVipLabel"] and "VIP" not in out["cleanVipLabel"]
     assert out["ownHintHiddenWhenCurated"] is True
     assert out["personaHintHiddenWhenVip"] is False
     assert out["voiceBtnDisabledVip"] is True

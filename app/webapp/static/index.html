@@ -762,22 +762,13 @@
                             </button>
                         </div>
 
-                        <!-- Selected voice summary (compact UX): shown in Persona mode -->
-                        <div class="voice-selected-row hidden" id="voice-selected-row">
-                            <span class="vsr-label" data-i18n="voice_selected_label">ရွေးထားသောအသံ</span>
-                            <span class="vsr-avatar" id="voice-selected-avatar">🎙️</span>
-                            <span class="vsr-name" id="voice-selected-name">—</span>
-                            <button type="button" class="mini-chip vsr-change" id="btn-change-voice" onclick="togglePersonaPicker()" aria-expanded="false" aria-controls="persona-picker-card" data-i18n="voice_change">ပြောင်းမည်</button>
-                        </div>
-
-                        <!-- Persona picker (compact UX): single dropdown with gender filter chips -->
-                        <div class="persona-picker-card picker-collapsed hidden" id="persona-picker-card">
+                        <!-- Persona picker: single flat dropdown + preview button -->
+                        <div class="persona-picker-card hidden" id="persona-picker-card">
                             <div id="curated-personas-card" class="hidden">
                                 <div id="voice-persona-vip-hint" class="vip-upsell-inline hidden" role="button" tabindex="0" onclick="switchTab('tab-vip')" data-i18n="voice_vip_persona_hint">👑 ရွေးချယ်ထားသော Persona အသံသည် VIP အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။ နမူနာကို နားထောင်ကြည့်နိုင်ပြီး အသုံးပြုရန် VIP ဝယ်ယူပါ ›</div>
-                                <div class="persona-filter-row">
-                                    <button type="button" class="filter-chip active" data-filter="all" onclick="filterPersonas('all')" data-i18n="persona_filter_all">🌟 အားလုံး</button>
-                                    <button type="button" class="filter-chip" data-filter="male" onclick="filterPersonas('male')" data-i18n="persona_filter_male">👨 ယောက်ျားလေး</button>
-                                    <button type="button" class="filter-chip" data-filter="female" onclick="filterPersonas('female')" data-i18n="persona_filter_female">👩 မိန်းကလေး</button>
+                                <div class="vcp-pool-lock-banner hidden" id="voice-pool-lock-banner" role="status" aria-live="polite">
+                                    <span class="vcp-pool-lock-text" id="voice-pool-lock-text"></span>
+                                    <button type="button" class="vcp-pool-lock-cta" id="btn-voice-pool-upgrade" onclick="switchTab('tab-vip')" data-i18n="picker_lock_btn_upgrade">Paid အဆင့်တင်</button>
                                 </div>
                                 <div class="persona-select-row" id="voice-persona-select-row">
                                     <select id="voice-persona-select" class="studio-select glass-dropdown" data-i18n-aria="voice_step2_select" aria-label="Select Persona Voice"></select>
@@ -1754,7 +1745,10 @@
                                 <!-- SECOND: Persona Voices Dropdown + Full-Width Preview Button -->
                                 <div class="recap-persona-wrap mt-2" id="recap-persona-select-row">
                                     <div id="recap-persona-vip-hint" class="vip-upsell-inline hidden" role="button" tabindex="0" onclick="switchTab('tab-vip')" data-i18n="voice_vip_persona_hint">👑 ရွေးချယ်ထားသော Persona အသံသည် VIP အသုံးပြုသူများအတွက်သာ ဖြစ်ပါသည်။ နမူနာကို နားထောင်ကြည့်နိုင်ပြီး အသုံးပြုရန် VIP ဝယ်ယူပါ ›</div>
-                                    <span class="spec-lbl" data-i18n="recap_persona_select_label">Persona အသံများ:</span>
+                                    <div class="vcp-pool-lock-banner hidden" id="recap-pool-lock-banner" role="status" aria-live="polite">
+                                        <span class="vcp-pool-lock-text" id="recap-pool-lock-text"></span>
+                                        <button type="button" class="vcp-pool-lock-cta" id="btn-recap-pool-upgrade" onclick="switchTab('tab-vip')" data-i18n="picker_lock_btn_upgrade">Paid အဆင့်တင်</button>
+                                    </div>
                                     <select id="recap-persona-select" class="studio-select glass-dropdown recap-persona-select" data-i18n-aria="recap_persona_select_label" aria-label="Persona Voices">
                                         <option value="kobanyar" data-i18n="persona_opt_kobanyar">ကိုဗညား (ကျား)</option>
                                         <option value="htetmyat" data-i18n="persona_opt_htetmyat">ကိုထက်မြတ် (ကျား)</option>
@@ -4482,11 +4476,11 @@
     <div id="hk-voxcpm-notice-modal" class="image-modal hidden" role="dialog" aria-modal="true" onclick="closeHkVoxcpmNoticeModal()">
         <div class="modal-content centered" onclick="event.stopPropagation()">
             <div class="modal-emoji">🎙️</div>
-            <h3 id="hk-notice-title" data-i18n="hk_notice_daily_cap_title">ဒီနေ့အတွက် အခမဲ့ Clone မိနစ် ကုန်သွားပါပြီ</h3>
+            <h3 id="hk-notice-title" data-i18n="hk_notice_daily_cap_title">ဒီနေ့အတွက် Clone အသံချိန် ပြည့်သွားပါပြီ</h3>
             <p id="hk-notice-body" class="modal-desc" data-i18n="hk_notice_daily_cap_body"></p>
             <div class="hk-notice-actions">
-                <button type="button" class="btn" id="btn-hk-notice-local" data-i18n="hk_btn_continue_local_voice">အခမဲ့ စနစ်အသံနဲ့ ဆက်လုပ်မည်</button>
-                <button type="button" class="btn gold-gradient-btn mt-2" id="btn-hk-notice-vip" data-i18n="hk_btn_upgrade_vip">VIP အဆင့်မြှင့်မည်</button>
+                <button type="button" class="btn" id="btn-hk-notice-local" data-i18n="hk_btn_continue_local_voice">အခြား အသံ ရွေးသုံးမယ်</button>
+                <button type="button" class="btn gold-gradient-btn mt-2" id="btn-hk-notice-vip" data-i18n="hk_btn_upgrade_vip">Paid အဆင့်တင်</button>
                 <button type="button" class="btn secondary-btn mt-2" id="btn-hk-notice-cancel" data-i18n="hk_btn_cancel">ပယ်ဖျက်မည်</button>
             </div>
         </div>
