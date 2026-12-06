@@ -156,6 +156,12 @@ SETTING_TYPES: dict[str, type] = {
     "voxcpm_reference_only_mode": bool,
     "hf_daily_calibration_enabled": bool,
     "hf_expiring_quota_first_enabled": bool,
+    "hf_home_key_enabled": bool,
+    "hf_home_key_canary_user_ids": str,
+    "hf_home_key_min_rem_s": float,
+    "free_daily_voxcpm_cap_seconds": int,
+    "hf_rolling_probe_enabled": bool,
+    "voxcpm_deterministic_seed_enabled": bool,
     # GPU tier (RunPod) — secrets are env-only and never registered here.
     "gpu_tier_mode": str,
     "gpu_canary_user_ids": str,

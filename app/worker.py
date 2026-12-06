@@ -675,6 +675,7 @@ def _synthesize_voxcpm_voice_job(
     checkpoint_progress: dict[str, Any] | None = None,
     route: str | None = None,
     gpu_route_ctx: dict[str, Any] | None = None,
+    user_id: int | None = None,
 ) -> Path:
     """Batch CH + Prosody Phase 1 + HF Pool Phase 1: VoxCPM synthesis for a voice-clone job.
 
@@ -714,6 +715,49 @@ def _synthesize_voxcpm_voice_job(
         _allow_optional_regen = bool(_pool_metrics.allow_optional_gpu_regen)
         _max_prosody_retries = _cp.MAX_PROSODY_RETRIES_PER_JOB if _allow_optional_regen else 0
 
+    # §3.1 Deterministic seed (dark unless voxcpm_deterministic_seed_enabled=True)
+    if hasattr(engine, "seed") and getattr(engine, "seed", None) is None:
+        try:
+            engine.seed = _vx_mod.deterministic_job_seed(job_id)
+        except Exception:
+            pass
+
+    # §4.1 Lazy FCFS home-key assignment at execution start (NOT at submit so
+    # cancelled queued jobs never burn a key) + §4.2 Space-pin carry-over.
+    _hk_active = (
+        str(tier or "free").strip().lower() == "free"
+        and not _is_gpu_route
+        and user_id is not None
+        and _hf_ledger.is_hf_home_key_active_for_user(user_id)
+    )
+    if _hk_active and user_id is not None:
+        try:
+            _hk_info = _hf_ledger.assign_home_key_for_user(
+                user_id,
+                getattr(engine, "hf_tokens", None) or [],
+            )
+            if _hk_info:
+                if _hk_info.get("token") and hasattr(engine, "preferred_token"):
+                    engine.preferred_token = _hk_info["token"]
+                if _hk_info.get("pinned_space") and not getattr(engine, "pinned_space", None):
+                    try:
+                        engine.pinned_space = str(_hk_info["pinned_space"])
+                    except Exception:
+                        pass
+        except Exception:
+            logger.debug("Home-key lazy assignment skipped for user %s", user_id, exc_info=True)
+
+    def _sync_home_key_state() -> None:
+        if not (_hk_active and user_id is not None):
+            return
+        try:
+            if bool(getattr(engine, "preferred_token_refused", False)):
+                _hf_ledger.retire_user_home_key(user_id)
+            elif getattr(engine, "pinned_space", None):
+                _hf_ledger.update_home_key_pinned_space(user_id, str(engine.pinned_space))
+        except Exception:
+            pass
+
     try:
         _synth_sig = _inspect.signature(engine.synthesize)
         _accepts_var_kw = any(
@@ -752,8 +796,11 @@ def _synthesize_voxcpm_voice_job(
         if _is_gpu_route:
             return engine.synthesize(**call_kw)
         try:
-            return engine.synthesize(**call_kw)
+            res = engine.synthesize(**call_kw)
+            _sync_home_key_state()
+            return res
         except Exception as exc:
+            _sync_home_key_state()
             if checkpoint_progress is not None:
                 checkpoint_progress["pinned_space"] = getattr(engine, "pinned_space", None)
             if (
@@ -776,7 +823,11 @@ def _synthesize_voxcpm_voice_job(
             backoff_s = float(getattr(_vx_mod, "TRANSIENT_RETRY_BACKOFF_SECONDS", 5.0) or 0.0)
             if backoff_s > 0:
                 time.sleep(backoff_s)
-            return engine.synthesize(**call_kw)
+            try:
+                res_retry = engine.synthesize(**call_kw)
+                return res_retry
+            finally:
+                _sync_home_key_state()
 
     def _maybe_retry_duration_bloated_unit(
         unit_label: str,
@@ -2423,6 +2474,7 @@ async def process_single_job(
                             checkpoint_progress=_ckpt_progress,
                             route="gpu" if _use_gpu_route else None,
                             gpu_route_ctx=_gpu_ctx,
+                            user_id=job.user_id,
                         ),
                     )
                     if _hf_in_flight_acquired:
@@ -2467,6 +2519,7 @@ async def process_single_job(
                             _prior_reroute_reason or "unavailable",
                         )
                 except Exception as e_vox:
+                    _hk_persona_rescued = False
                     if _hf_in_flight_acquired:
                         _hf_ledger.release_in_flight_gpu(str(job.id))
                         _hf_in_flight_acquired = False
@@ -3010,50 +3063,160 @@ async def process_single_job(
                                         job.user_id,
                                     )
 
-                        # Free + quota exhaustion (or global Free park cap full) -> fail-fast + instant restore
-                        # (0 s deducted, never fall back to Edge/persona).
-                        if not settings.is_admin(job.user_id):
-                            res_ref = await refund_or_release_job(
-                                session, job.user_id, str(job.id), reason="JOB_FAILED"
-                            )
-                            if not res_ref.get("found"):
-                                from app.services.ledger import refund_job_seconds
-                                await refund_job_seconds(session, job.user_id, str(job.id))
-                        mb = await get_minute_balance(session, job.user_id)
-                        bal_label = _format_free_balance_label(mb.clone_spendable_seconds)
-                        _ff_reason = (
-                            "free_park_cap"
-                            if _is_free_cong
-                            else "quota_exhausted"
+                        # §4.5 Runtime fallback (ONLY when hf_home_key_enabled / canary is active
+                        # for this Free user and VoxCPM hit quota exhaustion after home-key + shared-pool walk):
+                        # - NEVER splice local-voice audio mid-WAV.
+                        # - Curated personas: discard partial VoxCPM audio and re-render the FULL text
+                        #   once on a gender-matched free system voice (`nara`), charging daily allowance
+                        #   (NOT the 180 s VoxCPM sub-cap).
+                        # - Own-voice: NEVER silently substitute a local voice; refund 100% (0 s deducted),
+                        #   mark FAILED, and offer a 1-tap inline button to render in a free system voice.
+                        _hk_runtime_active = (
+                            (not _dp_paid)
+                            and (not _is_free_cong)
+                            and _hf_ledger.is_hf_home_key_active_for_user(job.user_id)
                         )
-                        if _is_free_cong:
-                            quota_msg = t(
-                                "worker_error_free_park_cap",
-                                lang,
-                                bal=bal_label,
-                            )
-                        else:
-                            eta_label = _vc.quota_reset_estimate_label(needed_gpu_s=_rem_needed_gpu_s)
-                            quota_msg = t(
-                                "worker_error_quota_exhausted",
-                                lang,
-                                eta=eta_label,
-                                bal=bal_label,
-                            )
-                        job.status = JobStatus.FAILED.value
-                        job.error_message = quota_msg
-                        job.finished_at = utc_now()
-                        await session.commit()
-                        await safe_edit_status(bot, target_chat_id, target_msg_id, quota_msg)
-                        logger.info(
-                            "Free voice job %s failed-fast on quota/congestion (reason=%s, 0s deducted): %s",
-                            job.id,
-                            _ff_reason,
-                            e_vox,
+                        _is_curated_persona_job = bool(
+                            getattr(job, "preset_voice", None)
+                            and not getattr(job, "source_audio_path", None)
                         )
-                        return False
+                        _hk_persona_rescued = False
+                        if _hk_runtime_active and _is_curated_persona_job:
+                            try:
+                                from app.services.queue import pick_gender_matched_local_voice
+                                from app.services.recap_engine.nara_tts_engine import (
+                                    NaraTTSEngine,
+                                    get_nara_base_url,
+                                    record_nara_job_outcome,
+                                )
 
-                    raise
+                                if get_nara_base_url():
+                                    _local_slug = pick_gender_matched_local_voice(
+                                        preset_voice=getattr(job, "preset_voice", None),
+                                        gender_preset=_job_gender,
+                                    )
+                                    # Discard any partial VoxCPM output so we NEVER splice mid-WAV.
+                                    try:
+                                        converted_wav_path.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                                    _nara_rt_eng = NaraTTSEngine(
+                                        work_dir=temp_dir,
+                                        rate=job.speed_preset or DEFAULT_SPEED,
+                                        normalize_numbers=False,
+                                    )
+                                    loop_rt = asyncio.get_running_loop()
+                                    await loop_rt.run_in_executor(
+                                        None,
+                                        functools.partial(
+                                            _nara_rt_eng.generate_channel99_voice,
+                                            clean_text,
+                                            _local_slug,
+                                            output_path=converted_wav_path,
+                                        ),
+                                    )
+                                    if converted_wav_path.is_file() and converted_wav_path.stat().st_size > 100:
+                                        record_nara_job_outcome(kind="standalone", fell_back=False)
+                                        job.engine = "nara"
+                                        job.preset_voice = _local_slug
+                                        _vc.cleanup_clone_park_artifacts(str(job.id), None)
+                                        _hk_persona_rescued = True
+                                        logger.info(
+                                            "Free persona job %s rescued via full-text local voice '%s' "
+                                            "(no mid-WAV splice; VoxCPM sub-cap untouched)",
+                                            job.id,
+                                            _local_slug,
+                                        )
+                            except Exception as _hk_nara_err:
+                                logger.warning(
+                                    "Free persona job %s local-voice runtime rescue failed (%s); "
+                                    "falling through to clean 100%% refund.",
+                                    job.id,
+                                    _hk_nara_err,
+                                )
+
+                        if _hk_persona_rescued:
+                            # Proceed cleanly to Stage 4 delivery & billing (daily allowance, not VoxCPM cap).
+                            pass
+                        else:
+                            # Free + quota exhaustion (or global Free park cap full) -> fail-fast + instant restore
+                            # (0 s deducted, never fall back to Edge/persona).
+                            if not settings.is_admin(job.user_id):
+                                res_ref = await refund_or_release_job(
+                                    session, job.user_id, str(job.id), reason="JOB_FAILED"
+                                )
+                                if not res_ref.get("found"):
+                                    from app.services.ledger import refund_job_seconds
+                                    await refund_job_seconds(session, job.user_id, str(job.id))
+                            mb = await get_minute_balance(session, job.user_id)
+                            bal_label = _format_free_balance_label(mb.clone_spendable_seconds)
+                            _ff_reason = (
+                                "free_park_cap"
+                                if _is_free_cong
+                                else "quota_exhausted"
+                            )
+                            if _is_free_cong:
+                                quota_msg = t(
+                                    "worker_error_free_park_cap",
+                                    lang,
+                                    bal=bal_label,
+                                )
+                            else:
+                                eta_label = _vc.quota_reset_estimate_label(needed_gpu_s=_rem_needed_gpu_s)
+                                quota_msg = t(
+                                    "worker_error_quota_exhausted",
+                                    lang,
+                                    eta=eta_label,
+                                    bal=bal_label,
+                                )
+                            job.status = JobStatus.FAILED.value
+                            job.error_message = quota_msg
+                            job.finished_at = utc_now()
+                            await session.commit()
+                            if _hk_runtime_active and not _is_curated_persona_job and bot is not None:
+                                # §4.5 Own-voice fence: 0 s deducted, NEVER auto-substitute;
+                                # offer a 1-tap opt-in button to render saved text in a free system voice.
+                                try:
+                                    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+                                    _hk_kb = InlineKeyboardMarkup(
+                                        inline_keyboard=[[
+                                            InlineKeyboardButton(
+                                                text=t("hk_btn_continue_local_voice", lang),
+                                                callback_data=f"hk:local:{job.id}",
+                                            )
+                                        ]]
+                                    )
+                                    _own_msg = quota_msg + "\n\n" + t("hk_own_voice_runtime_prompt", lang)
+                                    if target_msg_id:
+                                        await bot.edit_message_text(
+                                            chat_id=target_chat_id,
+                                            message_id=target_msg_id,
+                                            text=_own_msg,
+                                            reply_markup=_hk_kb,
+                                            parse_mode="HTML",
+                                        )
+                                    else:
+                                        await bot.send_message(
+                                            chat_id=target_chat_id,
+                                            text=_own_msg,
+                                            reply_markup=_hk_kb,
+                                            parse_mode="HTML",
+                                        )
+                                except Exception:
+                                    await safe_edit_status(bot, target_chat_id, target_msg_id, quota_msg)
+                            else:
+                                await safe_edit_status(bot, target_chat_id, target_msg_id, quota_msg)
+                            logger.info(
+                                "Free voice job %s failed-fast on quota/congestion (reason=%s, 0s deducted): %s",
+                                job.id,
+                                _ff_reason,
+                                e_vox,
+                            )
+                            return False
+
+                    if not _hk_persona_rescued:
+                        raise
                 finally:
                     _vox_runtime_seconds = round(max(0.0, time.monotonic() - _vox_t0), 3)
             else:

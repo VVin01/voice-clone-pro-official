@@ -1069,8 +1069,47 @@ def trim_edge_silence(
 def concat_audio(ffmpeg: str, parts: list[Path], output: Path, work_dir: Path, *, total_duration: float | None = None) -> None:
     if not parts:
         raise ValueError("Audio parts မရှိပါ။")
+    # The FFmpeg concat demuxer locks the stream sample rate / channel count to
+    # parts[0]; mixing e.g. 24 kHz raw WAVs with 44.1 kHz atempo WAVs stretches
+    # the mismatched segments by 44100/24000 (1.84x). Normalize only when parts
+    # actually disagree so homogeneous runs stay zero-overhead.
+    norm_parts: list[Path] = list(parts)
+    if len(parts) > 1:
+        import wave as _wave
+
+        fmts: list[tuple[int, int] | None] = []
+        for p in parts:
+            try:
+                with _wave.open(str(p), "rb") as wf:
+                    fmts.append((wf.getframerate(), wf.getnchannels()))
+            except Exception:
+                fmts.append(None)
+        distinct = {f for f in fmts if f is not None}
+        if len(distinct) > 1:
+            norm_dir = work_dir / "_concat_norm"
+            norm_dir.mkdir(parents=True, exist_ok=True)
+            rebuilt: list[Path] = []
+            for idx, (p, fmt) in enumerate(zip(parts, fmts)):
+                if fmt == (48000, 2):
+                    rebuilt.append(p)
+                    continue
+                np_out = norm_dir / f"norm_{idx:04d}.wav"
+                rc = _run_media(
+                    [
+                        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(p),
+                        "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                        str(np_out),
+                    ],
+                    timeout=ffmpeg_timeout(60.0),
+                    what=f"Audio concat normalize {p.name}",
+                )
+                if rc.returncode != 0 or not np_out.is_file():
+                    raise RuntimeError(f"Audio concat normalize failed for {p.name}:\n{rc.stderr[-2000:]}")
+                rebuilt.append(np_out)
+            norm_parts = rebuilt
     list_file = work_dir / "audio_parts.txt"
-    list_file.write_text("\n".join(_concat_list_line(p) for p in parts) + "\n", encoding="utf-8")
+    list_file.write_text("\n".join(_concat_list_line(p) for p in norm_parts) + "\n", encoding="utf-8")
     cmd = [
         ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
         "-f", "concat", "-safe", "0", "-i", str(list_file),
@@ -8794,6 +8833,7 @@ class EdgeSmartSync:
                 )
                 seg_route = "hf"
                 seg_gpu_s = 0.0
+                seg_skip_mastered = False
                 if self._should_use_full_gpu_mode(checkpoint=checkpoint):
                     self.log(f"🚀 [{idx}/{total_segments}] {base} generate via VoxCPM 2 GPU (full mode)")
                     (
@@ -8856,7 +8896,20 @@ class EdgeSmartSync:
                         budget_seconds=_eff_seg_budget,
                         escalate_after_s=_escalate_after_s,
                         escalation_info=_esc_info,
+                        skip_mastering=True,
                     )
+                    if vox_err is None and produced and Path(produced).is_file() and Path(produced).stat().st_size > 1000:
+                        try:
+                            from app.services.voxcpm_engine import _apply_fast_atempo_only
+                            _apply_fast_atempo_only(
+                                Path(produced),
+                                Path(produced),
+                                speed=voxcpm_speed_float,
+                                ffmpeg_bin=self.ffmpeg,
+                            )
+                        except Exception:
+                            pass
+                        seg_skip_mastered = True
                     _hf_elapsed_s = max(0.0, time.monotonic() - _hf_t0)
                     _job_sp_tos = getattr(vox_engine, "space_timeouts", None)
                     if callable(_job_sp_tos):
@@ -9085,6 +9138,8 @@ class EdgeSmartSync:
             if use_voxcpm and not use_gemini and self.voice_choice_mode is None:
                 record["route"] = seg_route
                 record["gpu_s"] = round(float(seg_gpu_s or 0.0), 3)
+                if seg_skip_mastered:
+                    record["skip_mastered"] = True
                 if seg_route == "gpu":
                     record["gpu_exec_s"] = round(float(seg_gpu_exec_s or seg_gpu_s or 0.0), 3)
                     record["gpu_cold_s"] = round(float(seg_gpu_cold_s or 0.0), 3)
@@ -9803,6 +9858,7 @@ class EdgeSmartSync:
         budget_seconds: float | None = None,
         escalate_after_s: float | None = None,
         escalation_info: dict[str, Any] | None = None,
+        skip_mastering: bool = False,
     ) -> tuple[Any, Exception | None]:
         """Per-segment VoxCPM attempt with retries (fix 2026-10-29).
 
@@ -9849,7 +9905,7 @@ class EdgeSmartSync:
                     else _rem_to_esc
                 )
             try:
-                produced = vox_engine.synthesize(
+                _vox_synth_kw: dict[str, Any] = dict(
                     text=speak,
                     output_wav=dst,
                     control_instruction=ctrl_prompt,
@@ -9863,6 +9919,9 @@ class EdgeSmartSync:
                     total_timeout=_this_attempt_budget,
                     tier="paid" if self.paid_tier else "free",
                 )
+                if skip_mastering:
+                    _vox_synth_kw["skip_mastering"] = True
+                produced = vox_engine.synthesize(**_vox_synth_kw)
                 return produced, None
             except Exception as exc:
                 last_err = exc
@@ -10318,8 +10377,40 @@ class EdgeSmartSync:
         # gap where only slot 0 was pinned and slots 1..N ran unpinned).
         vox_job_memory = None
         vox_space_pin = None
+        _vox_job_seed: int | None = None
+        _hk_user_active = False
         _vox_engines_by_slot: dict[int, Any] = {}
         if use_voxcpm and vox_engine is not None:
+            try:
+                from app.services.voxcpm_engine import deterministic_job_seed as _det_job_seed
+
+                _vox_job_seed = _det_job_seed(getattr(self, "job_id", None) or paths.work.name)
+                if hasattr(vox_engine, "seed") and getattr(vox_engine, "seed", None) is None:
+                    vox_engine.seed = _vox_job_seed
+            except Exception:
+                _vox_job_seed = None
+            _hk_init_pin: str | None = None
+            if (
+                not self.paid_tier
+                and self.user_id is not None
+                and not self._use_full_gpu_recap
+            ):
+                try:
+                    from app.services import hf_pool_ledger as _hk_ledger
+
+                    if _hk_ledger.is_hf_home_key_active_for_user(self.user_id):
+                        _hk_user_active = True
+                        _hk_info = _hk_ledger.assign_home_key_for_user(
+                            self.user_id,
+                            getattr(vox_engine, "hf_tokens", None) or [],
+                        )
+                        if _hk_info:
+                            if _hk_info.get("token") and hasattr(vox_engine, "preferred_token"):
+                                vox_engine.preferred_token = _hk_info["token"]
+                            if _hk_info.get("pinned_space"):
+                                _hk_init_pin = str(_hk_info["pinned_space"])
+                except Exception:
+                    _hk_user_active = False
             _vox_engines_by_slot[0] = vox_engine
             if _JobQuotaMemory is not None:
                 vox_job_memory = _JobQuotaMemory()
@@ -10327,7 +10418,10 @@ class EdgeSmartSync:
                     vox_engine.job_memory = vox_job_memory
                     vox_engine.token_bind_index = 0
             if _JobSpacePin is not None:
-                _init_pin = str(self.overlays.get("pinned_space") or checkpoint.get("pinned_space") or "").strip() or None
+                _init_pin = (
+                    str(self.overlays.get("pinned_space") or checkpoint.get("pinned_space") or _hk_init_pin or "").strip()
+                    or None
+                )
                 vox_space_pin = _JobSpacePin(initial_space=_init_pin)
                 if hasattr(vox_engine, "space_pin"):
                     vox_engine.space_pin = vox_space_pin
@@ -10336,11 +10430,14 @@ class EdgeSmartSync:
         def _vox_engine_for_slot(_slot: int) -> Any:
             _eng = _vox_engines_by_slot.get(_slot)
             if _eng is None:
+                _pref_tok = getattr(vox_engine, "preferred_token", None) if vox_engine is not None else None
                 try:
                     _eng = VoxCPMEngine(
                         work_dir=paths.work / "voxcpm_temp", log_fn=self.log,
                         job_memory=vox_job_memory, token_bind_index=_slot,
                         pin_space=True, space_pin=vox_space_pin,
+                        preferred_token=_pref_tok,
+                        seed=_vox_job_seed,
                     )
                 except TypeError:
                     _eng = VoxCPMEngine(work_dir=paths.work / "voxcpm_temp", log_fn=self.log)
@@ -10350,6 +10447,10 @@ class EdgeSmartSync:
                     if vox_space_pin is not None and hasattr(_eng, "space_pin"):
                         _eng.space_pin = vox_space_pin
                         _eng.pin_space_enabled = True
+                    if _pref_tok and hasattr(_eng, "preferred_token"):
+                        _eng.preferred_token = _pref_tok
+                    if _vox_job_seed is not None and hasattr(_eng, "seed"):
+                        _eng.seed = _vox_job_seed
                 _vox_engines_by_slot[_slot] = _eng
             return _eng
 
@@ -11459,22 +11560,54 @@ class EdgeSmartSync:
                       if _tts_abort.is_set():
                           break
               else:
-                  _free_slots: "queue.Queue[int]" = queue.Queue()
-                  for _slot in range(_worker_count):
-                      _free_slots.put(_slot)
+                  # Evenness bundle §3.3: serialize segment 1 on HF VoxCPM when no Space is
+                  # pinned yet so Slot 0 locks `vox_space_pin` before Slot 1 launches.
+                  _remaining_indexed = list(enumerate(segments, 1))
+                  if (
+                      use_voxcpm
+                      and not use_gemini
+                      and self.voice_choice_mode is None
+                      and vox_space_pin is not None
+                      and not vox_space_pin.pinned_space
+                      and not self._should_use_full_gpu_mode(checkpoint=checkpoint)
+                      and _remaining_indexed
+                  ):
+                      _first_idx, _first_seg = _remaining_indexed.pop(0)
+                      _produce_and_commit(0, _first_idx, _first_seg)
 
-                  def _pool_task(_idx: int, _seg: dict[str, Any]) -> None:
-                      _slot = _free_slots.get()
-                      try:
-                          _produce_and_commit(_slot, _idx, _seg)
-                      finally:
+                  if _remaining_indexed and not _tts_abort.is_set():
+                      _free_slots: "queue.Queue[int]" = queue.Queue()
+                      for _slot in range(_worker_count):
                           _free_slots.put(_slot)
 
-                  with ThreadPoolExecutor(max_workers=_worker_count, thread_name_prefix="recap-tts") as _pool:
-                      _futures = [_pool.submit(_pool_task, _i, _s) for _i, _s in enumerate(segments, 1)]
-                      for _fut in as_completed(_futures):
-                          _fut.result()
+                      def _pool_task(_idx: int, _seg: dict[str, Any]) -> None:
+                          _slot = _free_slots.get()
+                          try:
+                              _produce_and_commit(_slot, _idx, _seg)
+                          finally:
+                              _free_slots.put(_slot)
+
+                      with ThreadPoolExecutor(max_workers=_worker_count, thread_name_prefix="recap-tts") as _pool:
+                          _futures = [_pool.submit(_pool_task, _i, _s) for _i, _s in _remaining_indexed]
+                          for _fut in as_completed(_futures):
+                              _fut.result()
             fallback_segments.sort()
+            if _hk_user_active and self.user_id is not None:
+                try:
+                    from app.services import hf_pool_ledger as _hk_ledger
+
+                    _any_hk_refused = any(
+                        bool(getattr(_eng_i, "preferred_token_refused", False))
+                        for _eng_i in _vox_engines_by_slot.values()
+                    )
+                    if _any_hk_refused:
+                        _hk_ledger.retire_user_home_key(self.user_id)
+                    elif vox_space_pin is not None and vox_space_pin.pinned_space:
+                        _hk_ledger.update_home_key_pinned_space(
+                            self.user_id, vox_space_pin.pinned_space
+                        )
+                except Exception:
+                    pass
             if use_voxcpm and not use_gemini and vox_job_memory is not None and hasattr(vox_job_memory, "telemetry_counters"):
                 _tc = vox_job_memory.telemetry_counters()
                 _sp_tos = vox_job_memory.space_timeouts() if hasattr(vox_job_memory, "space_timeouts") else {}
@@ -11668,7 +11801,11 @@ class EdgeSmartSync:
             self.log("🔗 Timestamp audio parts concat...")
             concat_audio(self.ffmpeg, audio_parts, paths.voice, paths.work, total_duration=cursor)
             _loudnorm_post_concat = False
-            if _batch_skip_mastered and use_voxcpm and not _initial_use_nara:
+            _hf_skip_mastered = any(
+                bool(isinstance(_rec_m, dict) and _rec_m.get("skip_mastered"))
+                for _rec_m in (checkpoint.get("audio") or {}).values()
+            )
+            if (_batch_skip_mastered or _hf_skip_mastered) and use_voxcpm and not _initial_use_nara:
                 try:
                     try:
                         from app.services.voxcpm_engine import master_voxcpm_audio as _master_vox

@@ -77,6 +77,7 @@ async def handle_voice_choice_callback(callback: CallbackQuery):
     choice = {
         "wait": _vc.CHOICE_WAIT,
         "edgeall": _vc.CHOICE_EDGE_ALL,
+        "localvoice": _vc.CHOICE_LOCAL_VOICE,
         "cancel": _vc.CHOICE_CANCEL,
     }.get(action, "")
     try:
@@ -123,6 +124,84 @@ async def handle_voice_choice_callback(callback: CallbackQuery):
     }.get(outcome, "dp_choice_not_parked")
     try:
         await callback.answer(t(answer_key, lang))
+    except Exception:
+        pass
+
+
+@clone_router.callback_query(F.data.startswith("hk:local:"))
+async def handle_hk_local_voice_optin(callback: CallbackQuery):
+    """§4.5 Own-voice 1-tap opt-in: render the failed job's saved text in a
+    gender-matched free system voice as a new `engine='nara'` job."""
+    from app.services.queue import create_voice_clone_job, pick_gender_matched_local_voice
+
+    parts = (callback.data or "").split(":", 2)
+    orig_job_id = parts[2].strip() if len(parts) > 2 else ""
+    try:
+        async with AsyncSessionLocal() as _s:
+            _u, _ = await get_or_create_user(_s, callback.from_user.id)
+            lang = _u.language_code or "my"
+    except Exception:
+        lang = "my"
+
+    if not orig_job_id:
+        try:
+            await callback.answer(t("dp_choice_not_parked", lang))
+        except Exception:
+            pass
+        return
+
+    try:
+        async with AsyncSessionLocal() as session:
+            orig_job = await session.get(Job, orig_job_id)
+            if not orig_job:
+                await callback.answer(t("dp_choice_not_parked", lang))
+                return
+            if orig_job.user_id != callback.from_user.id and not settings.is_admin(callback.from_user.id):
+                await callback.answer(t("dp_choice_not_owner", lang))
+                return
+            saved_text = (orig_job.input_text or "").strip()
+            if not saved_text:
+                await callback.answer(t("dp_choice_not_parked", lang))
+                return
+            local_slug = pick_gender_matched_local_voice(
+                preset_voice=None,
+                gender_preset=getattr(orig_job, "gender_preset", None),
+            )
+            new_job, reason = await create_voice_clone_job(
+                session,
+                orig_job.user_id,
+                text=saved_text,
+                model_id=orig_job.model_id,
+                chat_id=callback.from_user.id,
+                gender_preset=getattr(orig_job, "gender_preset", None) or "m2m",
+                speed_preset=getattr(orig_job, "speed_preset", None) or "normal",
+                engine="nara",
+                preset_voice=local_slug,
+                source_audio_path=None,
+            )
+            if not new_job:
+                await callback.answer(t("hk_local_optin_failed", lang), show_alert=True)
+                return
+            await session.commit()
+    except Exception:
+        logger.warning("hk:local opt-in failed for job %s", orig_job_id, exc_info=True)
+        try:
+            await callback.answer(t("hk_local_optin_failed", lang), show_alert=True)
+        except Exception:
+            pass
+        return
+
+    if getattr(callback, "message", None) is not None:
+        try:
+            await callback.bot.edit_message_reply_markup(
+                chat_id=callback.message.chat.id,
+                message_id=callback.message.message_id,
+                reply_markup=None,
+            )
+        except Exception:
+            pass
+    try:
+        await callback.answer(t("hk_local_optin_queued", lang))
     except Exception:
         pass
 

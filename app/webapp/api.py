@@ -3748,12 +3748,65 @@ def _serialize_voice_choice_meta(raw_state: Any, lang: str = "my") -> Optional[d
         "eta": eta,
         "prompt_text": _voice_choice.choice_prompt_text(kind, lang, eta=eta, state=st),
         "can_edge_all": kind == _voice_choice.KIND_RECAP,
+        "can_local_voice": _voice_choice.is_local_voice_eligible(st),
     }
     if is_fg_overflow:
         out["overflow"] = True
     if st.get("tier"):
         out["tier"] = st.get("tier")
     return out
+
+
+def _build_free_voxcpm_notice_response(
+    *,
+    variant: str,
+    user: User,
+    preset_voice: Optional[str] = None,
+    gender_preset: Optional[str] = None,
+    is_own_voice: bool = False,
+    remaining_local_seconds: Optional[int] = None,
+    voxcpm_cap_seconds: Optional[int] = None,
+    context: str = "clone",
+) -> JSONResponse:
+    """§4.4 Pre-job notice returned BEFORE any job is created or balance deducted."""
+    from app.services.queue import pick_gender_matched_local_voice
+
+    lang = (getattr(user, "language_code", None) or "my") if user is not None else "my"
+    cap_s = int(
+        voxcpm_cap_seconds
+        if voxcpm_cap_seconds is not None
+        else _hf_ledger.get_free_daily_voxcpm_cap_seconds()
+    )
+    suggested_local = pick_gender_matched_local_voice(
+        preset_voice=preset_voice,
+        gender_preset=gender_preset,
+    )
+    if variant == "daily_cap":
+        title_key = "hk_notice_daily_cap_title"
+        body_key = "hk_notice_daily_cap_body"
+    else:
+        title_key = "hk_notice_pool_exhausted_title"
+        body_key = "hk_notice_pool_exhausted_body"
+    return JSONResponse(
+        status_code=409,
+        content={
+            "code": "FREE_VOXCPM_NOTICE",
+            "variant": variant,
+            "context": context,
+            "title": t(title_key, lang),
+            "detail": t(body_key, lang, cap_min=max(1, round(cap_s / 60.0))),
+            "is_own_voice": bool(is_own_voice),
+            "suggested_local_voice": suggested_local,
+            "voxcpm_cap_seconds": cap_s,
+            "remaining_local_seconds": remaining_local_seconds,
+            "choices": ["continue_local_voice", "upgrade_vip", "cancel"],
+            "labels": {
+                "continue_local_voice": t("hk_btn_continue_local_voice", lang),
+                "upgrade_vip": t("hk_btn_upgrade_vip", lang),
+                "cancel": t("hk_btn_cancel", lang),
+            },
+        },
+    )
 
 
 def _voice_job_error_status(reason: str) -> int:
@@ -4912,6 +4965,19 @@ async def create_voice_job(
             )
         raise HTTPException(status_code=400, detail=_INVALID_PRESET_VOICE_DETAIL)
     if not job:
+        if _reason in ("FREE_VOXCPM_DAILY_CAP_REACHED", "FREE_VOXCPM_POOL_EXHAUSTED"):
+            from app.services.ledger import get_minute_balance as _get_mb
+
+            _mb_hk = await _get_mb(db, user.id)
+            return _build_free_voxcpm_notice_response(
+                variant="daily_cap" if _reason == "FREE_VOXCPM_DAILY_CAP_REACHED" else "pool_exhausted",
+                user=user,
+                preset_voice=req.preset_voice,
+                gender_preset=req.gender_preset,
+                is_own_voice=bool(ref_audio_path or not req.preset_voice),
+                remaining_local_seconds=int(_mb_hk.clone_spendable_seconds),
+                context="clone",
+            )
         _free_bal_s = None
         if _reason == "VOXCPM_POOL_EXHAUSTED":
             from app.services.ledger import get_minute_balance as _get_mb
@@ -5146,6 +5212,19 @@ async def create_voice_job_with_audio(
                 Path(ref_audio_path).unlink()
             except OSError:
                 pass
+        if _reason in ("FREE_VOXCPM_DAILY_CAP_REACHED", "FREE_VOXCPM_POOL_EXHAUSTED"):
+            from app.services.ledger import get_minute_balance as _get_mb
+
+            _mb_hk = await _get_mb(db, user.id)
+            return _build_free_voxcpm_notice_response(
+                variant="daily_cap" if _reason == "FREE_VOXCPM_DAILY_CAP_REACHED" else "pool_exhausted",
+                user=user,
+                preset_voice=preset_voice,
+                gender_preset=gender_preset,
+                is_own_voice=bool(ref_audio_path or not preset_voice),
+                remaining_local_seconds=int(_mb_hk.clone_spendable_seconds),
+                context="clone",
+            )
         _free_bal_s = None
         if _reason == "VOXCPM_POOL_EXHAUSTED":
             from app.services.ledger import get_minute_balance as _get_mb
@@ -10264,6 +10343,20 @@ async def _execute_recap_background_job(
             )
             selected_voice = resolved_edge
 
+        # §4.6 Free recap storm floor: user chose "Continue now with a free system voice"
+        # on a 0-segment parked persona recap -> render uniformly on gender-matched local voice.
+        if voice_choice_mode == _voice_choice.CHOICE_LOCAL_VOICE:
+            from app.services.queue import pick_gender_matched_local_voice
+
+            _lv_slug = pick_gender_matched_local_voice(
+                preset_voice=req.voice_slug,
+                gender_preset="female" if is_female else "male",
+            )
+            selected_voice = f"nara_{_lv_slug}"
+            tts_engine = "nara"
+            voxcpm_ref_audio = None
+            voice_choice_mode = None
+
         logo_pos_map = {
             "top-right": [0.82, 0.04],
             "top-left": [0.04, 0.04],
@@ -11524,6 +11617,13 @@ async def _execute_recap_background_job(
             max(1, _tot_u - _done_u) * _gate_s * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER, 2
         )
         _is_free_recap_park = not bool(is_vip or settings.is_admin(user_id))
+        _recap_local_voice_ok = bool(
+            _is_free_recap_park
+            and _done_u == 0
+            and not bool(locals().get("voxcpm_ref_audio"))
+            and _hf_ledger.is_hf_home_key_active_for_user(user_id)
+            and get_nara_base_url()
+        )
         _free_cap_overflow = False
         _dp_repark = False
         _dp_lang = "my"
@@ -11539,6 +11639,7 @@ async def _execute_recap_background_job(
                 tier=_voice_choice.TIER_FREE,
                 park_reason=_voice_choice.PARK_REASON_CONGESTION,
                 next_door_s=_next_door_s,
+                local_voice_eligible=_recap_local_voice_ok,
             )
             if _is_free_recap_park
             else _voice_choice.new_choice_state(
@@ -11590,6 +11691,10 @@ async def _execute_recap_background_job(
                         _dp_state["tier"] = _voice_choice.TIER_FREE
                         _dp_state["park_reason"] = _voice_choice.PARK_REASON_CONGESTION
                         _dp_state["next_door_s"] = round(_next_door_s, 2)
+                        if _recap_local_voice_ok:
+                            _dp_state["local_voice_eligible"] = True
+                        else:
+                            _dp_state.pop("local_voice_eligible", None)
                         _dp_repark = bool(_dp_existing.get("prompt_message_id"))
                     elif (not _is_free_recap_park) and _dp_existing and _dp_existing.get("prompt_message_id"):
                         _dp_state = dict(_dp_existing)
@@ -12830,6 +12935,32 @@ async def create_recap_job(
         )
     )
     if req.tts_engine == "voxcpm" and not req.script_review and not _submit_full_gpu and not _submit_is_nara:
+        _recap_hk_active = (
+            not (is_vip or is_admin_user)
+            and _hf_ledger.is_hf_home_key_active_for_user(user.id)
+        )
+        if _recap_hk_active:
+            from app.services.ledger import get_minute_balance as _get_mb
+            from app.services.queue import get_user_daily_voxcpm_used_seconds
+
+            _vox_cap_s = _hf_ledger.get_free_daily_voxcpm_cap_seconds()
+            if _vox_cap_s > 0:
+                _vox_used_s = await get_user_daily_voxcpm_used_seconds(db, user.id)
+                _this_recap_vox_s = float(
+                    estimated_voice_seconds or checked_duration or req.duration_seconds or 60.0
+                )
+                if (_vox_used_s + _this_recap_vox_s) > float(_vox_cap_s):
+                    _mb_rc = await _get_mb(db, user.id)
+                    return _build_free_voxcpm_notice_response(
+                        variant="daily_cap",
+                        user=user,
+                        preset_voice=req.voice_slug,
+                        is_own_voice=bool(getattr(req, "voice_ref_path", None) or getattr(req, "voice_ref_handle", None)),
+                        remaining_local_seconds=int(_mb_rc.clone_spendable_seconds),
+                        voxcpm_cap_seconds=_vox_cap_s,
+                        context="recap",
+                    )
+
         _est_vox_units, _est_vox_gate, _est_vox_needed_s = await asyncio.to_thread(
             _hf_ledger.estimate_voxcpm_units_and_budget,
             kind="recap",
@@ -12844,26 +12975,48 @@ async def create_recap_job(
         )
         if not _recap_adm.admitted:
             if not (is_vip or is_admin_user):
-                # Part 6 (#3) & Part 7: Free recap submit when pool cannot finish / paused by watermark
-                # -> 0 credits & 0 minutes deducted, NO failed Job row created, Gemini nudge returned!
-                _lang_nudge = user.language_code or "my"
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "code": "VOXCPM_GEMINI_SWITCH_REQUIRED",
-                        "band": _recap_adm.band,
-                        "eta": _recap_adm.eta_label,
-                        "detail": t("recap_free_clone_gemini_nudge", _lang_nudge, eta=_recap_adm.eta_label),
-                    },
+                if _recap_hk_active:
+                    from app.services.voxcpm_engine import get_available_hf_tokens
+
+                    _hk_has_key = await asyncio.to_thread(
+                        _hf_ledger.has_eligible_or_assigned_home_key,
+                        user.id,
+                        get_available_hf_tokens(),
+                    )
+                    if not _hk_has_key:
+                        from app.services.ledger import get_minute_balance as _get_mb
+
+                        _mb_rc = await _get_mb(db, user.id)
+                        return _build_free_voxcpm_notice_response(
+                            variant="pool_exhausted",
+                            user=user,
+                            preset_voice=req.voice_slug,
+                            is_own_voice=bool(getattr(req, "voice_ref_path", None) or getattr(req, "voice_ref_handle", None)),
+                            remaining_local_seconds=int(_mb_rc.clone_spendable_seconds),
+                            context="recap",
+                        )
+                else:
+                    # Part 6 (#3) & Part 7: Free recap submit when pool cannot finish / paused by watermark
+                    # -> 0 credits & 0 minutes deducted, NO failed Job row created, Gemini nudge returned!
+                    _lang_nudge = user.language_code or "my"
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "code": "VOXCPM_GEMINI_SWITCH_REQUIRED",
+                            "band": _recap_adm.band,
+                            "eta": _recap_adm.eta_label,
+                            "detail": t("recap_free_clone_gemini_nudge", _lang_nudge, eta=_recap_adm.eta_label),
+                        },
+                    )
+            else:
+                _recap_submit_park = True
+                _recap_submit_dp_state = _voice_choice.new_choice_state(
+                    _voice_choice.KIND_RECAP,
+                    completed_units=0,
+                    total_units=_est_vox_units,
+                    needed_gpu_s=_est_vox_needed_s,
+                    worker_host=_voice_choice.current_worker_host(),
                 )
-            _recap_submit_park = True
-            _recap_submit_dp_state = _voice_choice.new_choice_state(
-                _voice_choice.KIND_RECAP,
-                completed_units=0,
-                total_units=_est_vox_units,
-                needed_gpu_s=_est_vox_needed_s,
-                worker_host=_voice_choice.current_worker_host(),
-            )
 
     _submit_locked = not settings.is_admin(user.id)
     if _submit_locked:
@@ -13556,7 +13709,38 @@ async def render_recap_job(
         is_admin=bool(settings.is_admin(user.id)),
         user_id=user.id,
     )
-    if str(getattr(req, "tts_engine", "")).lower() == "voxcpm" and not _render_full_gpu:
+    _render_p_info = get_curated_voice(getattr(req, "voice_slug", None))
+    _render_is_nara = bool(
+        _render_p_info
+        and _render_p_info.get("engine") == "nara"
+        and not getattr(req, "voice_ref_path", None)
+    )
+    if str(getattr(req, "tts_engine", "")).lower() == "voxcpm" and not _render_full_gpu and not _render_is_nara:
+        _render_hk_active = (
+            not _render_is_paid
+            and _hf_ledger.is_hf_home_key_active_for_user(user.id)
+        )
+        if _render_hk_active:
+            from app.db.session import AsyncSessionLocal as _HKSession
+            from app.services.ledger import get_minute_balance as _get_mb
+            from app.services.queue import get_user_daily_voxcpm_used_seconds
+
+            _vox_cap_r = _hf_ledger.get_free_daily_voxcpm_cap_seconds()
+            if _vox_cap_r > 0:
+                async with _HKSession() as _hk_db:
+                    _vox_used_r = await get_user_daily_voxcpm_used_seconds(_hk_db, user.id)
+                    _this_r_s = float(entry.get("voice_seconds_held") or entry.get("source_duration_seconds") or 60.0)
+                    if (_vox_used_r + _this_r_s) > float(_vox_cap_r):
+                        _mb_r = await _get_mb(_hk_db, user.id)
+                        return _build_free_voxcpm_notice_response(
+                            variant="daily_cap",
+                            user=user,
+                            preset_voice=req.voice_slug,
+                            is_own_voice=bool(getattr(req, "voice_ref_path", None)),
+                            remaining_local_seconds=int(_mb_r.clone_spendable_seconds),
+                            voxcpm_cap_seconds=_vox_cap_r,
+                            context="recap",
+                        )
         _exact_segs = int(entry.get("segments_count") or 0)
         if _exact_segs <= 0:
             try:
@@ -13584,54 +13768,78 @@ async def render_recap_job(
         )
         if not _render_adm.admitted:
             if not _is_paid_render:
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "code": "VOXCPM_GEMINI_SWITCH_REQUIRED",
-                        "band": _render_adm.band,
-                        "eta": _render_adm.eta_label,
-                        "detail": t(
-                            "recap_free_clone_gemini_nudge",
-                            user.language_code or "my",
-                            eta=_render_adm.eta_label,
-                        ),
-                    },
-                )
-            _dp_render_state = _voice_choice.new_choice_state(
-                _voice_choice.KIND_RECAP,
-                completed_units=0,
-                total_units=_u_est,
-                needed_gpu_s=_need_s,
-                worker_host=_voice_choice.current_worker_host(),
-            )
-            entry["render_quality"] = req.render_quality
-            entry["script_ready"] = False
-            entry["status"] = "WAITING_CHOICE"
-            entry["progress_label"] = t("dp_parked_label", user.language_code or "my")
-            entry["voice_choice"] = _serialize_voice_choice_meta(
-                _dp_render_state, user.language_code or "my"
-            )
-            try:
-                from app.db.session import AsyncSessionLocal
+                if _render_hk_active:
+                    from app.services.voxcpm_engine import get_available_hf_tokens
 
-                async with AsyncSessionLocal() as _sr_db:
-                    _sr_job = await _sr_db.get(Job, job_id)
-                    if _sr_job is not None:
-                        _sr_state = _load_persisted_recap_state(_sr_job) or {}
-                        _sr_state["script_ready"] = False
-                        _sr_state["phase"] = "render"
-                        _sr_job.recap_config = json.dumps(_sr_state, ensure_ascii=False)
-                        _sr_job.status = JobStatus.WAITING_CHOICE.value
-                        _sr_job.voice_choice_state = _voice_choice.dump_choice_state(_dp_render_state)
-                        await _sr_db.commit()
-            except Exception as _sr_exc:
-                logger.warning(f"Could not park render_recap_job {job_id}: {_sr_exc}")
-            return {
-                "success": True,
-                "status": "WAITING_CHOICE",
-                "eta": _render_adm.eta_label,
-                "voice_choice": entry.get("voice_choice"),
-            }
+                    _hk_has_key_r = await asyncio.to_thread(
+                        _hf_ledger.has_eligible_or_assigned_home_key,
+                        user.id,
+                        get_available_hf_tokens(),
+                    )
+                    if not _hk_has_key_r:
+                        from app.db.session import AsyncSessionLocal as _HKSession
+                        from app.services.ledger import get_minute_balance as _get_mb
+
+                        async with _HKSession() as _hk_db:
+                            _mb_r = await _get_mb(_hk_db, user.id)
+                        return _build_free_voxcpm_notice_response(
+                            variant="pool_exhausted",
+                            user=user,
+                            preset_voice=req.voice_slug,
+                            is_own_voice=bool(getattr(req, "voice_ref_path", None)),
+                            remaining_local_seconds=int(_mb_r.clone_spendable_seconds),
+                            context="recap",
+                        )
+                else:
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "code": "VOXCPM_GEMINI_SWITCH_REQUIRED",
+                            "band": _render_adm.band,
+                            "eta": _render_adm.eta_label,
+                            "detail": t(
+                                "recap_free_clone_gemini_nudge",
+                                user.language_code or "my",
+                                eta=_render_adm.eta_label,
+                            ),
+                        },
+                    )
+            else:
+                _dp_render_state = _voice_choice.new_choice_state(
+                    _voice_choice.KIND_RECAP,
+                    completed_units=0,
+                    total_units=_u_est,
+                    needed_gpu_s=_need_s,
+                    worker_host=_voice_choice.current_worker_host(),
+                )
+                entry["render_quality"] = req.render_quality
+                entry["script_ready"] = False
+                entry["status"] = "WAITING_CHOICE"
+                entry["progress_label"] = t("dp_parked_label", user.language_code or "my")
+                entry["voice_choice"] = _serialize_voice_choice_meta(
+                    _dp_render_state, user.language_code or "my"
+                )
+                try:
+                    from app.db.session import AsyncSessionLocal
+
+                    async with AsyncSessionLocal() as _sr_db:
+                        _sr_job = await _sr_db.get(Job, job_id)
+                        if _sr_job is not None:
+                            _sr_state = _load_persisted_recap_state(_sr_job) or {}
+                            _sr_state["script_ready"] = False
+                            _sr_state["phase"] = "render"
+                            _sr_job.recap_config = json.dumps(_sr_state, ensure_ascii=False)
+                            _sr_job.status = JobStatus.WAITING_CHOICE.value
+                            _sr_job.voice_choice_state = _voice_choice.dump_choice_state(_dp_render_state)
+                            await _sr_db.commit()
+                except Exception as _sr_exc:
+                    logger.warning(f"Could not park render_recap_job {job_id}: {_sr_exc}")
+                return {
+                    "success": True,
+                    "status": "WAITING_CHOICE",
+                    "eta": _render_adm.eta_label,
+                    "voice_choice": entry.get("voice_choice"),
+                }
 
     entry["render_quality"] = req.render_quality
     entry["script_ready"] = False
@@ -16715,6 +16923,8 @@ async def get_admin_gpu_status(
         max(0.0, float(recap_cap_s) - float(recap_st.get("gpu_s") or 0.0)), 2
     )
 
+    from app.services.voxcpm_engine import get_available_hf_tokens as _get_hf_toks_admin
+
     return {
         "configured": acct is not None,
         "active_account": acct.name if acct is not None else str(getattr(settings, "gpu_active_account", "primary") or "primary"),
@@ -16826,6 +17036,7 @@ async def get_admin_gpu_status(
             "daily_cap_remaining_s": recap_cap_remaining_s,
         },
         "local_cpu_tts": nara_snap,
+        "home_keys": _hf_ledger.get_home_keys_summary(_get_hf_toks_admin()),
     }
 
 

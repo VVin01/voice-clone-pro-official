@@ -7271,6 +7271,16 @@ body.lang-my #tab-admin {
   font-family: Padauk, "Noto Sans Myanmar", "Myanmar Text", -apple-system, BlinkMacSystemFont, sans-serif;
   line-height: 1.68;
 }
+/* §4.4 Home-key pre-job notice modal actions */
+.hk-notice-actions {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  margin-top: 12px;
+}
+.hk-notice-actions .btn {
+  width: 100%;
+}
 
 
 

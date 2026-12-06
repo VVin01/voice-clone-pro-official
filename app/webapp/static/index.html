@@ -4477,6 +4477,21 @@
         </div>
     </div>
 
+    <!-- Home-Key §4.4 pre-job notice: shown BEFORE a job is created when a Free user's
+         VoxCPM sub-cap (180 s) or free pool is finished. Never silently substitutes. -->
+    <div id="hk-voxcpm-notice-modal" class="image-modal hidden" role="dialog" aria-modal="true" onclick="closeHkVoxcpmNoticeModal()">
+        <div class="modal-content centered" onclick="event.stopPropagation()">
+            <div class="modal-emoji">🎙️</div>
+            <h3 id="hk-notice-title" data-i18n="hk_notice_daily_cap_title">ဒီနေ့အတွက် အခမဲ့ Clone မိနစ် ကုန်သွားပါပြီ</h3>
+            <p id="hk-notice-body" class="modal-desc" data-i18n="hk_notice_daily_cap_body"></p>
+            <div class="hk-notice-actions">
+                <button type="button" class="btn" id="btn-hk-notice-local" data-i18n="hk_btn_continue_local_voice">အခမဲ့ စနစ်အသံနဲ့ ဆက်လုပ်မည်</button>
+                <button type="button" class="btn gold-gradient-btn mt-2" id="btn-hk-notice-vip" data-i18n="hk_btn_upgrade_vip">VIP အဆင့်မြှင့်မည်</button>
+                <button type="button" class="btn secondary-btn mt-2" id="btn-hk-notice-cancel" data-i18n="hk_btn_cancel">ပယ်ဖျက်မည်</button>
+            </div>
+        </div>
+    </div>
+
     <!-- ════ ADMIN 24H MEDIA PREVIEW MODAL (VOICE & RECAP) ════ -->
     <div id="admin-media-modal" class="image-modal hidden" role="dialog" aria-modal="true" onclick="closeAdminMediaModal()">
         <div class="modal-content admin-media-content" onclick="event.stopPropagation()">

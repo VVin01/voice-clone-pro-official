@@ -383,6 +383,15 @@ class Settings(BaseSettings):
     hf_expiring_quota_first_enabled: bool = Field(
         default=False, alias="HF_EXPIRING_QUOTA_FIRST_ENABLED"
     )
+    # Home-key routing + rolling probe verification + deterministic Space seed (all DARK at deploy)
+    hf_home_key_enabled: bool = Field(default=False, alias="HF_HOME_KEY_ENABLED")
+    hf_home_key_canary_user_ids: str = Field(default="", alias="HF_HOME_KEY_CANARY_USER_IDS")
+    hf_home_key_min_rem_s: float = Field(default=285.0, alias="HF_HOME_KEY_MIN_REM_S")
+    free_daily_voxcpm_cap_seconds: int = Field(default=180, alias="FREE_DAILY_VOXCPM_CAP_SECONDS")
+    hf_rolling_probe_enabled: bool = Field(default=False, alias="HF_ROLLING_PROBE_ENABLED")
+    voxcpm_deterministic_seed_enabled: bool = Field(
+        default=False, alias="VOXCPM_DETERMINISTIC_SEED_ENABLED"
+    )
 
     # GPU tier (RunPod Serverless, paid voice clone only; design report 2026-11-29).
     # Secrets (RUNPOD_API_KEY / RUNPOD_ENDPOINT_ID and their _RESERVE pair) are read

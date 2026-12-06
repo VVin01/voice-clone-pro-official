@@ -51,6 +51,7 @@ logger = logging.getLogger(__name__)
 
 CALIBRATION_REPORT_STORE_KEY = "aj_hf:calibration_report"
 WEB_BOOT_TS_STORE_KEY = "aj_hf:web_boot_ts"
+ROLLING_PROBE_TS_STORE_KEY = "aj_hf:rolling_probe_ts"
 
 SWEEP_MAX_GPU_S = 60.0
 SWEEP_MAX_WALL_S = 120.0
@@ -62,6 +63,15 @@ FOLLOWUP_DOOR_S = 45.0
 BOOT_GUARD_MIN_AGE_S = 600.0
 REPORT_HISTORY_DAYS = 7
 
+# Rolling post-24h probe verification (§4.7, DARK behind `hf_rolling_probe_enabled`).
+# Hourly cadence with bounded 20 s GPU / 45 s wall caps verifies ~6-10 refilled keys/hr
+# (~140-240 keys/24h -> comfortably covers the 101-key fleet for >=50 free users/day)
+# without competing with live traffic or breaching the 60 s nightly cap.
+ROLLING_PROBE_INTERVAL_S = 3600.0
+ROLLING_PROBE_SPEND_AGE_S = 86400.0
+ROLLING_PROBE_MAX_GPU_S = 20.0
+ROLLING_PROBE_MAX_WALL_S = 45.0
+
 QUIET_WINDOW_START_MINUTES = 4 * 60 + 15  # 04:15 Asia/Yangon
 QUIET_WINDOW_END_MINUTES = 6 * 60         # 06:00 Asia/Yangon
 
@@ -70,6 +80,7 @@ OWNED_SPACE_OWNERS = frozenset({"yunaisbusy", "awints001", "oneclick-org"})
 _cal_lock = threading.Lock()
 _sweep_run_lock = threading.Lock()
 _mem_last_sweep_date_mmt: str | None = None
+_mem_last_rolling_probe_ts: float = 0.0
 _process_boot_mono: float = time.monotonic()
 
 
@@ -173,9 +184,10 @@ def get_latest_calibration_summary() -> dict[str, Any] | None:
 
 
 def reset_calibration_for_tests(*, clear_store: bool = False) -> None:
-    global _mem_last_sweep_date_mmt
+    global _mem_last_sweep_date_mmt, _mem_last_rolling_probe_ts
     with _cal_lock:
         _mem_last_sweep_date_mmt = None
+        _mem_last_rolling_probe_ts = 0.0
     try:
         from app.webapp import server as _srv
 
@@ -185,6 +197,7 @@ def reset_calibration_for_tests(*, clear_store: bool = False) -> None:
     if clear_store:
         botsetting_sync_delete(CALIBRATION_REPORT_STORE_KEY)
         botsetting_sync_delete(WEB_BOOT_TS_STORE_KEY)
+        botsetting_sync_delete(ROLLING_PROBE_TS_STORE_KEY)
 
 
 def _default_space_stage(space_name: str) -> str:
@@ -865,6 +878,302 @@ async def run_manual_calibration_once(
         now_ts=now_ts,
         sweep_kwargs=sweep_kwargs,
     )
+
+
+# ── Rolling Post-24h Probe Verification (§4.7, DARK behind `hf_rolling_probe_enabled`) ──
+
+def is_hf_rolling_probe_enabled() -> bool:
+    """True when dynamic setting ``hf_rolling_probe_enabled`` is ON."""
+    val = getattr(settings, "hf_rolling_probe_enabled", False)
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
+def _get_last_rolling_probe_ts() -> float:
+    with _cal_lock:
+        mem_ts = float(_mem_last_rolling_probe_ts or 0.0)
+    raw = botsetting_sync_read(ROLLING_PROBE_TS_STORE_KEY)
+    persisted = 0.0
+    if raw:
+        try:
+            persisted = float(raw)
+        except (TypeError, ValueError):
+            persisted = 0.0
+    return max(mem_ts, persisted)
+
+
+def _record_last_rolling_probe_ts(ts: float) -> None:
+    global _mem_last_rolling_probe_ts
+    val = round(max(0.0, float(ts)), 3)
+    with _cal_lock:
+        _mem_last_rolling_probe_ts = max(_mem_last_rolling_probe_ts, val)
+    try:
+        botsetting_sync_write(ROLLING_PROBE_TS_STORE_KEY, f"{val:.3f}")
+    except Exception:
+        pass
+
+
+def plan_rolling_probe_candidates(
+    tokens: Sequence[str] | None = None,
+    *,
+    state: Mapping[str, Any] | None = None,
+    now_ts: float | None = None,
+    spend_age_s: float = ROLLING_PROBE_SPEND_AGE_S,
+) -> list[hf_ledger.TokenUncertainty]:
+    """Return tokens eligible for rolling post-24h probe verification.
+
+    Selects non-`auth_dead` tokens that are NOT already `is_certain_full` AND whose
+    last spend/update is >= `spend_age_s` (24 h) old or whose `resets_at <= now_ts`.
+    Ordered oldest-anchor first so keys finishing HF's rolling 24 h window recover first.
+    """
+    now = time.time() if now_ts is None else float(now_ts)
+    pool = list(tokens) if tokens is not None else get_available_hf_tokens()
+    st = hf_ledger.load_pool_state(force=True, now_ts=now) if state is None else state
+    _unc, all_items = hf_ledger.classify_pool_uncertainty(pool, state=st, now_ts=now)
+    due: list[tuple[float, int, hf_ledger.TokenUncertainty]] = []
+    for item in all_items:
+        if item.is_certain_full:
+            continue
+        _d, row = hf_ledger.lookup_token_entry(st, item.token)
+        if row is None or str(row.get("status") or "ok").strip().lower() == "auth_dead":
+            continue
+        meta = hf_ledger.get_token_meta(item.token, reload_store=False, now_ts=now)
+        last_att = float(meta.get("last_attempt_ts") or 0.0)
+        upd_ts = float(item.updated_at_ts or 0.0)
+        rst_ts = hf_ledger._parse_ts(row.get("resets_at"))
+        spend_anchor = max(last_att, upd_ts)
+        aged_out = (spend_anchor > 0.0 and (now - spend_anchor) >= float(spend_age_s))
+        reset_passed = (rst_ts is not None and rst_ts <= now)
+        if aged_out or reset_passed:
+            sort_anchor = rst_ts if (rst_ts is not None and rst_ts <= now) else spend_anchor
+            due.append((float(sort_anchor or 0.0), int(item.slot), item))
+    due.sort(key=lambda tup: (tup[0], tup[1]))
+    return [it for _a, _s, it in due]
+
+
+def run_rolling_probe_sweep(
+    *,
+    tokens: Sequence[str] | None = None,
+    spaces: Sequence[str] | None = None,
+    client_factory: Callable[[str, str | None], Any] | None = None,
+    space_stage_fn: Callable[[str], str] | None = None,
+    per_token_guard_fn: Callable[[], bool] | None = None,
+    max_gpu_s: float = ROLLING_PROBE_MAX_GPU_S,
+    max_wall_s: float = ROLLING_PROBE_MAX_WALL_S,
+    max_consecutive_transport_errors: int = SWEEP_MAX_CONSECUTIVE_TRANSPORT_ERRORS,
+    now_fn: Callable[[], float] = time.time,
+    mono_fn: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Execute one bounded rolling post-24h verification pass (concurrency 1).
+
+    Never mutates nightly `last_sweep_date_mmt` dedupe so the 04:15–06:00 MMT sweep
+    continues to work identically when enabled.
+    """
+    if not _sweep_run_lock.acquire(blocking=False):
+        return {"skipped": True, "reason": "already_running"}
+
+    try:
+        start_now = float(now_fn())
+        start_mono = float(mono_fn())
+        pool = list(tokens) if tokens is not None else get_available_hf_tokens()
+        c_factory = client_factory or _default_client_factory
+        st = hf_ledger.load_pool_state(force=True, now_ts=start_now)
+        due_items = plan_rolling_probe_candidates(pool, state=st, now_ts=start_now)
+
+        if not due_items:
+            _record_last_rolling_probe_ts(start_now)
+            return {
+                "skipped": False,
+                "mode": "rolling",
+                "due_count": 0,
+                "probed_count": 0,
+                "gpu_spent_s": 0.0,
+                "aborted_reason": None,
+            }
+
+        chosen_space = select_calibration_space(
+            spaces,
+            state=st,
+            probe_token=due_items[0].token,
+            space_stage_fn=space_stage_fn,
+            client_factory=c_factory,
+            now_ts=start_now,
+        )
+        if chosen_space is None:
+            _record_last_rolling_probe_ts(start_now)
+            return {
+                "skipped": False,
+                "mode": "rolling",
+                "due_count": len(due_items),
+                "probed_count": 0,
+                "gpu_spent_s": 0.0,
+                "aborted_reason": "no_probe_space",
+            }
+
+        gpu_spent_s = 0.0
+        probed_count = 0
+        verified_full_count = 0
+        consecutive_transport_errors = 0
+        aborted_reason: str | None = None
+
+        for item in due_items:
+            if per_token_guard_fn is not None and not per_token_guard_fn():
+                aborted_reason = "job_guard"
+                break
+            elapsed_wall = float(mono_fn()) - start_mono
+            if elapsed_wall >= float(max_wall_s):
+                aborted_reason = "wall_clock_cap"
+                break
+            if (gpu_spent_s + PROBE_QUOTA_MAX_DEBIT_S) > (float(max_gpu_s) + 1e-9):
+                aborted_reason = "gpu_cap"
+                break
+
+            call_now = float(now_fn())
+            rem_wall = max(1.0, float(max_wall_s) - elapsed_wall)
+            tok = item.token
+            try:
+                client = c_factory(chosen_space, tok)
+                raw_probe = _invoke_gradio_endpoint(
+                    client,
+                    api_name="/probe_quota",
+                    timeout_s=min(30.0, rem_wall),
+                )
+                probe_gpu_s = _extract_probe_gpu_s(raw_probe)
+                _b, after_s, debit_s, _ = hf_ledger.apply_calibration_probe_success(
+                    tok, probe_gpu_s, now_ts=call_now
+                )
+                gpu_spent_s = round(gpu_spent_s + debit_s, 3)
+                probed_count += 1
+                if after_s >= hf_ledger.get_hf_home_key_min_rem_s():
+                    verified_full_count += 1
+                consecutive_transport_errors = 0
+            except Exception as exc:
+                err_text = str(exc)
+                err_lower = err_text.lower()
+                if _is_hf_token_auth_failure(err_lower):
+                    try:
+                        hf_ledger.handle_auth_failure(tok, now_ts=call_now)
+                    except Exception:
+                        pass
+                    probed_count += 1
+                    consecutive_transport_errors = 0
+                else:
+                    adm = _parse_admission_refusal(err_text)
+                    if adm is not None:
+                        _req, left_s = float(adm[0]), float(adm[1])
+                        hf_ledger.apply_calibration_numeric_refusal(
+                            tok, left_s, error_text=err_text, now_ts=call_now
+                        )
+                        probed_count += 1
+                        if left_s >= hf_ledger.get_hf_home_key_min_rem_s():
+                            verified_full_count += 1
+                        consecutive_transport_errors = 0
+                    elif _quota_failure_kind(err_lower) is not None:
+                        hf_ledger.apply_calibration_generic_capped(
+                            tok, gate_s=FOLLOWUP_DOOR_S, now_ts=call_now
+                        )
+                        probed_count += 1
+                        consecutive_transport_errors = 0
+                    elif _is_pair_space_timeout(exc, err_lower) or _is_pair_transport_error(exc, err_lower):
+                        consecutive_transport_errors += 1
+                        if consecutive_transport_errors >= int(max_consecutive_transport_errors):
+                            aborted_reason = "transport_errors"
+                            break
+                    else:
+                        consecutive_transport_errors += 1
+                        if consecutive_transport_errors >= int(max_consecutive_transport_errors):
+                            aborted_reason = "transport_errors"
+                            break
+
+        _record_last_rolling_probe_ts(float(now_fn()))
+        return {
+            "skipped": False,
+            "mode": "rolling",
+            "probe_space": chosen_space,
+            "due_count": len(due_items),
+            "probed_count": probed_count,
+            "verified_full_count": verified_full_count,
+            "gpu_spent_s": round(gpu_spent_s, 3),
+            "aborted_reason": aborted_reason,
+        }
+    finally:
+        _sweep_run_lock.release()
+
+
+async def maybe_run_rolling_probe_sweep(
+    *,
+    boot_age_s: float | None = None,
+    is_shutting_down_fn: Callable[[], bool] | None = None,
+    session_factory: Callable[[], Any] | None = None,
+    now_ts: float | None = None,
+    interval_s: float = ROLLING_PROBE_INTERVAL_S,
+    sweep_kwargs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run one hourly rolling probe sweep when `hf_rolling_probe_enabled` is ON and idle guards pass."""
+    if not is_hf_rolling_probe_enabled():
+        return {"skipped": True, "reason": "rolling_probe_disabled"}
+    if not bool(getattr(settings, "instance_primary", True)):
+        return {"skipped": True, "reason": "not_primary"}
+    shut_fn = is_shutting_down_fn or _default_is_shutting_down
+    if shut_fn():
+        return {"skipped": True, "reason": "shutting_down"}
+    if bool(getattr(settings, "maintenance_mode", False)):
+        return {"skipped": True, "reason": "maintenance_mode"}
+
+    now = time.time() if now_ts is None else float(now_ts)
+    eff_boot_age = (
+        float(boot_age_s)
+        if boot_age_s is not None
+        else get_effective_boot_age_s(now_ts=now, in_web_process=True)
+    )
+    if eff_boot_age < BOOT_GUARD_MIN_AGE_S:
+        return {"skipped": True, "reason": "boot_guard"}
+
+    last_ts = _get_last_rolling_probe_ts()
+    if last_ts > 0.0 and (now - last_ts) < float(interval_s):
+        return {"skipped": True, "reason": "interval_not_elapsed"}
+
+    from app.db.session import AsyncSessionLocal
+    from app.services.queue import count_active_voxcpm_jobs, count_queued_voxcpm_jobs
+
+    sess_maker = session_factory or AsyncSessionLocal
+    st = await asyncio.to_thread(hf_ledger.load_pool_state, force=True, now_ts=now)
+    if float((st or {}).get("in_flight_gpu_s") or 0.0) > 0.0:
+        return {"skipped": True, "reason": "in_flight_gpu_nonzero"}
+    async with sess_maker() as session:
+        if await count_active_voxcpm_jobs(session) != 0:
+            return {"skipped": True, "reason": "active_voxcpm_jobs"}
+        if await count_queued_voxcpm_jobs(session) != 0:
+            return {"skipped": True, "reason": "queued_voxcpm_jobs"}
+
+    loop = asyncio.get_running_loop()
+
+    async def _check_live_job_guards_async() -> bool:
+        if shut_fn() or bool(getattr(settings, "maintenance_mode", False)):
+            return False
+        cur_st = await asyncio.to_thread(hf_ledger.load_pool_state, force=True)
+        if float((cur_st or {}).get("in_flight_gpu_s") or 0.0) > 0.0:
+            return False
+        async with sess_maker() as s:
+            if await count_active_voxcpm_jobs(s) != 0:
+                return False
+            if await count_queued_voxcpm_jobs(s) != 0:
+                return False
+        return True
+
+    def _per_token_guard_sync() -> bool:
+        try:
+            fut = asyncio.run_coroutine_threadsafe(_check_live_job_guards_async(), loop)
+            return bool(fut.result(timeout=10.0))
+        except Exception:
+            return False
+
+    kw = dict(sweep_kwargs or {})
+    kw.setdefault("per_token_guard_fn", _per_token_guard_sync)
+    if now_ts is not None and "now_fn" not in kw:
+        kw["now_fn"] = lambda: float(now_ts)
+    return await asyncio.to_thread(run_rolling_probe_sweep, **kw)
 
 
 __all__ = [

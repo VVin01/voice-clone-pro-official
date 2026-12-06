@@ -119,6 +119,25 @@ def is_hf_expiring_quota_first_enabled() -> bool:
         return False
 
 
+def is_voxcpm_deterministic_seed_enabled() -> bool:
+    """True when dynamic setting ``voxcpm_deterministic_seed_enabled`` forwards job seed to Spaces."""
+    try:
+        from app.config import settings as _settings
+
+        val = getattr(_settings, "voxcpm_deterministic_seed_enabled", False)
+        if isinstance(val, str):
+            return val.strip().lower() in ("1", "true", "yes", "on")
+        return bool(val)
+    except Exception:
+        return False
+
+
+def deterministic_job_seed(job_id: str | None) -> int:
+    """Derive a stable non-negative 31-bit integer seed from ``job_id``."""
+    raw = str(job_id or "default").encode("utf-8")
+    return int.from_bytes(hashlib.sha256(raw).digest()[:4], "big") & 0x7FFFFFFF
+
+
 # Batch AT (AT-2): per-space attempt cap inside ONE unpinned synthesis call.
 MAX_ATTEMPTS_PER_SPACE = 4
 # HF Pool Phase 1 (Part 2 #3): bounded retry ladder for pinned VoxCPM2 spaces.
@@ -1626,6 +1645,8 @@ class VoxCPMEngine:
         space_pin: Optional[JobSpacePin] = None,
         spaces: Optional[List[str]] = None,
         hf_tokens: Optional[List[str]] = None,
+        preferred_token: Optional[str] = None,
+        seed: Optional[int] = None,
     ):
         raw_spaces = list(spaces) if spaces is not None else get_configured_spaces()
         self.spaces = [
@@ -1668,6 +1689,10 @@ class VoxCPMEngine:
         self.gpu_cold_start_s_total: float = 0.0
         self.gpu_first_slice_delay_s: Optional[float] = None
         self.gpu_seen_cold_workers: set[str] = set()
+        # Home-key preference + deterministic Space seed (dark by default)
+        self.preferred_token: Optional[str] = str(preferred_token).strip() if preferred_token else None
+        self.preferred_token_refused: bool = False
+        self.seed: Optional[int] = int(seed) if seed is not None else None
 
     @property
     def pinned_space(self) -> Optional[str]:
@@ -2628,14 +2653,39 @@ class VoxCPMEngine:
 
         pos_index = {tok: idx for idx, tok in enumerate(ordered_toks)}
 
+        eff_preferred_token = (
+            str(kwargs.get("preferred_token")).strip()
+            if kwargs.get("preferred_token")
+            else self.preferred_token
+        )
+        raw_seed_arg = kwargs.get("seed") if kwargs.get("seed") is not None else self.seed
+        eff_space_seed: Optional[int] = None
+        if is_voxcpm_deterministic_seed_enabled() and raw_seed_arg is not None:
+            try:
+                _s_int = int(raw_seed_arg)
+                if _s_int >= 0:
+                    eff_space_seed = _s_int
+            except (TypeError, ValueError):
+                eff_space_seed = None
+
         def _best_then_max_order(toks: List[Optional[str]]) -> List[Optional[str]]:
             """Part P3.2 + 2026-11-27 Part 3: Best-Fit for the first 2 rounds, then Max-Fit
             (descending `remaining_s` head tokens) on ALL walks (pinned and unpinned).
             When `hf_expiring_quota_first_enabled` is True, solvent non-cooling tokens with
-            `remaining_s > 300.0` (Pro surplus) or `0 < resets_at - now <= 14400 s` lead Round 0."""
+            `remaining_s > 300.0` (Pro surplus) or `0 < resets_at - now <= 14400 s` lead Round 0.
+            When `eff_preferred_token` (home key) is solvent and non-cooling in `toks`, it leads."""
+            def _promote_home(ordered_list: List[Optional[str]]) -> List[Optional[str]]:
+                if (
+                    eff_preferred_token
+                    and eff_preferred_token in ordered_list
+                    and not _is_cooling(eff_preferred_token)
+                ):
+                    return [eff_preferred_token] + [t for t in ordered_list if t != eff_preferred_token]
+                return ordered_list
+
             def _legacy_order(items: List[Optional[str]]) -> List[Optional[str]]:
                 if len(items) <= 2:
-                    return list(items)
+                    return _promote_home(list(items))
                 head_two = list(items[:2])
                 tail = list(items[2:])
 
@@ -2647,7 +2697,7 @@ class VoxCPMEngine:
                     return (tsk, has_bal, neg_bal, pos_index.get(t, 0))
 
                 tail.sort(key=_max_fit_key)
-                return head_two + tail
+                return _promote_home(head_two + tail)
 
             if not is_hf_expiring_quota_first_enabled():
                 return _legacy_order(toks)
@@ -2678,7 +2728,7 @@ class VoxCPMEngine:
 
             expiring_head.sort(key=lambda item: item[0])
             rest = [t for t in toks if t not in expiring_set]
-            return [t for _k, t in expiring_head] + _legacy_order(rest)
+            return _promote_home([t for _k, t in expiring_head] + _legacy_order(rest))
 
         def _is_space_cooling_now(sp: str) -> bool:
             return _hf_ledger.is_space_cooling(sp, state=ledger_state)
@@ -3128,7 +3178,7 @@ class VoxCPMEngine:
                             except Exception:
                                 pass
                         if session_mode:
-                            g_job = client.submit(
+                            _sess_submit_kw: dict[str, Any] = dict(
                                 text_input=clean_text,
                                 control_instruction=effective_control,
                                 reference_wav_path_input=ref_file,
@@ -3139,6 +3189,9 @@ class VoxCPMEngine:
                                 denoise=True,
                                 api_name="/generate_session",
                             )
+                            if eff_space_seed is not None:
+                                _sess_submit_kw["seed"] = eff_space_seed
+                            g_job = client.submit(**_sess_submit_kw)
                         elif endpoints["clone"] == "/generate_clone":
                             if ref_file:
                                 g_job = client.submit(
@@ -3168,7 +3221,7 @@ class VoxCPMEngine:
                                 api_name="/generate",
                             )
                         else:
-                            g_job = client.submit(
+                            _gen_submit_kw: dict[str, Any] = dict(
                                 text_input=clean_text,
                                 control_instruction=effective_control,
                                 reference_wav_path_input=ref_file,
@@ -3179,6 +3232,9 @@ class VoxCPMEngine:
                                 denoise=True,
                                 api_name=endpoints["clone"],
                             )
+                            if eff_space_seed is not None and endpoints["clone"] == "/generate":
+                                _gen_submit_kw["seed"] = eff_space_seed
+                            g_job = client.submit(**_gen_submit_kw)
 
                         attempt_holder["job"] = g_job
                         attempt_holder["stage"] = "poll"
@@ -3334,6 +3390,8 @@ class VoxCPMEngine:
                 err_lower = str(e_pair).lower()
                 quota_kind = _quota_failure_kind(err_lower)
                 if quota_kind is not None:
+                    if eff_preferred_token and active_token == eff_preferred_token:
+                        self.preferred_token_refused = True
                     quota_failures += 1
                     walk_quota_refusals += 1
                     walk_refusal_wall_s += attempt_wall_s

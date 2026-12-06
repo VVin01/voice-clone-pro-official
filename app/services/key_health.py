@@ -252,11 +252,67 @@ def _probe_groq(index: int, key: str) -> dict:
     return {"label": f"GROQ_API_KEYS[{index}]", "status": _classify(status)}
 
 
+_OWNED_SPACE_OWNERS = frozenset({"yunaisbusy", "awints001", "oneclick-org"})
+
+
+def _is_owned_space(name: str) -> bool:
+    clean = str(name or "").strip().lower().strip("/")
+    owner = clean.split("/", 1)[0] if "/" in clean else ""
+    return owner in _OWNED_SPACE_OWNERS
+
+
+def _repo_session_space_app_sha256() -> str | None:
+    """Normalized LF SHA-256 of local `session_space/app.py` (0 GPU-s)."""
+    import hashlib
+    from pathlib import Path
+
+    app_path = Path(__file__).resolve().parents[2] / "session_space" / "app.py"
+    if not app_path.is_file():
+        return None
+    try:
+        raw = app_path.read_bytes().replace(b"\r\n", b"\n")
+        return hashlib.sha256(raw).hexdigest()
+    except Exception:
+        return None
+
+
+def _http_raw(url: str, timeout: float = _PROBE_TIMEOUT_S) -> tuple[int | None, bytes]:
+    req = urllib.request.Request(url, headers={"User-Agent": _BROWSER_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read() or b""
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+    except Exception:
+        return None, b""
+
+
+def _probe_space_app_sha256(name: str) -> str | None:
+    """Fetch an owned Space's live `app.py` and return its LF-normalized SHA-256 (0 GPU-s)."""
+    import hashlib
+
+    status, raw = _http_raw(f"https://huggingface.co/spaces/{name}/raw/main/app.py")
+    if status != 200 or not raw:
+        return None
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+
+
 def _probe_space(name: str) -> dict:
     _status, body = _http_json(f"https://huggingface.co/api/spaces/{name}")
     rt = body.get("runtime") if isinstance(body, dict) else None
     stage = rt.get("stage") if isinstance(rt, dict) else None
-    return {"name": name, "stage": stage or "UNKNOWN"}
+    out: dict = {"name": name, "stage": stage or "UNKNOWN"}
+    if _is_owned_space(name):
+        live_sha = _probe_space_app_sha256(name)
+        repo_sha = _repo_session_space_app_sha256()
+        out["app_sha256"] = live_sha
+        out["repo_app_sha256"] = repo_sha
+        out["app_drift"] = (
+            bool(live_sha != repo_sha)
+            if (live_sha and repo_sha)
+            else None
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -580,6 +636,8 @@ def run_key_health_check(history=None) -> dict:
             "spaces": {
                 "total": len(space_items),
                 "running": sum(1 for s in space_items if s["stage"] == "RUNNING"),
+                "repo_app_sha256": _repo_session_space_app_sha256(),
+                "app_drift_count": sum(1 for s in space_items if s.get("app_drift") is True),
                 "items": space_items,
             },
         },

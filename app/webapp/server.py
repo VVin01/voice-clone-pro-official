@@ -906,6 +906,10 @@ async def lifespan(app: FastAPI):
                 await _hf_cal.maybe_run_scheduled_calibration_sweep()
             except Exception:
                 _log.warning("HF daily calibration scheduler check failed", exc_info=True)
+            try:
+                await _hf_cal.maybe_run_rolling_probe_sweep()
+            except Exception:
+                _log.warning("HF rolling probe scheduler check failed", exc_info=True)
 
     # GPU Tier Round 4 (§5.3): RunPod balance + /health guard loop (every 300 s,
     # primary instance only, duplicate-loop-safe via aj_gpu:state.last_check_ts + jitter).

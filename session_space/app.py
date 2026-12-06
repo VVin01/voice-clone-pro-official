@@ -112,6 +112,7 @@ def generate_session(
     cfg_value_input,
     do_normalize,
     denoise,
+    seed=None,
 ):
     """Session-style generation (test variant, 2026-11-26): identical body
     to generate() — the difference is the caller sends a LONG text
@@ -130,6 +131,7 @@ def generate_session(
             cfg_value_input,
             do_normalize,
             denoise,
+            seed=seed,
         )
     finally:
         gpu_seconds_used = round(max(0.0, time.perf_counter() - t0), 2)
@@ -145,6 +147,7 @@ def _generate_impl(
     cfg_value_input,
     do_normalize,
     denoise,
+    seed=None,
 ):
     """Official-demo contract: clone when a reference wav is given,
     control-instruction TTS otherwise. `denoise` is accepted for contract
@@ -166,6 +169,13 @@ def _generate_impl(
         "cfg_value": float(cfg_value_input or 2.0),
         "inference_timesteps": 15,
     }
+    if seed is not None:
+        try:
+            seed_int = int(seed)
+            if seed_int >= 0:
+                gen_kwargs["seed"] = seed_int
+        except (TypeError, ValueError):
+            pass
     style = None
     if has_ref:
         gen_kwargs["reference_wav_path"] = ref_audio
@@ -175,10 +185,9 @@ def _generate_impl(
     else:
         style = (control_instruction or "").strip() or None
 
-    silence = np.zeros(int(sample_rate * 0.5), dtype=np.float32)
     parts: list[np.ndarray] = []
     chunks = split_text(text)
-    for i, chunk in enumerate(chunks):
+    for chunk in chunks:
         if len(chunk) < 2:
             continue
         safe_text = f"({style}) {chunk}" if style else chunk
@@ -190,12 +199,7 @@ def _generate_impl(
         if isinstance(wav, torch.Tensor):
             wav = wav.detach().cpu().numpy()
         wav = wav.astype(np.float32).flatten()
-        peak = np.max(np.abs(wav)) if wav.size else 0.0
-        if peak > 0:
-            wav = (wav / peak) * 0.95
         parts.append(wav)
-        if i < len(chunks) - 1:
-            parts.append(silence)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         gc.collect()
@@ -215,6 +219,7 @@ def generate(
     cfg_value_input,
     do_normalize,
     denoise,
+    seed=None,
 ):
     t0 = time.perf_counter()
     gpu_seconds_used = 0.0
@@ -228,6 +233,7 @@ def generate(
             cfg_value_input,
             do_normalize,
             denoise,
+            seed=seed,
         )
     finally:
         gpu_seconds_used = round(max(0.0, time.perf_counter() - t0), 2)
@@ -257,6 +263,7 @@ with gr.Blocks(title="VoiceClonePro VoxCPM2") as demo:
             cfg_in = gr.Slider(label="CFG value", minimum=1.0, maximum=3.0, value=2.0)
             norm_in = gr.Checkbox(label="Normalize", value=True)
             denoise_in = gr.Checkbox(label="Denoise", value=False)
+            seed_in = gr.Number(label="Seed", value=None, visible=False)
             btn = gr.Button("Generate")
         with gr.Column():
             out = gr.Audio(label="Output")
@@ -264,14 +271,14 @@ with gr.Blocks(title="VoiceClonePro VoxCPM2") as demo:
             probe_gpu_s_out = gr.Number(label="Probe GPU Seconds Used", visible=False)
     btn.click(
         fn=generate,
-        inputs=[text_in, control_in, ref_in, use_pt, prompt_in, cfg_in, norm_in, denoise_in],
+        inputs=[text_in, control_in, ref_in, use_pt, prompt_in, cfg_in, norm_in, denoise_in, seed_in],
         outputs=[out, gpu_s_out],
         api_name="generate",
     )
     btn2 = gr.Button("Generate (session, long text)")
     btn2.click(
         fn=generate_session,
-        inputs=[text_in, control_in, ref_in, use_pt, prompt_in, cfg_in, norm_in, denoise_in],
+        inputs=[text_in, control_in, ref_in, use_pt, prompt_in, cfg_in, norm_in, denoise_in, seed_in],
         outputs=[out, gpu_s_out],
         api_name="generate_session",
     )

@@ -44,9 +44,10 @@ WAITING = JobStatus.WAITING_CHOICE.value
 
 CHOICE_WAIT = "wait"
 CHOICE_EDGE_ALL = "edge_all"
+CHOICE_LOCAL_VOICE = "local_voice"
 CHOICE_CANCEL = "cancel"
 EDGE_CHOICES = (CHOICE_EDGE_ALL,)
-ALL_CHOICES = (CHOICE_WAIT, CHOICE_EDGE_ALL, CHOICE_CANCEL)
+ALL_CHOICES = (CHOICE_WAIT, CHOICE_EDGE_ALL, CHOICE_LOCAL_VOICE, CHOICE_CANCEL)
 
 KIND_RECAP = "recap"
 KIND_CLONE = "clone"
@@ -117,6 +118,7 @@ def new_choice_state(
     tier: Optional[str] = None,
     park_reason: Optional[str] = None,
     next_door_s: Optional[float] = None,
+    local_voice_eligible: bool = False,
 ) -> dict:
     """Create a park record carrying progress, GPU budget, pinned space, and host.
     Optional Free-only fields (`tier`, `park_reason`, `next_door_s`) are omitted when unset
@@ -151,12 +153,26 @@ def new_choice_state(
         st["park_reason"] = str(park_reason)
     if next_door_s is not None and float(next_door_s) > 0:
         st["next_door_s"] = round(float(next_door_s), 2)
+    if local_voice_eligible and kind == KIND_RECAP and tier == TIER_FREE and int(completed_units or 0) == 0:
+        st["local_voice_eligible"] = True
     return st
 
 
 def is_free_choice_state(state: Optional[dict]) -> bool:
     """True when `state` belongs to a Free-tier congestion park (`tier == 'free'`)."""
     return bool(isinstance(state, dict) and state.get("tier") == TIER_FREE)
+
+
+def is_local_voice_eligible(state: Optional[dict]) -> bool:
+    """§4.6: True ONLY for a parked Free persona recap with 0 completed segments
+    marked `local_voice_eligible=True` (never own-voice, never >= 1 segment)."""
+    return bool(
+        isinstance(state, dict)
+        and state.get("kind") == KIND_RECAP
+        and is_free_choice_state(state)
+        and int(state.get("completed_units") or 0) == 0
+        and bool(state.get("local_voice_eligible"))
+    )
 
 
 # ── Free-park helpers (§2.1 resume cap/backoff, §2.2 first_parked_at) ──
@@ -294,6 +310,8 @@ def choice_mode(state: Optional[dict]) -> Optional[str]:
     choice = state.get("choice")
     if choice == CHOICE_EDGE_ALL and state.get("kind") == KIND_RECAP:
         return CHOICE_EDGE_ALL
+    if choice == CHOICE_LOCAL_VOICE and state.get("kind") == KIND_RECAP:
+        return CHOICE_LOCAL_VOICE
     return None
 
 
@@ -359,6 +377,11 @@ def build_choice_keyboard(
         )],
     ]
     if kind == KIND_RECAP:
+        if is_local_voice_eligible(state):
+            rows.append([InlineKeyboardButton(
+                text=t("dp_btn_local_voice", lang),
+                callback_data=f"dp:localvoice:{job_id}",
+            )])
         rows.append([InlineKeyboardButton(
             text=t("dp_btn_edge_all", lang),
             callback_data=f"dp:edgeall:{job_id}",
@@ -735,6 +758,8 @@ async def apply_user_choice(session, job: Optional[Job], choice: str, actor_id: 
     if state is None:
         return "not_parked"
     if choice == CHOICE_EDGE_ALL and state.get("kind") != KIND_RECAP:
+        return "bad_choice"
+    if choice == CHOICE_LOCAL_VOICE and not is_local_voice_eligible(state):
         return "bad_choice"
 
     if choice == CHOICE_CANCEL:
@@ -1169,16 +1194,17 @@ async def _sweep_one(
             sweep_ctx["still_parked_paid"] += 1
         return
 
-    if state.get("choice") == CHOICE_EDGE_ALL and state.get("kind") == KIND_RECAP:
+    if state.get("choice") in (CHOICE_EDGE_ALL, CHOICE_LOCAL_VOICE) and state.get("kind") == KIND_RECAP:
         if await _flip_to_queued(session, job, state):
             counts["resumed"] += 1
             if sweep_ctx is not None:
                 sweep_ctx["resumed_free"] = int(sweep_ctx.get("resumed_free") or 0) + 1
             logger.info(
-                "dp_park_event action=resumed tier=free kind=recap job=%s user=%s wait_s=%.1f choice=edge_all",
+                "dp_park_event action=resumed tier=free kind=recap job=%s user=%s wait_s=%.1f choice=%s",
                 job.id,
                 job.user_id,
                 wait_s,
+                state.get("choice"),
             )
         return
 

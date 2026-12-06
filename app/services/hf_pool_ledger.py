@@ -63,6 +63,7 @@ ENV_HASH_STORE_KEY = "aj_hf:env_hash"
 TRUTH_TS_STORE_KEY = "aj_hf:truth_ts"
 TOKEN_META_STORE_KEY = "aj_hf:token_meta"
 DRIFT_WINDOW_STORE_KEY = "aj_hf:drift_window"
+HOME_KEYS_STORE_KEY = "aj_hf:home_keys"
 TRUTH_TS_RETENTION_SECONDS = 172800.0  # 48 hours
 TOKEN_META_RETENTION_SECONDS = 604800.0  # 7 days
 DRIFT_WINDOW_RETENTION_SECONDS = 86400.0  # 24 hours rolling drift window
@@ -260,6 +261,7 @@ _mem_truth_ts: dict[str, float] = {}
 _mem_token_meta: dict[str, dict[str, Any]] = {}
 _mem_token_meta_loaded: bool = False
 _mem_drift_window: dict[str, dict[str, float]] = {}
+_mem_home_keys: dict[str, Any] = {}
 _last_seen_env_hash: str | None = None
 _known_token_digests: set[str] = set()
 
@@ -1019,7 +1021,7 @@ def get_token_last_truth_ts(
 
 def reset_ledger_for_tests(*, clear_store: bool = False) -> None:
     """Reset in-memory cache (and optionally persisted KV keys) between unit tests."""
-    global _mem_state, _mem_loaded_mono, _mem_in_flight_jobs, _refusal_rem_baseline, _mem_truth_ts, _mem_token_meta, _mem_token_meta_loaded, _mem_drift_window, _last_seen_env_hash, _known_token_digests
+    global _mem_state, _mem_loaded_mono, _mem_in_flight_jobs, _refusal_rem_baseline, _mem_truth_ts, _mem_token_meta, _mem_token_meta_loaded, _mem_drift_window, _mem_home_keys, _last_seen_env_hash, _known_token_digests
     with _lock:
         _mem_state = None
         _mem_loaded_mono = 0.0
@@ -1029,6 +1031,7 @@ def reset_ledger_for_tests(*, clear_store: bool = False) -> None:
         _mem_token_meta = {}
         _mem_token_meta_loaded = False
         _mem_drift_window = {}
+        _mem_home_keys = {}
         _last_seen_env_hash = None
         _known_token_digests = set()
         if clear_store:
@@ -1038,6 +1041,7 @@ def reset_ledger_for_tests(*, clear_store: bool = False) -> None:
             botsetting_sync_delete(TRUTH_TS_STORE_KEY)
             botsetting_sync_delete(TOKEN_META_STORE_KEY)
             botsetting_sync_delete(DRIFT_WINDOW_STORE_KEY)
+            botsetting_sync_delete(HOME_KEYS_STORE_KEY)
 
 
 def lookup_token_entry(
@@ -3219,6 +3223,499 @@ def record_calibration_drift_stats(
         return st, True
 
     return _mutate_pool_state(_mutate, now_ts=now)
+
+
+# ── Home-Key Per-User-Day Assignment (`aj_hf:home_keys`, DARK by default) ────
+
+def _yangon_tz():
+    try:
+        return ZoneInfo("Asia/Yangon")
+    except Exception:
+        return timezone(timedelta(hours=6, minutes=30))
+
+
+def current_yangon_day(now_ts: float | None = None) -> str:
+    """Return current ``YYYY-MM-DD`` calendar day in ``Asia/Yangon``."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    return datetime.fromtimestamp(ts, tz=_yangon_tz()).strftime("%Y-%m-%d")
+
+
+def yangon_day_start_utc(now_ts: float | None = None) -> datetime:
+    """Return UTC-aware ``datetime`` corresponding to 00:00:00 ``Asia/Yangon`` today."""
+    ts = time.time() if now_ts is None else float(now_ts)
+    mmt_dt = datetime.fromtimestamp(ts, tz=_yangon_tz())
+    mmt_midnight = mmt_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    return mmt_midnight.astimezone(timezone.utc)
+
+
+def _parse_id_csv(raw: Any) -> set[int]:
+    if isinstance(raw, (set, list, tuple)):
+        out: set[int] = set()
+        for item in raw:
+            try:
+                out.add(int(item))
+            except (TypeError, ValueError):
+                continue
+        return out
+    out = set()
+    for part in str(raw or "").replace(";", ",").replace("\n", ",").split(","):
+        tok = part.strip().strip('"').strip("'")
+        if tok.isdigit():
+            out.add(int(tok))
+    return out
+
+
+def is_hf_home_key_active_for_user(user_id: int | None = None) -> bool:
+    """True when ``hf_home_key_enabled`` is ON or ``user_id`` is in ``hf_home_key_canary_user_ids``."""
+    try:
+        from app.config import settings as _settings
+
+        raw_flag = getattr(_settings, "hf_home_key_enabled", False)
+        enabled = (
+            raw_flag.strip().lower() in ("1", "true", "yes", "on")
+            if isinstance(raw_flag, str)
+            else bool(raw_flag)
+        )
+        if enabled:
+            return True
+        if user_id is None:
+            return False
+        canary = _parse_id_csv(getattr(_settings, "hf_home_key_canary_user_ids", ""))
+        return int(user_id) in canary
+    except Exception:
+        return False
+
+
+def get_hf_home_key_min_rem_s() -> float:
+    try:
+        from app.config import settings as _settings
+
+        val = float(getattr(_settings, "hf_home_key_min_rem_s", 285.0) or 285.0)
+        return max(45.0, min(300.0, val)) if math.isfinite(val) else 285.0
+    except Exception:
+        return 285.0
+
+
+def get_free_daily_voxcpm_cap_seconds() -> int:
+    try:
+        from app.config import settings as _settings
+
+        return max(0, int(getattr(_settings, "free_daily_voxcpm_cap_seconds", 180) or 180))
+    except Exception:
+        return 180
+
+
+def _empty_home_keys_doc(day: str) -> dict[str, Any]:
+    return {"day": str(day), "users": {}, "claims": {}}
+
+
+def _normalize_home_keys_doc(raw: Any, *, now_ts: float | None = None) -> dict[str, Any]:
+    today = current_yangon_day(now_ts)
+    if not isinstance(raw, Mapping) or str(raw.get("day") or "") != today:
+        return _empty_home_keys_doc(today)
+    out = _empty_home_keys_doc(today)
+    raw_users = raw.get("users")
+    if isinstance(raw_users, Mapping):
+        for uid_k, entry in raw_users.items():
+            if not isinstance(entry, Mapping):
+                continue
+            digest = str(entry.get("digest") or "").strip()
+            if not digest:
+                continue
+            sp = str(entry.get("pinned_space") or "").strip() or None
+            try:
+                at_ts = float(entry.get("assigned_at") or 0.0)
+            except (TypeError, ValueError):
+                at_ts = 0.0
+            out["users"][str(uid_k)] = {
+                "digest": digest,
+                "pinned_space": sp,
+                "assigned_at": round(max(0.0, at_ts), 3),
+                "retired": bool(entry.get("retired", False)),
+            }
+    raw_claims = raw.get("claims")
+    if isinstance(raw_claims, Mapping):
+        for d_k, c_entry in raw_claims.items():
+            if not isinstance(c_entry, Mapping):
+                continue
+            try:
+                c_uid = int(c_entry.get("uid"))
+            except (TypeError, ValueError):
+                continue
+            out["claims"][str(d_k)] = {"uid": c_uid, "day": today}
+    for uid_k, u_row in out["users"].items():
+        d_k = u_row["digest"]
+        if d_k not in out["claims"]:
+            try:
+                out["claims"][d_k] = {"uid": int(uid_k), "day": today}
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
+def load_home_keys_state(*, now_ts: float | None = None) -> dict[str, Any]:
+    """Load current Asia/Yangon day's ``aj_hf:home_keys`` document (auto-pruning prior days)."""
+    global _mem_home_keys
+    raw_str = botsetting_sync_read(HOME_KEYS_STORE_KEY)
+    parsed: Any = None
+    if raw_str:
+        try:
+            parsed = json.loads(raw_str)
+        except Exception:
+            parsed = None
+    with _lock:
+        if parsed is None and _mem_home_keys:
+            parsed = dict(_mem_home_keys)
+        doc = _normalize_home_keys_doc(parsed, now_ts=now_ts)
+        _mem_home_keys = json.loads(json.dumps(doc))
+        return json.loads(json.dumps(doc))
+
+
+def _is_token_home_key_eligible(
+    tok: str,
+    *,
+    pool_state: Mapping[str, Any],
+    meta_map: Mapping[str, Mapping[str, Any]],
+    truth_map: Mapping[str, float],
+    claims: Mapping[str, Any],
+    min_rem_s: float,
+    require_verified: bool,
+    now_ts: float,
+) -> tuple[bool, str]:
+    """Two-clock eligibility predicate for assigning ``tok`` as a home key."""
+    d_key, row = lookup_token_entry(pool_state, tok)
+    if not d_key or d_key in claims:
+        return False, "already_claimed"
+    if row is None:
+        return False, "unseeded"
+    if str(row.get("status") or "ok").strip().lower() == "auth_dead":
+        return False, "auth_dead"
+    if is_token_cooling(tok, state=pool_state, now_ts=now_ts):
+        return False, "cooling"
+    if get_token_refused_gate_s(tok, state=pool_state, now_ts=now_ts) is not None:
+        return False, "refusal_capped"
+    rem_s = float(row.get("remaining_s") or 0.0)
+    if rem_s < float(min_rem_s):
+        return False, "below_min_rem"
+    if require_verified:
+        meta = meta_map.get(d_key) or {}
+        t_ts = truth_map.get(d_key)
+        last_att = float(meta.get("last_attempt_ts") or 0.0)
+        taint_ts = float(meta.get("taint_ts") or 0.0)
+        ver_ts = float(meta.get("verified_ts") or 0.0)
+        ver_rem = meta.get("verified_rem_s")
+        best_truth = max(float(t_ts or 0.0), ver_ts)
+        if taint_ts > 0.0 and taint_ts > best_truth:
+            return False, "unverified_taint"
+        if last_att > 0.0 and last_att > best_truth:
+            return False, "unverified_post_spend"
+        if ver_rem is not None and float(ver_rem) < float(min_rem_s):
+            return False, "verified_rem_below_min"
+    return True, "ok"
+
+
+def get_user_home_key_assignment(
+    user_id: int,
+    tokens: Sequence[str] | None = None,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Return today's home-key assignment for ``user_id`` (resolved to raw token in memory)."""
+    doc = load_home_keys_state(now_ts=now_ts)
+    entry = (doc.get("users") or {}).get(str(int(user_id)))
+    if not isinstance(entry, Mapping):
+        return None
+    digest = str(entry.get("digest") or "")
+    tok_match: str | None = None
+    if tokens is not None:
+        for t in tokens:
+            if t and token_digest(t) == digest:
+                tok_match = str(t).strip()
+                break
+    return {
+        "day": doc["day"],
+        "digest": digest,
+        "token": tok_match,
+        "pinned_space": entry.get("pinned_space"),
+        "assigned_at": entry.get("assigned_at", 0.0),
+        "retired": bool(entry.get("retired", False)),
+    }
+
+
+def has_eligible_or_assigned_home_key(
+    user_id: int,
+    tokens: Sequence[str],
+    *,
+    min_rem_s: float | None = None,
+    require_verified: bool = True,
+    now_ts: float | None = None,
+) -> bool:
+    """Read-only check: True if user holds a usable home key OR an unassigned eligible key exists."""
+    now = time.time() if now_ts is None else float(now_ts)
+    eff_min = get_hf_home_key_min_rem_s() if min_rem_s is None else float(min_rem_s)
+    pool_state = load_pool_state(now_ts=now)
+    doc = load_home_keys_state(now_ts=now)
+    uid_s = str(int(user_id))
+    existing = (doc.get("users") or {}).get(uid_s)
+    if isinstance(existing, Mapping):
+        if existing.get("retired"):
+            return False
+        d_key = str(existing.get("digest") or "")
+        for t in tokens:
+            if t and token_digest(t) == d_key:
+                rem = get_token_remaining_s(t, state=pool_state, now_ts=now)
+                if rem is not None and rem >= 45.0 and not is_token_cooling(t, state=pool_state, now_ts=now):
+                    return True
+        return False
+    meta_map = _load_token_meta_map(reload_store=False, now_ts=now)
+    claims = doc.get("claims") or {}
+    for tok in tokens:
+        if not tok or not str(tok).strip():
+            continue
+        ok, _ = _is_token_home_key_eligible(
+            tok,
+            pool_state=pool_state,
+            meta_map=meta_map,
+            truth_map=_mem_truth_ts,
+            claims=claims,
+            min_rem_s=eff_min,
+            require_verified=require_verified,
+            now_ts=now,
+        )
+        if ok:
+            return True
+    return False
+
+
+def assign_home_key_for_user(
+    user_id: int,
+    tokens: Sequence[str],
+    *,
+    min_rem_s: float | None = None,
+    require_verified: bool = True,
+    now_ts: float | None = None,
+) -> dict[str, Any] | None:
+    """Atomically assign (FCFS) one near-full verified home key for ``user_id`` for today's Yangon day.
+
+    - Stored strictly in ``aj_hf:home_keys`` by SHA-256 digest (zero raw tokens persisted).
+    - Idempotent: returns existing non-retired assignment; returns None if already retired today
+      or if no eligible key is available (caller falls back to shared walk — never blocks).
+    """
+    global _mem_home_keys
+    now = time.time() if now_ts is None else float(now_ts)
+    eff_min = get_hf_home_key_min_rem_s() if min_rem_s is None else float(min_rem_s)
+    uid_int = int(user_id)
+    uid_s = str(uid_int)
+    clean_tokens = [str(t).strip() for t in tokens if t and str(t).strip()]
+    if not clean_tokens:
+        return None
+    by_digest = {token_digest(t): t for t in clean_tokens}
+
+    pool_state = load_pool_state(force=True, now_ts=now)
+    meta_map = _load_token_meta_map(reload_store=True, now_ts=now)
+    result_box: dict[str, Any] = {"assignment": None, "doc": None}
+
+    def _mutate(raw_str: str | None) -> str | None:
+        parsed = None
+        if raw_str:
+            try:
+                parsed = json.loads(raw_str)
+            except Exception:
+                parsed = None
+        doc = _normalize_home_keys_doc(parsed, now_ts=now)
+        existing = doc["users"].get(uid_s)
+        if isinstance(existing, Mapping):
+            result_box["doc"] = doc
+            if existing.get("retired"):
+                result_box["assignment"] = None
+                return None
+            d_ex = str(existing.get("digest") or "")
+            result_box["assignment"] = {
+                "day": doc["day"],
+                "digest": d_ex,
+                "token": by_digest.get(d_ex),
+                "pinned_space": existing.get("pinned_space"),
+                "assigned_at": existing.get("assigned_at", 0.0),
+                "retired": False,
+                "newly_assigned": False,
+            }
+            return None
+
+        claims = doc["claims"]
+        picked_tok: str | None = None
+        picked_digest: str | None = None
+        for tok in clean_tokens:
+            ok, _reason = _is_token_home_key_eligible(
+                tok,
+                pool_state=pool_state,
+                meta_map=meta_map,
+                truth_map=_mem_truth_ts,
+                claims=claims,
+                min_rem_s=eff_min,
+                require_verified=require_verified,
+                now_ts=now,
+            )
+            if ok:
+                picked_tok = tok
+                picked_digest = token_digest(tok)
+                break
+
+        if picked_tok is None or picked_digest is None:
+            result_box["doc"] = doc
+            result_box["assignment"] = None
+            return None
+
+        claims[picked_digest] = {"uid": uid_int, "day": doc["day"]}
+        doc["users"][uid_s] = {
+            "digest": picked_digest,
+            "pinned_space": None,
+            "assigned_at": round(now, 3),
+            "retired": False,
+        }
+        result_box["doc"] = doc
+        result_box["assignment"] = {
+            "day": doc["day"],
+            "digest": picked_digest,
+            "token": picked_tok,
+            "pinned_space": None,
+            "assigned_at": round(now, 3),
+            "retired": False,
+            "newly_assigned": True,
+        }
+        return json.dumps(doc, separators=(",", ":"))
+
+    with _lock:
+        botsetting_sync_mutate(
+            HOME_KEYS_STORE_KEY,
+            _mutate,
+            read_fn=botsetting_sync_read,
+            write_fn=botsetting_sync_write,
+        )
+        if result_box.get("doc") is not None:
+            _mem_home_keys = json.loads(json.dumps(result_box["doc"]))
+    return result_box.get("assignment")
+
+
+def update_home_key_pinned_space(
+    user_id: int,
+    space_name: str | None,
+    *,
+    now_ts: float | None = None,
+) -> bool:
+    """Persist ``pinned_space`` onto today's home-key record for ``user_id``."""
+    global _mem_home_keys
+    sp = str(space_name or "").strip()
+    if not sp:
+        return False
+    now = time.time() if now_ts is None else float(now_ts)
+    uid_s = str(int(user_id))
+    changed_box = {"changed": False, "doc": None}
+
+    def _mutate(raw_str: str | None) -> str | None:
+        parsed = None
+        if raw_str:
+            try:
+                parsed = json.loads(raw_str)
+            except Exception:
+                parsed = None
+        doc = _normalize_home_keys_doc(parsed, now_ts=now)
+        entry = doc["users"].get(uid_s)
+        if not isinstance(entry, dict) or entry.get("retired"):
+            return None
+        if entry.get("pinned_space") == sp:
+            return None
+        entry["pinned_space"] = sp
+        changed_box["changed"] = True
+        changed_box["doc"] = doc
+        return json.dumps(doc, separators=(",", ":"))
+
+    with _lock:
+        botsetting_sync_mutate(
+            HOME_KEYS_STORE_KEY,
+            _mutate,
+            read_fn=botsetting_sync_read,
+            write_fn=botsetting_sync_write,
+        )
+        if changed_box.get("doc") is not None:
+            _mem_home_keys = json.loads(json.dumps(changed_box["doc"]))
+    return bool(changed_box["changed"])
+
+
+def retire_user_home_key(user_id: int, *, now_ts: float | None = None) -> bool:
+    """Mark today's home-key assignment for ``user_id`` retired after an HF refusal."""
+    global _mem_home_keys
+    now = time.time() if now_ts is None else float(now_ts)
+    uid_s = str(int(user_id))
+    changed_box = {"changed": False, "doc": None}
+
+    def _mutate(raw_str: str | None) -> str | None:
+        parsed = None
+        if raw_str:
+            try:
+                parsed = json.loads(raw_str)
+            except Exception:
+                parsed = None
+        doc = _normalize_home_keys_doc(parsed, now_ts=now)
+        entry = doc["users"].get(uid_s)
+        if not isinstance(entry, dict) or entry.get("retired"):
+            return None
+        entry["retired"] = True
+        changed_box["changed"] = True
+        changed_box["doc"] = doc
+        return json.dumps(doc, separators=(",", ":"))
+
+    with _lock:
+        botsetting_sync_mutate(
+            HOME_KEYS_STORE_KEY,
+            _mutate,
+            read_fn=botsetting_sync_read,
+            write_fn=botsetting_sync_write,
+        )
+        if changed_box.get("doc") is not None:
+            _mem_home_keys = json.loads(json.dumps(changed_box["doc"]))
+    return bool(changed_box["changed"])
+
+
+def get_home_keys_summary(
+    tokens: Sequence[str] | None = None,
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Read-only display-safe summary for Admin pool telemetry (zero raw tokens)."""
+    now = time.time() if now_ts is None else float(now_ts)
+    doc = load_home_keys_state(now_ts=now)
+    users_map = doc.get("users") or {}
+    claims = doc.get("claims") or {}
+    active_cnt = sum(1 for u in users_map.values() if isinstance(u, Mapping) and not u.get("retired"))
+    retired_cnt = sum(1 for u in users_map.values() if isinstance(u, Mapping) and u.get("retired"))
+    eligible_cnt = 0
+    if tokens:
+        pool_state = load_pool_state(now_ts=now)
+        meta_map = _load_token_meta_map(reload_store=False, now_ts=now)
+        min_rem = get_hf_home_key_min_rem_s()
+        for tok in tokens:
+            if not tok or not str(tok).strip():
+                continue
+            ok, _ = _is_token_home_key_eligible(
+                tok,
+                pool_state=pool_state,
+                meta_map=meta_map,
+                truth_map=_mem_truth_ts,
+                claims=claims,
+                min_rem_s=min_rem,
+                require_verified=True,
+                now_ts=now,
+            )
+            if ok:
+                eligible_cnt += 1
+    return {
+        "day": doc["day"],
+        "assigned_today": len(users_map),
+        "active_assignments": active_cnt,
+        "retired_assignments": retired_cnt,
+        "claims_count": len(claims),
+        "eligible_remaining": eligible_cnt,
+    }
 
 
 __all__ = [

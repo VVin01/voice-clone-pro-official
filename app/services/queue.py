@@ -5,7 +5,7 @@ import logging
 import math
 import time
 import uuid
-from datetime import timezone
+from datetime import timedelta, timezone
 from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -444,6 +444,25 @@ async def create_voice_clone_job(
         est_units = 0
         needed_gpu_s = 0.0
     else:
+        _hk_active = (not is_paid_tier) and _hf_ledger.is_hf_home_key_active_for_user(user_id)
+        if _hk_active:
+            # §4.3 Owner rule: 180 s daily VoxCPM sub-cap (Asia/Yangon midnight),
+            # shared across Voice Clone + Recap VoxCPM narration. Checked BEFORE
+            # any reservation so 0 s is deducted and no Job row is created.
+            _vox_cap_s = _hf_ledger.get_free_daily_voxcpm_cap_seconds()
+            if _vox_cap_s > 0:
+                _vox_used_s = await get_user_daily_voxcpm_used_seconds(session, user_id)
+                _this_est_s = float(estimated_seconds or est_audio_float or 0.0)
+                if (_vox_used_s + _this_est_s) > float(_vox_cap_s):
+                    logger.info(
+                        "Free VoxCPM daily sub-cap reached for user %s: %.1fs used + %.1fs est > %ds cap",
+                        user_id,
+                        _vox_used_s,
+                        _this_est_s,
+                        _vox_cap_s,
+                    )
+                    return None, "FREE_VOXCPM_DAILY_CAP_REACHED"
+
         est_units, _gate_s, needed_gpu_s = _hf_ledger.estimate_voxcpm_units_and_budget(
             kind="clone",
             text=valid_text or text or "",
@@ -465,16 +484,29 @@ async def create_voice_clone_job(
                 est_audio_seconds=est_audio_float,
             )
         if not admission.admitted and not is_paid_tier:
-            # Part 6 (#3): Free submit when pool cannot finish -> 0 deducted, no failed Job row!
-            logger.info(
-                "Free voice clone job rejected at pre-job gate for user %s (reason=%s, band=%s, needed=%.1fs, avail=%.1fs)",
-                user_id,
-                admission.reason,
-                admission.band,
-                admission.needed_gpu_s,
-                admission.available_gpu_s,
-            )
-            return None, "VOXCPM_POOL_EXHAUSTED"
+            if _hk_active:
+                from app.services.voxcpm_engine import get_available_hf_tokens
+
+                _hk_tokens = get_available_hf_tokens()
+                if not _hf_ledger.has_eligible_or_assigned_home_key(user_id, _hk_tokens):
+                    logger.info(
+                        "Free voice clone pre-job notice (pool_exhausted) for user %s (reason=%s, band=%s)",
+                        user_id,
+                        admission.reason,
+                        admission.band,
+                    )
+                    return None, "FREE_VOXCPM_POOL_EXHAUSTED"
+            else:
+                # Part 6 (#3): Free submit when pool cannot finish -> 0 deducted, no failed Job row!
+                logger.info(
+                    "Free voice clone job rejected at pre-job gate for user %s (reason=%s, band=%s, needed=%.1fs, avail=%.1fs)",
+                    user_id,
+                    admission.reason,
+                    admission.band,
+                    admission.needed_gpu_s,
+                    admission.available_gpu_s,
+                )
+                return None, "VOXCPM_POOL_EXHAUSTED"
 
     job_id = str(uuid.uuid4())
     try:
@@ -557,6 +589,107 @@ async def create_voice_clone_job(
     return job, initial_status
 
 
+def pick_gender_matched_local_voice(
+    preset_voice: str | None = None,
+    gender_preset: str | None = None,
+) -> str:
+    """Return a gender-matched local CPU free system voice slug (`shoon` / `kobanyar`)."""
+    from app.services.curated_voices import get_curated_voice
+    from app.services.recap_engine.nara_tts_engine import is_nara_voice_enabled
+
+    is_female = False
+    if preset_voice:
+        meta = get_curated_voice(preset_voice)
+        if meta and str(meta.get("gender") or "").strip().lower() == "female":
+            is_female = True
+    elif str(gender_preset or "").strip().lower() in ("m2f", "f2f", "female"):
+        is_female = True
+
+    candidates = ("shoon", "thazin") if is_female else ("kobanyar", "htetmyat")
+    for slug in candidates:
+        if is_nara_voice_enabled(slug):
+            return slug
+    return candidates[0]
+
+
+async def get_user_daily_voxcpm_used_seconds(
+    session: AsyncSession,
+    user_id: int,
+    *,
+    now_ts: float | None = None,
+) -> float:
+    """Sum today's (Asia/Yangon midnight) VoxCPM audio seconds for `user_id`
+    across BOTH Voice Clone (`engine == 'voxcpm'`) and Recap VoxCPM jobs.
+
+    Failed, cancelled, Edge-fallback, and local-system-voice (`nara`) jobs
+    consume 0 s of the VoxCPM sub-cap. Aggregation is performed per row in Python.
+    """
+    start_utc = _hf_ledger.yangon_day_start_utc(now_ts)
+    start_epoch = start_utc.timestamp()
+    # Subtract 1 hour from the SQL filter floor so naive SQLite timestamps and
+    # timezone-aware Postgres timestamps both match safely, then filter exact
+    # UTC epoch in Python below.
+    query_floor = (start_utc - timedelta(hours=1)).replace(tzinfo=None)
+    counted_statuses = [
+        JobStatus.SUCCESS.value,
+        JobStatus.QUEUED.value,
+        JobStatus.RUNNING.value,
+        JobStatus.WAITING_CHOICE.value,
+    ]
+    stmt = select(Job).where(
+        Job.user_id == int(user_id),
+        Job.job_type.in_([JobType.VOICE_CLONE.value, JobType.RECAP.value]),
+        Job.status.in_(counted_statuses),
+        Job.created_at >= query_floor,
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    total_s = 0.0
+    for row in rows:
+        created = getattr(row, "created_at", None)
+        if created is not None:
+            if created.tzinfo is None:
+                row_epoch = created.replace(tzinfo=timezone.utc).timestamp()
+            else:
+                row_epoch = created.timestamp()
+            if row_epoch < start_epoch:
+                continue
+
+        if _is_recap_row(row):
+            uses_vox, _is_sr, parsed = _recap_uses_voxcpm(row)
+            if not uses_vox:
+                continue
+            if row.status == JobStatus.SUCCESS.value:
+                sec = (
+                    float(parsed.get("voice_seconds_settled") or 0.0)
+                    or float(row.seconds_consumed or 0.0)
+                    or float(parsed.get("voice_seconds_held") or 0.0)
+                    or float(row.seconds_estimated or 0.0)
+                )
+            else:
+                sec = (
+                    float(parsed.get("voice_seconds_held") or 0.0)
+                    or float(row.seconds_estimated or 0.0)
+                    or float(parsed.get("probed_duration_seconds") or 0.0)
+                    or float(parsed.get("source_duration_seconds") or 0.0)
+                )
+            total_s += max(0.0, sec)
+        else:
+            eng = str(getattr(row, "engine", "") or "").strip().lower()
+            if eng in ("nara", "edge_fallback"):
+                continue
+            if row.status == JobStatus.SUCCESS.value and (row.seconds_consumed or 0) > 0:
+                total_s += float(row.seconds_consumed)
+            elif (row.seconds_estimated or 0) > 0:
+                total_s += float(row.seconds_estimated)
+            else:
+                total_s += float(
+                    estimate_voice_job_seconds(
+                        row.input_text or "", row.speed_preset, engine="voxcpm"
+                    )
+                )
+    return round(total_s, 2)
+
+
 def _is_recap_row(job: Job) -> bool:
     return bool(
         job.job_type == JobType.RECAP.value
@@ -568,9 +701,13 @@ def _is_recap_row(job: Job) -> bool:
 def _recap_uses_voxcpm(job: Job) -> tuple[bool, bool, dict]:
     """Return `(uses_voxcpm, is_script_ready_parked, parsed_recap_state)`."""
     vc_state = _vc.parse_choice_state(getattr(job, "voice_choice_state", None))
-    if _vc.choice_mode(vc_state) == _vc.CHOICE_EDGE_ALL:
+    if _vc.choice_mode(vc_state) in (_vc.CHOICE_EDGE_ALL, getattr(_vc, "CHOICE_LOCAL_VOICE", "local_voice")):
         return False, False, {}
-    raw = getattr(job, "recap_state_json", None)
+    # Never trigger a synchronous lazy-load on a deferred ORM `recap_config` column
+    # (e.g. claim_next_queued_job intentionally uses `defer(Job.recap_config)`).
+    raw = getattr(job, "recap_state_json", None) or (
+        job.__dict__.get("recap_config") if hasattr(job, "__dict__") else None
+    )
     parsed: dict = {}
     if raw:
         try:
@@ -579,7 +716,11 @@ def _recap_uses_voxcpm(job: Job) -> tuple[bool, bool, dict]:
             parsed = {}
     if parsed.get("script_ready"):
         return False, True, parsed
-    cfg = parsed.get("cfg") if isinstance(parsed.get("cfg"), dict) else {}
+    cfg = (
+        parsed.get("cfg")
+        if isinstance(parsed.get("cfg"), dict)
+        else (parsed.get("config") if isinstance(parsed.get("config"), dict) else {})
+    )
     tts_eng = str(parsed.get("tts_engine") or cfg.get("tts_engine") or "").strip().lower()
     if tts_eng in ("nara", "gemini", "edge", "edge_tts", "none", "subtitle_only", "no_voice"):
         return False, False, parsed

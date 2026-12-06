@@ -5956,6 +5956,44 @@ async function handleVoiceGenerate() {
 
         const data = await res.json();
         if (!res.ok) {
+            if (res.status === 409 && data && data.code === "FREE_VOXCPM_NOTICE") {
+                studioSubmitFailure("voice");
+                if (progressBox) progressBox.classList.add("hidden");
+                if (btnGen) btnGen.disabled = false;
+                openHkVoxcpmNoticeModal(data, async (localSlug) => {
+                    try {
+                        const resLocal = await fetchWithTimeout("/api/voices/generate", {
+                            method: "POST",
+                            headers: getAuthHeaders(),
+                            body: JSON.stringify({
+                                text: text,
+                                model_slug: targetModelSlug,
+                                speed: state.speed,
+                                gender_preset: "m2m",
+                                engine: "voxcpm",
+                                preset_voice: localSlug,
+                                voice_ref_id: null,
+                            }),
+                        }, 30000);
+                        const dataLocal = await resLocal.json();
+                        if (!resLocal.ok) {
+                            throw new Error(dataLocal.detail || "Voice generation request failed");
+                        }
+                        state.activeJobId = dataLocal.job_id;
+                        state._voiceResultRenderedJobId = null;
+                        state._voiceTerminalHandledJobId = null;
+                        setVoiceStage("working");
+                        LiveJobs.track({ id: dataLocal.job_id, kind: "voice", status: "QUEUED", progress_percent: 0, stage_index: 0, stage_total: 1, title: text.slice(0, 70) });
+                        startJobPolling(dataLocal.job_id);
+                        studioSubmitSuccess("voice");
+                        showSubmitConfirmation("voice", dataLocal.job_id, t("confirm_cost_voice"));
+                    } catch (localErr) {
+                        studioSubmitFailure("voice");
+                        showErrorToast(localErr, "voice");
+                    }
+                });
+                return;
+            }
             throw new Error(data.detail || "Voice generation request failed");
         }
 
@@ -5991,6 +6029,70 @@ async function handleVoiceGenerate() {
         if (progressBox) progressBox.classList.add("hidden");
         if (btnGen) btnGen.disabled = false;
     }
+}
+
+// §4.4 Home-key pre-job notice modal (Voice Clone + Recap submit).
+// Shown BEFORE job creation when a Free user's daily VoxCPM sub-cap or pool is
+// exhausted; NEVER silently substitutes a system voice.
+let _hkNoticeOnContinueLocal = null;
+
+function closeHkVoxcpmNoticeModal() {
+    const modal = document.getElementById("hk-voxcpm-notice-modal");
+    if (modal) modal.classList.add("hidden");
+    _hkNoticeOnContinueLocal = null;
+}
+
+function openHkVoxcpmNoticeModal(data, onContinueLocal) {
+    const modal = document.getElementById("hk-voxcpm-notice-modal");
+    if (!modal) {
+        showStudioToast((data && data.detail) || t("hk_notice_pool_exhausted_body"), "warning", 7500);
+        return;
+    }
+    const variant = (data && data.variant) || "pool_exhausted";
+    const titleEl = document.getElementById("hk-notice-title");
+    const bodyEl = document.getElementById("hk-notice-body");
+    const btnLocal = document.getElementById("btn-hk-notice-local");
+    const btnVip = document.getElementById("btn-hk-notice-vip");
+    const btnCancel = document.getElementById("btn-hk-notice-cancel");
+    const labels = (data && data.labels) || {};
+
+    const isDailyCap = variant === "daily_cap";
+    if (titleEl) {
+        titleEl.textContent =
+            (data && data.title) ||
+            (isDailyCap ? t("hk_notice_daily_cap_title") : t("hk_notice_pool_exhausted_title"));
+    }
+    if (bodyEl) {
+        bodyEl.textContent =
+            (data && data.detail) ||
+            (isDailyCap ? t("hk_notice_daily_cap_body") : t("hk_notice_pool_exhausted_body"));
+    }
+    if (btnLocal) btnLocal.textContent = labels.continue_local_voice || t("hk_btn_continue_local_voice");
+    if (btnVip) btnVip.textContent = labels.upgrade_vip || t("hk_btn_upgrade_vip");
+    if (btnCancel) btnCancel.textContent = labels.cancel || t("hk_btn_cancel");
+
+    _hkNoticeOnContinueLocal = typeof onContinueLocal === "function" ? onContinueLocal : null;
+    const suggestedSlug = (data && data.suggested_local_voice) || "kobanyar";
+
+    if (btnLocal) {
+        btnLocal.onclick = () => {
+            const cb = _hkNoticeOnContinueLocal;
+            closeHkVoxcpmNoticeModal();
+            if (cb) cb(suggestedSlug);
+        };
+    }
+    if (btnVip) {
+        btnVip.onclick = () => {
+            closeHkVoxcpmNoticeModal();
+            if (typeof switchTab === "function") switchTab("tab-vip");
+        };
+    }
+    if (btnCancel) {
+        btnCancel.onclick = () => {
+            closeHkVoxcpmNoticeModal();
+        };
+    }
+    modal.classList.remove("hidden");
 }
 
 // Batch O: persistent fallback disclosure on the voice result card.
@@ -10949,6 +11051,41 @@ async function handleStartRecap() {
                 showStudioToast(data.detail || t("recap_insuf_min_title"), "error", 6500);
                 const insufEl = document.getElementById("recap-insufficient-minutes-box");
                 if (insufEl) insufEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                return;
+            }
+            if (res.status === 409 && data && data.code === "FREE_VOXCPM_NOTICE") {
+                studioSubmitFailure("recap");
+                if (progressBox) progressBox.classList.add("hidden");
+                if (btn) btn.disabled = false;
+                openHkVoxcpmNoticeModal(data, async (localSlug) => {
+                    try {
+                        const localPayload = Object.assign({}, payload, {
+                            voice_slug: localSlug,
+                            tts_engine: "voxcpm",
+                            voice_ref_handle: null,
+                            voice_ref_path: null,
+                        });
+                        const resLocal = await fetch("/api/recap/generate", {
+                            method: "POST",
+                            headers: getAuthHeaders(),
+                            body: JSON.stringify(localPayload),
+                        });
+                        const dataLocal = await resLocal.json();
+                        if (!resLocal.ok) {
+                            throw new Error(dataLocal.detail || "Recap creation failed");
+                        }
+                        state.recapInsufMinutesServer = null;
+                        state.recapJobId = dataLocal.recap_id;
+                        try { localStorage.setItem("vcp_active_recap_job_id", dataLocal.recap_id); } catch (e) {}
+                        loadUserProfile();
+                        startRecapJobPolling(dataLocal.recap_id);
+                        studioSubmitSuccess("recap");
+                        LiveJobs.track({ id: dataLocal.recap_id, kind: "recap", status: dataLocal.status || "QUEUED", progress_percent: 0, stage_index: 0, stage_total: 4, title: state.recapVideoTitle || "" });
+                    } catch (localErr) {
+                        studioSubmitFailure("recap");
+                        showStudioToast((localErr && localErr.message) || t("err_recap_failed"), "error", 6500);
+                    }
+                });
                 return;
             }
             if (data && data.code === "VOXCPM_GEMINI_SWITCH_REQUIRED") {

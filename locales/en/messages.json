@@ -562,5 +562,16 @@
     "refer_card_text": "🎁 Invite friends and earn Voice Clone minutes\n\nEvery friend you invite earns you 1 minute of Voice Clone time — no limit.\n\n🔗 Your referral link:\n{ref_link}\n\nWhen someone registers through your link, the minute lands in your account automatically.",
     "refer_card_stats_line": "Invited: {n} · Earned: {m} min",
     "refer_share_btn": "📤 Share",
-    "refer_share_invite_text": "Try Voice Clone Pro — AI Voice Cloning · Movie Recap · Media Downloader!"
+    "refer_share_invite_text": "Try Voice Clone Pro — AI Voice Cloning · Movie Recap · Media Downloader!",
+    "dp_btn_local_voice": "🎙️ Continue now with a free system voice",
+    "hk_notice_daily_cap_title": "Today's free clone minutes are finished",
+    "hk_notice_daily_cap_body": "Your {cap_min} min free Voice Clone allowance for today is used up. You can continue right now using a free system voice from your remaining daily minutes, upgrade to VIP for unlimited Voice Clone, or cancel (0 seconds deducted).",
+    "hk_notice_pool_exhausted_title": "Today's free clone pool is finished",
+    "hk_notice_pool_exhausted_body": "Today's free Voice Clone pool is finished and returns tomorrow. You can continue right now with a free system voice, upgrade to VIP for priority access, or cancel (0 seconds deducted).",
+    "hk_btn_continue_local_voice": "Continue with a free system voice",
+    "hk_btn_upgrade_vip": "Upgrade to VIP",
+    "hk_btn_cancel": "Cancel",
+    "hk_own_voice_runtime_prompt": "We did not switch your own voice automatically (0 seconds deducted). If you want, tap below to render your saved text in a free system voice instead.",
+    "hk_local_optin_queued": "Queued with a free system voice!",
+    "hk_local_optin_failed": "Could not queue with a free system voice. Please check your remaining balance."
 }
