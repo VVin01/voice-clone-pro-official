@@ -11589,7 +11589,7 @@ class EdgeSmartSync:
                 _flush_prewarm_cues()
                 break
           with _checkpoint_lock:
-            checkpoint["fallback_used"] = bool(fallback_segments)
+            checkpoint["fallback_used"] = bool(fallback_segments or checkpoint.get("uniform_restart"))
             checkpoint["fallback_segments"] = list(fallback_segments)
             checkpoint["reference_trimmed"] = bool(reference_trimmed)
             checkpoint["tts_provider"] = (
@@ -11761,7 +11761,7 @@ class EdgeSmartSync:
             "actual_tts_provider": _actual_tts_provider,
             "actual_voice": _actual_voice,
             "uniform_restart": bool(checkpoint.get("uniform_restart")),
-            "fallback_used": bool(fallback_segments),
+            "fallback_used": bool(fallback_segments or checkpoint.get("uniform_restart")),
             "fallback_segments": list(fallback_segments),
             "fallback_count": len(fallback_segments),
             "total_segments": len(segments),
@@ -11865,7 +11865,7 @@ class EdgeSmartSync:
         out_plan["actual_voice"] = _actual_voice
         out_plan["total_segments"] = len(segments)
         out_plan["uniform_restart"] = bool(checkpoint.get("uniform_restart"))
-        out_plan["fallback_used"] = bool(fallback_segments)
+        out_plan["fallback_used"] = bool(fallback_segments or checkpoint.get("uniform_restart"))
         out_plan["fallback_segments"] = list(fallback_segments)
         out_plan["reference_trimmed"] = bool(reference_trimmed)
         out_plan["tts_voice"] = self.voice

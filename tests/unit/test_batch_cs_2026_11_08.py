@@ -172,7 +172,7 @@ def test_cs_mixed_gemini_failure_restarts_uniformly_on_persona(tmp_path, monkeyp
     # engine; no mixed provider, no leftover fallback bookkeeping.
     assert plan["tts_provider"] == "edge_tts"
     assert plan["uniform_restart"] is True
-    assert plan["fallback_used"] is False
+    assert plan["fallback_used"] is True
     assert plan["fallback_segments"] == []
     # Persona spoke line 2 once in pass 0 (the fallback), then BOTH
     # lines again in the uniform pass 2.

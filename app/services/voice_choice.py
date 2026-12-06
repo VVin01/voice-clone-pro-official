@@ -20,6 +20,7 @@ congestion exhaustion, it PARKS (`WAITING_CHOICE`) with its reservation held:
 from __future__ import annotations
 
 import asyncio
+from datetime import timezone
 import json
 import logging
 import os
@@ -179,6 +180,90 @@ def free_park_first_parked_at(state: Optional[dict]) -> float:
         return fpa
     # Legacy fallback: treat original parked_at as first_parked_at.
     return float(state.get("parked_at") or 0.0)
+
+
+def _job_created_at_epoch(job: Job) -> float:
+    """Return ``job.created_at`` as Unix epoch seconds (naive treated as UTC), or ``0.0``."""
+    created_at = getattr(job, "created_at", None)
+    if created_at is None:
+        return 0.0
+    if isinstance(created_at, (int, float)):
+        ts = float(created_at)
+        return ts if ts > 0.0 else 0.0
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    ts = float(created_at.timestamp())
+    return ts if ts > 0.0 else 0.0
+
+
+def _paid_valve_anchor(job: Job, state: Optional[dict]) -> float:
+    """Return Paid park-start epoch (`parked_at` -> `first_parked_at` -> `job.created_at`)."""
+    if isinstance(state, dict):
+        pa = float(state.get("parked_at") or 0.0)
+        if pa > 0.0:
+            return pa
+        fpa = float(state.get("first_parked_at") or 0.0)
+        if fpa > 0.0:
+            return fpa
+    return _job_created_at_epoch(job)
+
+
+def _free_valve_anchor(job: Job, state: Optional[dict]) -> float:
+    """Return Free park-start epoch (`first_parked_at` -> `parked_at` -> `job.created_at`)."""
+    fpa = free_park_first_parked_at(state)
+    if fpa > 0.0:
+        return fpa
+    return _job_created_at_epoch(job)
+
+
+async def _unparseable_state_tier_and_meta(
+    session, job: Job, raw_state: Any
+) -> tuple[bool, dict[str, Any]]:
+    """Resolve ``(is_free, safe_state)`` when ``parse_choice_state(raw_state)`` returns ``None``."""
+    from app.models.enums import AccountCategory, JobType
+    from app.models.schema import User
+
+    raw_dict: dict[str, Any] = {}
+    if isinstance(raw_state, dict):
+        raw_dict = raw_state
+    elif isinstance(raw_state, str) and raw_state.strip():
+        try:
+            loaded = json.loads(raw_state)
+            if isinstance(loaded, dict):
+                raw_dict = loaded
+        except Exception:
+            raw_dict = {}
+
+    kind_lbl = KIND_RECAP if getattr(job, "job_type", None) == JobType.RECAP.value else KIND_CLONE
+    tier_hint = str(raw_dict.get("tier") or "").strip().lower()
+    if tier_hint == TIER_FREE:
+        is_free = True
+    elif tier_hint == TIER_PAID:
+        is_free = False
+    elif settings.is_admin(job.user_id):
+        is_free = False
+    else:
+        user = await session.get(User, job.user_id)
+        if user is not None:
+            cat = str(getattr(user, "account_category", "") or "").strip().upper()
+            is_free = cat not in (AccountCategory.PURCHASED.value, "VIP")
+        else:
+            is_free = False
+
+    created_ts = _job_created_at_epoch(job)
+    safe_state: dict[str, Any] = {
+        "kind": kind_lbl,
+        "parked_at": created_ts,
+    }
+    if is_free:
+        safe_state["tier"] = TIER_FREE
+        if created_ts > 0.0:
+            safe_state["first_parked_at"] = created_ts
+    if raw_dict.get("prompt_chat_id") is not None:
+        safe_state["prompt_chat_id"] = raw_dict.get("prompt_chat_id")
+    if raw_dict.get("prompt_message_id") is not None:
+        safe_state["prompt_message_id"] = raw_dict.get("prompt_message_id")
+    return is_free, safe_state
 
 
 def free_park_backoff_eligible(state: Optional[dict], now: float) -> bool:
@@ -800,7 +885,7 @@ async def _expire_parked_job(session, job: Job, state: dict, bot, *, reason_tag:
     tier_lbl = TIER_FREE if is_free else TIER_PAID
     kind_lbl = str(state.get("kind") or KIND_CLONE)
     parked_at = float(state.get("parked_at") or 0.0)
-    age_anchor = free_park_first_parked_at(state) if is_free else parked_at
+    age_anchor = _free_valve_anchor(job, state) if is_free else _paid_valve_anchor(job, state)
     wait_s = max(0.0, time.time() - age_anchor) if age_anchor > 0 else 0.0
     # §2.5: use caller-supplied tag, or default to free_park_expired for free jobs.
     effective_reason_tag = reason_tag or (FREE_PARK_EXPIRED_REASON if is_free else None)
@@ -967,17 +1052,34 @@ async def _sweep_one(
 ) -> None:
     """Evaluate one `WAITING_CHOICE` job against its tier rules, ledger capacity, and valve."""
     now = time.time()
-    state = parse_choice_state(getattr(job, "voice_choice_state", None))
+    raw_state = getattr(job, "voice_choice_state", None)
+    state = parse_choice_state(raw_state)
     if state is None:
+        is_free_u, safe_state = await _unparseable_state_tier_and_meta(session, job, raw_state)
+        valve_s_u = FREE_PARK_SAFETY_VALVE_SECONDS if is_free_u else PARK_SAFETY_VALVE_SECONDS
+        created_ts_u = float(safe_state.get("parked_at") or 0.0)
+        if created_ts_u > 0.0 and (now - created_ts_u) > valve_s_u:
+            await _expire_parked_job(
+                session,
+                job,
+                safe_state,
+                bot,
+                reason_tag=(FREE_PARK_EXPIRED_REASON if is_free_u else None),
+            )
+            counts["expired"] += 1
+            if sweep_ctx is not None:
+                sweep_ctx["expired_free" if is_free_u else "expired_paid"] += 1
+            return
         counts["still_parked"] += 1
         if sweep_ctx is not None:
-            sweep_ctx["still_parked_paid"] += 1
+            sweep_ctx["still_parked_free" if is_free_u else "still_parked_paid"] += 1
         return
 
     is_free = is_free_choice_state(state)
     tier_lbl = TIER_FREE if is_free else TIER_PAID
     kind_lbl = str(state.get("kind") or KIND_CLONE)
     parked_at = float(state.get("parked_at") or 0.0)
+    paid_valve_anchor = _paid_valve_anchor(job, state)
     wait_s = max(0.0, now - parked_at) if parked_at > 0 else 0.0
     needed_gpu_s = float(state.get("needed_gpu_s") or 0.0)
 
@@ -1024,7 +1126,7 @@ async def _sweep_one(
                             wait_s,
                         )
                     return
-                if parked_at and (now - parked_at) > PARK_SAFETY_VALVE_SECONDS:
+                if paid_valve_anchor > 0.0 and (now - paid_valve_anchor) > PARK_SAFETY_VALVE_SECONDS:
                     await _expire_parked_job(session, job, state, bot)
                     counts["expired"] += 1
                     if sweep_ctx is not None:
@@ -1056,7 +1158,7 @@ async def _sweep_one(
                     float((sweep_ctx or {}).get("available_gpu_s") or 0.0),
                 )
             return
-        if parked_at and (now - parked_at) > PARK_SAFETY_VALVE_SECONDS:
+        if paid_valve_anchor > 0.0 and (now - paid_valve_anchor) > PARK_SAFETY_VALVE_SECONDS:
             await _expire_parked_job(session, job, state, bot)
             counts["expired"] += 1
             if sweep_ctx is not None:
@@ -1095,8 +1197,9 @@ async def _sweep_one(
         return
 
     # Free congestion park evaluation:
-    # §2.2: Use first_parked_at (never reset) for the 2 h total-park-age valve.
-    first_pa = free_park_first_parked_at(state)
+    # §2.2: Use first_parked_at (never reset) for the 2 h total-park-age valve,
+    # falling back to job.created_at if both state timestamps are missing/0.
+    first_pa = _free_valve_anchor(job, state)
     resume_count = free_park_resume_count(state)
     valve_expired = first_pa > 0 and (now - first_pa) > FREE_PARK_SAFETY_VALVE_SECONDS
     cap_reached = resume_count >= FREE_PARK_RESUME_CAP
@@ -1267,8 +1370,7 @@ async def sweep_parked_jobs(bot=None) -> dict:
             tier_rank = 1 if is_free_choice_state(st) else 0
             p_at = float((st or {}).get("parked_at") or 0.0)
             if p_at <= 0.0:
-                created = getattr(j, "created_at", None)
-                p_at = created.timestamp() if created is not None else 0.0
+                p_at = _job_created_at_epoch(j)
             return (tier_rank, p_at, str(j.id))
 
         rows.sort(key=_sort_key)
