@@ -186,6 +186,7 @@ SETTING_TYPES: dict[str, type] = {
     "recap_tts_gpu_workers": int,
     "recap_ffmpeg_pool_cap": int,
     "recap_phase2_audit_workers": int,
+    "recap_streaming_narration_mode": str,
     # Free Clone GPU Batch Overflow (default OFF; 2026-12-02)
     "free_gpu_overflow_enabled": bool,
     "free_gpu_daily_budget_usd": float,

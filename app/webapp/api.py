@@ -8707,6 +8707,8 @@ def _merge_recap_voice_outcomes(outcomes: list[dict]) -> dict:
         provider = "gemini+persona_fallback"
     elif "voxcpm+edge_fallback" in providers:
         provider = "voxcpm+edge_fallback"
+    elif "nara+edge_fallback" in providers or ("nara" in providers and fallback_used):
+        provider = "nara+edge_fallback"
     else:
         provider = providers[0] if providers else ""
     actual_voice = ""
@@ -11071,10 +11073,18 @@ async def _execute_recap_background_job(
             if entry.get("billing_mode") == _RECAP_BILLING_CREDIT_PLUS_VOICE:
                 _fb_set = {int(x) for x in (_fb_segs or []) if str(x).isdigit()}
                 _total_recs = len(_seg_media_records)
+                _is_nara_fallback_release = bool(
+                    _fb_used
+                    and (
+                        tts_engine == "nara"
+                        or str(_voice_outcome.get("actual_tts_provider") or "").strip().lower().startswith("nara")
+                    )
+                )
                 _dp_switched_away = bool(
                     (dp_resume and tts_engine not in ("voxcpm", "nara"))
                     or voice_choice_mode == "edge_all"
                     or bool(_voice_outcome.get("uniform_restart"))
+                    or _is_nara_fallback_release
                 )
                 if not (_dp_switched_away or (_fb_used and (_total_recs <= 1 or len(_fb_set) >= _total_recs))):
                     _vox_recs = [
@@ -15933,7 +15943,7 @@ async def _test_flagged_user_ids(db: AsyncSession) -> set:
     return set(rows)
 
 
-_STORAGE_WALK_CACHE: dict[str, Any] = {"ts": 0.0, "bytes": None}
+_STORAGE_WALK_CACHE: dict[str, Any] = {"ts": 0.0, "bytes": None, "task": None}
 
 
 def _scan_storage_bytes_sync() -> Optional[int]:
@@ -15953,14 +15963,27 @@ def _scan_storage_bytes_sync() -> Optional[int]:
     return total if seen_any else None
 
 
-async def _cached_storage_bytes() -> Optional[int]:
+async def _refresh_storage_bytes_bg() -> Optional[int]:
+    try:
+        val = await asyncio.to_thread(_scan_storage_bytes_sync)
+        _STORAGE_WALK_CACHE["ts"] = time.monotonic()
+        _STORAGE_WALK_CACHE["bytes"] = val
+        return val
+    finally:
+        _STORAGE_WALK_CACHE["task"] = None
+
+
+async def _cached_storage_bytes(*, allow_blocking: bool = True) -> Optional[int]:
     now = time.monotonic()
-    if (now - float(_STORAGE_WALK_CACHE.get("ts") or 0.0)) < 30.0 and _STORAGE_WALK_CACHE.get("bytes") is not None:
-        return _STORAGE_WALK_CACHE["bytes"]
-    val = await asyncio.to_thread(_scan_storage_bytes_sync)
-    _STORAGE_WALK_CACHE["ts"] = now
-    _STORAGE_WALK_CACHE["bytes"] = val
-    return val
+    cached_val = _STORAGE_WALK_CACHE.get("bytes")
+    if (now - float(_STORAGE_WALK_CACHE.get("ts") or 0.0)) < 30.0 and cached_val is not None:
+        return cached_val
+    if not allow_blocking:
+        inflight = _STORAGE_WALK_CACHE.get("task")
+        if inflight is None or inflight.done():
+            _STORAGE_WALK_CACHE["task"] = asyncio.create_task(_refresh_storage_bytes_bg())
+        return cached_val
+    return await _refresh_storage_bytes_bg()
 
 
 _BURMESE_MONTH_NAMES = {
@@ -16233,7 +16256,7 @@ async def get_admin_overview(
         db_size_bytes = None
 
     try:
-        storage_bytes = await _cached_storage_bytes()
+        storage_bytes = await _cached_storage_bytes(allow_blocking=False)
     except Exception:
         storage_bytes = None
 
@@ -18335,6 +18358,7 @@ class AdminSettingsPayload(BaseModel):
     recap_tts_gpu_workers: Optional[int] = None
     recap_ffmpeg_pool_cap: Optional[int] = None
     recap_phase2_audit_workers: Optional[int] = None
+    recap_streaming_narration_mode: Optional[str] = None
 
 
 @api_router.get("/admin/settings")
@@ -18448,6 +18472,7 @@ async def get_admin_settings(
         "recap_tts_gpu_workers": int(getattr(settings, "recap_tts_gpu_workers", 2) or 2),
         "recap_ffmpeg_pool_cap": int(getattr(settings, "recap_ffmpeg_pool_cap", 3) or 3),
         "recap_phase2_audit_workers": int(getattr(settings, "recap_phase2_audit_workers", 4) or 4),
+        "recap_streaming_narration_mode": str(getattr(settings, "recap_streaming_narration_mode", "off") or "off"),
     }
 
 
@@ -18963,6 +18988,11 @@ def _validate_admin_settings_updates(updates: dict) -> dict:
             if sm not in ("off", "admin", "canary", "paid"):
                 raise HTTPException(status_code=400, detail="recap_gpu_session_mode must be off, admin, canary, or paid")
             cleaned[key] = sm
+        elif key == "recap_streaming_narration_mode":
+            stm = str(value).strip().lower()
+            if stm not in ("off", "admin", "canary", "paid"):
+                raise HTTPException(status_code=400, detail="recap_streaming_narration_mode must be off, admin, canary, or paid")
+            cleaned[key] = stm
         elif key == "recap_gpu_batch_size":
             try:
                 bv = int(value)

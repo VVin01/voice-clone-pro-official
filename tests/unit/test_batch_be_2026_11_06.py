@@ -44,9 +44,12 @@ class _LedgerHandle:
             async_sessionmaker,
             create_async_engine,
         )
+        from sqlalchemy.pool import NullPool
 
         engine = create_async_engine(
-            f"sqlite+aiosqlite:///{self._db_file}", future=True
+            f"sqlite+aiosqlite:///{self._db_file}",
+            future=True,
+            poolclass=NullPool,
         )
         maker = async_sessionmaker(
             bind=engine, class_=AsyncSession, expire_on_commit=False

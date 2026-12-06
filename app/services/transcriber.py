@@ -8,6 +8,7 @@ import time
 import shutil
 import subprocess
 import logging
+import threading
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -20,6 +21,8 @@ except Exception:  # pragma: no cover - app package unavailable
 
 _whisper_model = None
 _current_model_size = None
+_WHISPER_MODEL_LOCK = threading.Lock()
+_WHISPER_MODELS_BY_SIZE: dict[str, object] = {}
 
 # Final-audit batch M: bound the Groq pre-compression ffmpeg pass
 # (16 kHz mono is many-times-realtime; a wedged encode must fail
@@ -172,26 +175,38 @@ def _transcribe_with_groq_srt(
 
 def get_whisper_model(model_size: Optional[str] = None):
     """
-    Lazy-load and cache the WhisperModel singleton.
+    Lazy-load and cache the WhisperModel singleton per target_size (C1-1: thread-safe, capped at 2 CPU threads).
     Default model is 'base' (can be overridden by WHISPER_MODEL in .env).
     """
     global _whisper_model, _current_model_size
 
     target_size = model_size or os.getenv("WHISPER_MODEL", "base").strip()
 
-    if _whisper_model is None or _current_model_size != target_size:
+    with _WHISPER_MODEL_LOCK:
+        if _whisper_model is None:
+            _WHISPER_MODELS_BY_SIZE.clear()
+        cached = _WHISPER_MODELS_BY_SIZE.get(target_size)
+        if cached is not None:
+            _whisper_model = cached
+            _current_model_size = target_size
+            return cached
+        if _whisper_model is not None and _current_model_size == target_size:
+            _WHISPER_MODELS_BY_SIZE[target_size] = _whisper_model
+            return _whisper_model
+
         logger.info(f"Loading faster-whisper model '{target_size}' on CPU (int8)...")
         from faster_whisper import WhisperModel
-        _whisper_model = WhisperModel(
+        loaded = WhisperModel(
             target_size,
             device="cpu",
             compute_type="int8",
-            cpu_threads=os.cpu_count() or 4
+            cpu_threads=min(2, os.cpu_count() or 2),
         )
+        _WHISPER_MODELS_BY_SIZE[target_size] = loaded
+        _whisper_model = loaded
         _current_model_size = target_size
         logger.info(f"faster-whisper model '{target_size}' loaded successfully.")
-
-    return _whisper_model
+        return loaded
 
 
 def transcribe_to_srt(

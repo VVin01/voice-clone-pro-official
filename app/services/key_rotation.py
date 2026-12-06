@@ -153,6 +153,9 @@ def _is_pg_lock_or_deadlock_error(exc: BaseException) -> bool:
     orig_obj = getattr(exc, "orig", exc)
     if type(orig_obj).__name__ in ("LockNotAvailable", "DeadlockDetected"):
         return True
+    msg_low = str(exc or "").lower()
+    if "database is locked" in msg_low or "database table is locked" in msg_low:
+        return True
     return False
 
 
@@ -457,31 +460,68 @@ def botsetting_sync_mutate(
     for attempt in range(max_attempts):
         try:
             with _SYNC_STORE_LOCK:
-                with engine.begin() as conn:
-                    row = conn.execute(text(select_sql), {"k": str(key)}).first()
-                    cur_val = str(row[0]) if (row is not None and row[0] is not None) else None
-                    aux_map = {}
-                    if has_aux:
-                        for ak in clean_aux_keys:
-                            arow = conn.execute(
-                                text("SELECT value FROM bot_settings WHERE key = :k"),
-                                {"k": ak},
-                            ).first()
-                            aux_map[ak] = (
-                                str(arow[0]) if (arow is not None and arow[0] is not None) else None
-                            )
-                    new_val = _invoke_mutate_callback(fn, cur_val, aux_map, has_aux)
-                    if new_val is not None:
-                        now = datetime.now(timezone.utc)
-                        conn.execute(
-                            text(
+                if dialect_name == "sqlite":
+                    raw_conn = engine.raw_connection()
+                    try:
+                        cur = raw_conn.cursor()
+                        cur.execute("PRAGMA busy_timeout = 5000")
+                        cur.execute("BEGIN IMMEDIATE")
+                        cur.execute("SELECT value FROM bot_settings WHERE key = ?", (str(key),))
+                        srow = cur.fetchone()
+                        cur_val = str(srow[0]) if (srow is not None and srow[0] is not None) else None
+                        aux_map = {}
+                        if has_aux:
+                            for ak in clean_aux_keys:
+                                cur.execute("SELECT value FROM bot_settings WHERE key = ?", (ak,))
+                                arow = cur.fetchone()
+                                aux_map[ak] = (
+                                    str(arow[0]) if (arow is not None and arow[0] is not None) else None
+                                )
+                        new_val = _invoke_mutate_callback(fn, cur_val, aux_map, has_aux)
+                        if new_val is not None:
+                            now_iso = datetime.now(timezone.utc).isoformat()
+                            cur.execute(
                                 "INSERT INTO bot_settings (key, value, updated_at) "
-                                "VALUES (:k, :v, :t) "
+                                "VALUES (?, ?, ?) "
                                 "ON CONFLICT (key) DO UPDATE SET "
-                                "value = EXCLUDED.value, updated_at = EXCLUDED.updated_at"
-                            ),
-                            {"k": str(key), "v": str(new_val), "t": now},
-                        )
+                                "value = excluded.value, updated_at = excluded.updated_at",
+                                (str(key), str(new_val), now_iso),
+                            )
+                        raw_conn.commit()
+                    except BaseException:
+                        try:
+                            raw_conn.rollback()
+                        except Exception:
+                            pass
+                        raise
+                    finally:
+                        raw_conn.close()
+                else:
+                    with engine.begin() as conn:
+                        row = conn.execute(text(select_sql), {"k": str(key)}).first()
+                        cur_val = str(row[0]) if (row is not None and row[0] is not None) else None
+                        aux_map = {}
+                        if has_aux:
+                            for ak in clean_aux_keys:
+                                arow = conn.execute(
+                                    text("SELECT value FROM bot_settings WHERE key = :k"),
+                                    {"k": ak},
+                                ).first()
+                                aux_map[ak] = (
+                                    str(arow[0]) if (arow is not None and arow[0] is not None) else None
+                                )
+                        new_val = _invoke_mutate_callback(fn, cur_val, aux_map, has_aux)
+                        if new_val is not None:
+                            now = datetime.now(timezone.utc)
+                            conn.execute(
+                                text(
+                                    "INSERT INTO bot_settings (key, value, updated_at) "
+                                    "VALUES (:k, :v, :t) "
+                                    "ON CONFLICT (key) DO UPDATE SET "
+                                    "value = EXCLUDED.value, updated_at = EXCLUDED.updated_at"
+                                ),
+                                {"k": str(key), "v": str(new_val), "t": now},
+                            )
             return True
         except Exception as exc:
             last_exc = exc

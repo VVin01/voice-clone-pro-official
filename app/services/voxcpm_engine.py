@@ -1984,6 +1984,32 @@ class VoxCPMEngine:
         _gpu_mod.record_spend(slice_cost_usd)
         return reported_gpu_s, raw_cold_s, attributed_cold_s, worker_id
 
+    def _record_gpu_error_metrics(self, gje: Any) -> float:
+        """Debit reported GPU seconds on non-capacity handler errors (e.g. output_too_large)."""
+        from types import SimpleNamespace
+
+        err_gpu_s = max(0.0, float(getattr(gje, "gpu_seconds_used", 0.0) or 0.0))
+        err_exec_s = max(0.0, float(getattr(gje, "execution_s", 0.0) or 0.0))
+        err_cold_s = max(0.0, float(getattr(gje, "cold_start_s", 0.0) or 0.0))
+        err_delay_s = max(0.0, float(getattr(gje, "delay_s", 0.0) or 0.0))
+        err_wid = str(getattr(gje, "worker_id", "") or "")
+        if err_exec_s <= 0.0 and err_gpu_s > 0.0:
+            err_exec_s = err_gpu_s
+        if err_gpu_s <= 0.0 and err_exec_s <= 0.0 and err_cold_s <= 0.0:
+            return 0.0
+        fake_res = SimpleNamespace(
+            output={
+                "gpu_seconds_used": err_gpu_s,
+                "cold_start_s": err_cold_s,
+                "worker_id": err_wid,
+            },
+            execution_s=err_exec_s,
+            delay_s=err_delay_s,
+            queue_wait_s=0.0,
+        )
+        rep_s, _, attr_cold_s, _ = self._record_gpu_slice_metrics(fake_res)
+        return round(max(err_exec_s, rep_s) + attr_cold_s, 3)
+
     def _synthesize_gpu(
         self,
         *,
@@ -2060,6 +2086,10 @@ class VoxCPMEngine:
                 execution_timeout_s=prep["exec_timeout_s"],
                 cancel_check=cancel_fn,
             )
+        except _gpu_mod.GpuJobError as gje:
+            if getattr(gje, "kind", "") == "output_too_large":
+                self._record_gpu_error_metrics(gje)
+            raise
         except _gpu_mod.GpuEmptyResultError:
             raise RuntimeError("VoxCPM 2 returned empty result from GPU endpoint") from None
         finally:
@@ -2231,6 +2261,10 @@ class VoxCPMEngine:
                 execution_timeout_s=prep["exec_timeout_s"],
                 cancel_check=cancel_fn,
             )
+        except _gpu_mod.GpuJobError as gje:
+            if getattr(gje, "kind", "") == "output_too_large":
+                self._record_gpu_error_metrics(gje)
+            raise
         except _gpu_mod.GpuEmptyResultError:
             raise RuntimeError("VoxCPM 2 returned empty batch result from GPU endpoint") from None
         finally:

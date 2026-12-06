@@ -846,8 +846,9 @@ def partition_gpu_recap_batches(
     pending_items: list[dict[str, Any]],
     *,
     max_items: int | None = None,
-    max_chars: int = 2200,
-    max_est_speech_s: float = 65.0,
+    max_chars: int = 1800,
+    max_est_speech_s: float = 45.0,
+    first_batch_max_items: int | None = None,
 ) -> list[list[dict[str, Any]]]:
     """Partition pending recap TTS items into synth_batch chunks capped by count, chars, and speech seconds."""
     if not pending_items:
@@ -862,8 +863,13 @@ def partition_gpu_recap_batches(
     else:
         cap_items = int(max_items)
     cap_items = max(1, min(25, cap_items))
-    cap_chars = max(1, int(max_chars or 2200))
-    cap_speech_s = max(1.0, float(max_est_speech_s or 65.0))
+    first_cap_items = (
+        cap_items
+        if first_batch_max_items is None
+        else max(1, min(cap_items, int(first_batch_max_items)))
+    )
+    cap_chars = max(1, int(max_chars or 1800))
+    cap_speech_s = max(1.0, float(max_est_speech_s or 45.0))
 
     batches: list[list[dict[str, Any]]] = []
     cur: list[dict[str, Any]] = []
@@ -874,8 +880,9 @@ def partition_gpu_recap_batches(
         item_chars = len(text)
         raw_est = item.get("est_speech_s")
         item_speech_s = float(raw_est) if raw_est is not None else max(1.0, item_chars / 13.5)
+        eff_cap_items = first_cap_items if not batches else cap_items
         if cur and (
-            len(cur) >= cap_items
+            len(cur) >= eff_cap_items
             or (cur_chars + item_chars) > cap_chars
             or (cur_speech_s + item_speech_s) > cap_speech_s
         ):
@@ -2554,6 +2561,7 @@ def ffmpeg_encoders(ffmpeg: str) -> set[str]:
 # nvenc_usable() runs ONE real 1-frame test encode per process per
 # ffmpeg binary and caches the verdict, so selection can trust it.
 _NVENC_PROBE_CACHE: dict[str, bool] = {}
+_NVENC_PROBE_LOCK = threading.Lock()
 NVENC_PROBE_TIMEOUT_SECONDS = 30
 
 
@@ -2561,21 +2569,24 @@ def nvenc_usable(ffmpeg: str) -> bool:
     """True only when a real 1-frame h264_nvenc encode succeeds."""
     if ffmpeg in _NVENC_PROBE_CACHE:
         return _NVENC_PROBE_CACHE[ffmpeg]
-    try:
-        result = _run_media(
-            [
-                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                "-f", "lavfi", "-i", "color=c=black:s=256x256:r=1:d=0.1",
-                "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-",
-            ],
-            timeout=NVENC_PROBE_TIMEOUT_SECONDS,
-            what="NVENC capability probe",
-        )
-        usable = result.returncode == 0
-    except Exception:
-        usable = False
-    _NVENC_PROBE_CACHE[ffmpeg] = usable
-    return usable
+    with _NVENC_PROBE_LOCK:
+        if ffmpeg in _NVENC_PROBE_CACHE:
+            return _NVENC_PROBE_CACHE[ffmpeg]
+        try:
+            result = _run_media(
+                [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=256x256:r=1:d=0.1",
+                    "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-",
+                ],
+                timeout=NVENC_PROBE_TIMEOUT_SECONDS,
+                what="NVENC capability probe",
+            )
+            usable = result.returncode == 0
+        except Exception:
+            usable = False
+        _NVENC_PROBE_CACHE[ffmpeg] = usable
+        return usable
 
 
 def resolve_render_ffmpeg_threads() -> int:
@@ -8442,6 +8453,50 @@ def make_paths(job_dir: Path) -> PipelinePaths:
     )
 
 
+def _prepare_voxcpm_recap_reference(
+    vox_engine: Any,
+    persona_ref_wav: str | None,
+    persona_ref_text: str,
+    *,
+    own_voice_ref: bool,
+    steady_work_dir: Path,
+    overlays: dict[str, Any],
+    is_gender_flip: bool = False,
+    log_fn: LogFn = _noop,
+) -> tuple[str | None, str, bool]:
+    """Pre-adapt a VoxCPM recap reference once and extract the ~10 s steady own-voice slice."""
+    if not persona_ref_wav:
+        return persona_ref_wav, persona_ref_text, False
+    reference_trimmed = False
+    try:
+        ref_before = str(persona_ref_wav)
+        persona_ref_wav = str(vox_engine._adapt_reference_for_clone(Path(persona_ref_wav)))
+        reference_trimmed = bool(
+            getattr(vox_engine, "last_reference_trimmed", False)
+            or persona_ref_wav != ref_before
+        )
+    except Exception as adapt_err:
+        log_fn(f"⚠️ Reference pre-adapt skipped ({adapt_err}) — per-segment adapt still applies")
+
+    if own_voice_ref and persona_ref_wav and Path(persona_ref_wav).is_file():
+        try:
+            from app.services import clone_prosody as _cp
+
+            steady_wav, _steady_secs, _steady_stats = _cp.select_steady_reference_slice(
+                Path(persona_ref_wav),
+                steady_work_dir,
+                target_sec=_cp.REFERENCE_SLICE_SECONDS,
+            )
+            persona_ref_wav = str(steady_wav)
+            persona_ref_text = ""
+            if not is_gender_flip and not overlays.get("voxcpm_control"):
+                if _DEFAULT_CLONE_FIDELITY_CONTROL:
+                    overlays["voxcpm_control"] = _DEFAULT_CLONE_FIDELITY_CONTROL
+        except Exception as asr_pre_err:
+            log_fn(f"⚠️ Own-voice recap steady-slice pre-pass skipped ({asr_pre_err})")
+    return persona_ref_wav, persona_ref_text, reference_trimmed
+
+
 class EdgeSmartSync:
     # Batch DP: class-level defaults so partially-constructed
     # instances (older tests build EdgeSmartSync via __new__ and set
@@ -8492,6 +8547,8 @@ class EdgeSmartSync:
         user_id: int | None = None,
         is_admin: bool = False,
         needed_gpu_s: float | None = None,
+        deferred_stream_park: BaseException | None = None,
+        stream_vox_context: dict[str, Any] | None = None,
     ) -> None:
         self.job_dir = Path(job_dir).resolve()
         self.source_path = Path(source_path).resolve() if source_path else (self.job_dir / "source.mp4")
@@ -8556,6 +8613,8 @@ class EdgeSmartSync:
         )
         self._gpu_cap_lock = threading.Lock()
         self._job_gpu_s_used = 0.0
+        self.deferred_stream_park = deferred_stream_park
+        self.stream_vox_context = dict(stream_vox_context) if isinstance(stream_vox_context, dict) else None
         # Short pauses: see trim_edge_silence. Trims excessive TTS dead air while keeping natural breath.
         self.short_pauses = True
         self.overlays = dict(overlays or {})
@@ -8941,15 +9000,17 @@ class EdgeSmartSync:
                 self.log(f"🗣️ [{idx}/{total_segments}] {base} generate via Studio Persona ({curr_persona})")
                 _edge_tls = getattr(engine, "_tls", None)
                 _seg_word_timings: list[dict[str, Any]] = []
+                _fb_ev = base_edge_voice
+                _fb_speak = normalize_numbers_for_speech(speak)
                 try:
                     from app.services.curated_voices import get_curated_voice, synthesize_curated_persona
 
                     _p_meta_fb = get_curated_voice(curr_persona)
+                    _fb_ev = (_p_meta_fb.get("edge_voice") if _p_meta_fb else None) or base_edge_voice
                     if use_nara or (_p_meta_fb and _p_meta_fb.get("engine") == "nara"):
                         if _edge_tls is not None:
                             _edge_tls.last_word_timings = []
-                        _fb_ev = (_p_meta_fb.get("edge_voice") if _p_meta_fb else None) or base_edge_voice
-                        produced = engine.generate_channel99_voice(speak, _fb_ev)
+                        produced = engine.generate_channel99_voice(_fb_speak, _fb_ev)
                         _seg_word_timings = list(getattr(_edge_tls, "last_word_timings", None) or [])
                     elif _p_meta_fb:
                         synthesize_curated_persona(
@@ -8963,20 +9024,20 @@ class EdgeSmartSync:
                     else:
                         if _edge_tls is not None:
                             _edge_tls.last_word_timings = []
-                        produced = engine.generate_channel99_voice(speak, base_edge_voice)
+                        produced = engine.generate_channel99_voice(_fb_speak, base_edge_voice)
                         _seg_word_timings = list(getattr(_edge_tls, "last_word_timings", None) or [])
                 except Exception as persona_err:
                     self.log(f"⚠️ Persona TTS notice: {persona_err} — using standard engine")
                     try:
                         if _edge_tls is not None:
                             _edge_tls.last_word_timings = []
-                        produced = engine.generate_channel99_voice(speak, base_edge_voice)
+                        produced = engine.generate_channel99_voice(_fb_speak, _fb_ev)
                     except Exception as first:
-                        plain = without_english(speak)
+                        plain = without_english(_fb_speak)
                         if (
                             type(first).__name__ == "EdgeVoiceLanguageUnsupportedError"
                             or is_edge_refused(first)
-                            or plain == speak
+                            or plain == _fb_speak
                             or not any(ch.isalpha() for ch in plain)
                         ):
                             raise
@@ -8985,7 +9046,7 @@ class EdgeSmartSync:
                                  "(Edit Text can rewrite the line)")
                         if _edge_tls is not None:
                             _edge_tls.last_word_timings = []
-                        produced = engine.generate_channel99_voice(plain, base_edge_voice)
+                        produced = engine.generate_channel99_voice(plain, _fb_ev)
                     _seg_word_timings = list(getattr(_edge_tls, "last_word_timings", None) or [])
                     if not produced or not Path(produced).is_file():
                         raise RuntimeError("TTS output path မရပါ။")
@@ -10200,35 +10261,23 @@ class EdgeSmartSync:
         # and extract the silence-snapped ~10 s steady slice in reference-only mode
         # (use_prompt_text=False; zero Gemini ASR calls per job).
         reference_trimmed = False
-        if use_voxcpm and persona_ref_wav and vox_engine is not None and self.voice_choice_mode is None:
-            try:
-                _ref_before = str(persona_ref_wav)
-                persona_ref_wav = str(
-                    vox_engine._adapt_reference_for_clone(Path(persona_ref_wav))
-                )
-                reference_trimmed = bool(
-                    getattr(vox_engine, "last_reference_trimmed", False)
-                    or persona_ref_wav != _ref_before
-                )
-            except Exception as adapt_err:
-                self.log(f"⚠️ Reference pre-adapt skipped ({adapt_err}) — per-segment adapt still applies")
-
-            if _own_voice_ref_raw and Path(persona_ref_wav).is_file():
-                try:
-                    from app.services import clone_prosody as _cp
-
-                    _steady_wav, _steady_secs, _steady_stats = _cp.select_steady_reference_slice(
-                        Path(persona_ref_wav),
-                        paths.work / "voxcpm_temp",
-                        target_sec=_cp.REFERENCE_SLICE_SECONDS,
-                    )
-                    persona_ref_wav = str(_steady_wav)
-                    persona_ref_text = ""
-                    if not _is_recap_gender_flip and not self.overlays.get("voxcpm_control"):
-                        if _DEFAULT_CLONE_FIDELITY_CONTROL:
-                            self.overlays["voxcpm_control"] = _DEFAULT_CLONE_FIDELITY_CONTROL
-                except Exception as asr_pre_err:
-                    self.log(f"⚠️ Own-voice recap steady-slice pre-pass skipped ({asr_pre_err})")
+        if self.stream_vox_context is not None and use_voxcpm and self.voice_choice_mode is None:
+            persona_ref_wav = self.stream_vox_context.get("persona_ref_wav")
+            persona_ref_text = str(self.stream_vox_context.get("persona_ref_text") or "")
+            reference_trimmed = bool(self.stream_vox_context.get("reference_trimmed"))
+            if self.stream_vox_context.get("voxcpm_control") and not self.overlays.get("voxcpm_control"):
+                self.overlays["voxcpm_control"] = str(self.stream_vox_context["voxcpm_control"])
+        elif use_voxcpm and persona_ref_wav and vox_engine is not None and self.voice_choice_mode is None:
+            persona_ref_wav, persona_ref_text, reference_trimmed = _prepare_voxcpm_recap_reference(
+                vox_engine,
+                str(persona_ref_wav),
+                persona_ref_text,
+                own_voice_ref=bool(_own_voice_ref_raw),
+                steady_work_dir=paths.work / "voxcpm_temp",
+                overlays=self.overlays,
+                is_gender_flip=_is_recap_gender_flip,
+                log_fn=self.log,
+            )
 
         if use_voxcpm:
             if persona_ref_wav and persona_ref_text:
@@ -10239,7 +10288,9 @@ class EdgeSmartSync:
                 self.log("⚠️ No persona sample transcript — VoxCPM voice design (voice may vary slightly)")
 
         checkpoint["reference_trimmed"] = bool(reference_trimmed)
-        _init_gpu_s = 0.0
+        _init_gpu_s = max(0.0, float(checkpoint.get("wasted_gpu_exec_s") or 0.0)) + max(
+            0.0, float(checkpoint.get("wasted_gpu_cold_s") or 0.0)
+        )
         for _ckpt_rec in (checkpoint.get("audio") or {}).values():
             if isinstance(_ckpt_rec, dict):
                 try:
@@ -10248,6 +10299,15 @@ class EdgeSmartSync:
                     pass
         with self._get_gpu_cap_lock():
             self._job_gpu_s_used = round(_init_gpu_s, 3)
+
+        if self.deferred_stream_park is not None:
+            _dp_err = self.deferred_stream_park
+            self.deferred_stream_park = None
+            if isinstance(_dp_err, RecapParkRequested):
+                _dp_err.completed_units = len(checkpoint.get("audio") or {})
+                _dp_err.total_units = max(1, len(segments))
+            atomic_write_json(paths.checkpoint, checkpoint)
+            raise _dp_err
 
         timing: list[dict[str, Any]] = []
         audio_parts: list[Path] = []
@@ -10913,6 +10973,8 @@ class EdgeSmartSync:
                     if _reusable:
                         _dur = probe_duration(self.ffprobe, _dst)
                         self.log(f"♻️ [{_idx}/{len(segments)}] {_base}.wav reuse ({_dur:.2f}s)")
+                        if _rec.get("unmastered"):
+                            _batch_skip_mastered = True
                         _part = _dst
                         _raw_dur = _dur
                         if short_pauses:
@@ -10960,8 +11022,9 @@ class EdgeSmartSync:
                 _gpu_batches = partition_gpu_recap_batches(
                     _pending_batch_items,
                     max_items=_gpu_mod.recap_gpu_batch_size(),
-                    max_chars=int(getattr(_gpu_mod, "RECAP_GPU_BATCH_CHAR_BUDGET", 2200)),
-                    max_est_speech_s=float(getattr(_gpu_mod, "RECAP_GPU_BATCH_SPEECH_BUDGET_S", 65.0)),
+                    max_chars=int(getattr(_gpu_mod, "RECAP_GPU_BATCH_CHAR_BUDGET", 1800)),
+                    max_est_speech_s=float(getattr(_gpu_mod, "RECAP_GPU_BATCH_SPEECH_BUDGET_S", 45.0)),
+                    first_batch_max_items=6,
                 )
                 _batch_workers = max(1, min(_gpu_mod.recap_tts_gpu_workers(), len(_gpu_batches))) if _gpu_batches else 1
                 _batch_telemetry_stats["batch_size"] = _gpu_mod.recap_gpu_batch_size()
@@ -11177,6 +11240,29 @@ class EdgeSmartSync:
                         else:
                             raise
                     except Exception as _batch_exc:
+                        if isinstance(_batch_exc, _gpu_mod.GpuJobError) and getattr(_batch_exc, "kind", "") == "output_too_large":
+                            _err_rep_s = max(0.0, float(getattr(_batch_exc, "gpu_seconds_used", 0.0) or 0.0))
+                            _err_exec_s = max(0.0, float(getattr(_batch_exc, "execution_s", 0.0) or 0.0))
+                            _err_cold_s = max(0.0, float(getattr(_batch_exc, "cold_start_s", 0.0) or 0.0))
+                            if _err_exec_s <= 0.0 and _err_rep_s > 0.0:
+                                _err_exec_s = _err_rep_s
+                            _lost_gpu_s = _err_exec_s + _err_cold_s
+                            if _lost_gpu_s > 0.0:
+                                self._add_job_gpu_s_used(_lost_gpu_s)
+                                _gpu_mod.record_recap_gpu_seconds(
+                                    _lost_gpu_s,
+                                    segments=0,
+                                    full_mode=True,
+                                    job_id=_batch_job_key,
+                                )
+                                with _checkpoint_lock:
+                                    checkpoint["wasted_gpu_exec_s"] = round(
+                                        max(0.0, float(checkpoint.get("wasted_gpu_exec_s") or 0.0)) + _err_exec_s, 3
+                                    )
+                                    checkpoint["wasted_gpu_cold_s"] = round(
+                                        max(0.0, float(checkpoint.get("wasted_gpu_cold_s") or 0.0)) + _err_cold_s, 3
+                                    )
+                                    atomic_write_json(paths.checkpoint, checkpoint)
                         if self.should_stop():
                             raise InterruptedError(
                                 "STOP requested — လက်ရှိပြီးထားတာတွေ checkpoint ထဲသိမ်းထားပါတယ်။"
@@ -11600,7 +11686,7 @@ class EdgeSmartSync:
                     _loudnorm_post_concat = True
                 except Exception as _vox_m_err:
                     self.log(f"⚠️ Concatenated VoxCPM master warning: {_vox_m_err}")
-            elif _initial_use_nara:
+            elif use_nara:
                 try:
                     from app.services.recap_engine.nara_tts_engine import master_nara_wav
 
@@ -11683,8 +11769,8 @@ class EdgeSmartSync:
         }
         _gpu_segs_cnt = 0
         _hf_segs_cnt = 0
-        _gpu_exec_sum = 0.0
-        _gpu_cold_sum = 0.0
+        _gpu_exec_sum = max(0.0, float(checkpoint.get("wasted_gpu_exec_s") or 0.0))
+        _gpu_cold_sum = max(0.0, float(checkpoint.get("wasted_gpu_cold_s") or 0.0))
         _gpu_calls_sum = 0
         _gpu_audio_sum = 0.0
         _hf_audio_sum = 0.0
@@ -12185,3 +12271,524 @@ class EdgeSmartSync:
             "stage_timings": dict(_stage_timings),
             "protection_strong_baked": bool(overlays_active and self.overlays.get("protection_strong")),
         }
+
+
+class StreamingNarrationSession:
+    """Background GPU synth_batch pre-synthesizer during translation planning (D1, DARK).
+
+    Consumes contiguous safe segment prefixes committed by ``RecapPlanBuilder.build``
+    (which holds back the last unit of each non-final batch until the next batch
+    commits, and emits the tail only after ``audit_script_ending_credit`` +
+    ``make_translation_plan``). Completed WAVs are persisted into
+    ``edge_tts_smart_sync/tts_parts/`` + ``checkpoint.json`` using the exact
+    ``segment_basename`` and ``segment_fingerprint`` that ``EdgeSmartSync.run()``
+    reads. Any park / GPU-unavailable condition is captured in ``deferred_park``
+    and NEVER raised before ``smart_sync_plan.json`` is persisted.
+    """
+
+    def __init__(
+        self,
+        *,
+        job_dir: Path,
+        source_path: Path,
+        voice: str,
+        edge_tts_rate: str,
+        edge_tts_pitch: str = "+0Hz",
+        ffmpeg_path: str,
+        ffprobe_path: str,
+        overlays: dict[str, Any] | None = None,
+        paid_tier: bool = True,
+        job_id: str | None = None,
+        user_id: int | None = None,
+        is_admin: bool = False,
+        needed_gpu_s: float | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        log: LogFn = _noop,
+    ) -> None:
+        self.job_dir = Path(job_dir).resolve()
+        self.source_path = Path(source_path).resolve()
+        self.voice = str(voice)
+        self.effective_rate = resolve_speed_rate(edge_tts_rate or DEFAULT_SPEED)
+        self.effective_pitch = str(edge_tts_pitch or "+0Hz")
+        self.ffmpeg = resolve_binary(ffmpeg_path, "ffmpeg", [r"C:\ffmpeg\bin\ffmpeg.exe"])
+        self.ffprobe = resolve_binary(ffprobe_path, "ffprobe", [r"C:\ffmpeg\bin\ffprobe.exe"])
+        self.overlays = dict(overlays or {})
+        self.paid_tier = bool(paid_tier)
+        self.job_id = str(job_id) if job_id else None
+        self.user_id = int(user_id) if user_id is not None else None
+        self.is_admin = bool(is_admin)
+        self.needed_gpu_s = max(0.0, float(needed_gpu_s)) if needed_gpu_s is not None else None
+        self.should_stop = should_stop or (lambda: False)
+        self.log = log
+
+        self.paths = make_paths(self.job_dir)
+        self._sync_helper = EdgeSmartSync(
+            job_dir=str(self.job_dir),
+            source_path=str(self.source_path),
+            plan_path=str(self.job_dir / "smart_sync_plan.json"),
+            voice=self.voice,
+            edge_tts_rate=self.effective_rate,
+            edge_tts_pitch=self.effective_pitch,
+            ffmpeg_path=self.ffmpeg,
+            ffprobe_path=self.ffprobe,
+            overlays=self.overlays,
+            paid_tier=self.paid_tier,
+            job_id=self.job_id,
+            user_id=self.user_id,
+            is_admin=self.is_admin,
+            needed_gpu_s=self.needed_gpu_s,
+            should_stop=self.should_stop,
+            log=self.log,
+        )
+        self.checkpoint = self._sync_helper._checkpoint_load(self.paths)
+        self.checkpoint.setdefault("audio", {})
+        self.checkpoint.setdefault("video", {})
+
+        self.deferred_park: BaseException | None = None
+        self.vox_context: dict[str, Any] = {}
+        self.synthesized_count = 0
+
+        self._cond = threading.Condition()
+        self._ckpt_lock = threading.Lock()
+        self._queued_count = 0
+        self._pending: list[dict[str, Any]] = []
+        self._total_hint = 1
+        self._eof = False
+        self._abort = False
+        self._first_batch_dispatched = False
+        self._vox_engine: Any = None
+        self._fingerprint_voice = ""
+        self._batch_ctrl_prompt = ""
+        self._voxcpm_speed_float = resolve_speed_tempo(self.effective_rate)
+        self._global_preset_v: str | None = None
+        self._persona_ref_wav: str | None = None
+        self._persona_ref_text: str = ""
+        self._ready = self._init_vox_context()
+        self._worker: threading.Thread | None = None
+        if self._ready:
+            self._worker = threading.Thread(
+                target=self._consumer_loop,
+                name="recap-stream-narration",
+                daemon=True,
+            )
+            self._worker.start()
+
+    def _init_vox_context(self) -> bool:
+        try:
+            try:
+                from app.services.recap_engine.voxcpm_engine import VoxCPMEngine
+            except ImportError:
+                from app.services.voxcpm_engine import VoxCPMEngine
+
+            v_str = str(self.voice)
+            if v_str.startswith("voxcpm_"):
+                preset_v: str | None = v_str[len("voxcpm_"):]
+            elif v_str.startswith("nara_"):
+                return False
+            else:
+                try:
+                    from app.services.curated_voices import get_curated_voice
+                    pv_m = get_curated_voice(v_str)
+                    if pv_m and pv_m.get("engine") == "nara":
+                        return False
+                    preset_v = str(pv_m["id"]) if pv_m else None
+                except Exception:
+                    preset_v = None
+            self._global_preset_v = preset_v
+
+            base_edge_voice = self.voice
+            if v_str.startswith("voxcpm") or preset_v:
+                edge_cand = None
+                try:
+                    from app.services.curated_voices import get_curated_voice as _gcv
+                    pve = _gcv(preset_v or self.voice)
+                    if pve and pve.get("edge_voice"):
+                        edge_cand = str(pve["edge_voice"])
+                except Exception:
+                    edge_cand = None
+                base_edge_voice = edge_cand or (
+                    "my-MM-NilarNeural"
+                    if (self.overlays.get("is_female") or "nilar" in v_str.lower())
+                    else "my-MM-ThihaNeural"
+                )
+
+            own_ref = self.overlays.get("voxcpm_ref_audio") or None
+            ref_wav: str | None = own_ref
+            ref_text = "" if own_ref else str(self.overlays.get("voxcpm_ref_text") or "")
+            if not ref_wav and preset_v:
+                try:
+                    from app.services.curated_voices import get_persona_reference
+                    ref_wav, ref_text = get_persona_reference(preset_v)
+                except Exception:
+                    ref_wav, ref_text = None, ""
+            try:
+                from app.services.voxcpm_engine import is_voxcpm_reference_only_mode_enabled
+                if is_voxcpm_reference_only_mode_enabled():
+                    ref_text = ""
+            except Exception:
+                pass
+
+            eng = VoxCPMEngine(work_dir=self.paths.work / "voxcpm_temp", log_fn=self.log)
+            if not callable(getattr(eng, "synthesize_batch_gpu", None)):
+                return False
+
+            ref_wav, ref_text, ref_trimmed = _prepare_voxcpm_recap_reference(
+                eng,
+                ref_wav,
+                ref_text,
+                own_voice_ref=bool(own_ref),
+                steady_work_dir=self.paths.work / "voxcpm_temp",
+                overlays=self.overlays,
+                is_gender_flip=str(self.overlays.get("gender_preset") or "").strip().lower() in ("m2f", "f2m"),
+                log_fn=self.log,
+            )
+
+            vox_ctrl = self.overlays.get("voxcpm_control") or (
+                _DEFAULT_CLONE_FIDELITY_CONTROL
+                if (ref_wav and not ref_text and _DEFAULT_CLONE_FIDELITY_CONTROL)
+                else "A clear, natural, emotionally expressive Burmese movie recap narrator with warm tone and fluent pronunciation"
+            )
+            self._vox_engine = eng
+            self._persona_ref_wav = ref_wav
+            self._persona_ref_text = ref_text
+            self._batch_ctrl_prompt = str(vox_ctrl)
+            self._fingerprint_voice = (
+                f"voxcpm|{base_edge_voice}|persona={preset_v}|"
+                f"ref={Path(ref_wav).name if ref_wav else '-'}|"
+                f"rate={self.effective_rate}|pitch={self.effective_pitch}"
+            )
+            self.vox_context = {
+                "persona_ref_wav": ref_wav,
+                "persona_ref_text": ref_text,
+                "reference_trimmed": ref_trimmed,
+                "voxcpm_control": self.overlays.get("voxcpm_control"),
+            }
+            return True
+        except Exception as exc:
+            self.log(f"⚠️ Streaming narration pre-init skipped ({exc})")
+            return False
+
+    def on_segments_ready(self, segments_prefix: list[dict[str, Any]], is_final: bool = False) -> None:
+        if not self._ready:
+            return
+        with self._cond:
+            if self._abort or self.deferred_park is not None:
+                if is_final:
+                    self._eof = True
+                    self._cond.notify_all()
+                return
+            norm_segs = normalize_segments({"segments": segments_prefix}) if segments_prefix else []
+            self._total_hint = max(self._total_hint, len(norm_segs))
+            if len(norm_segs) > self._queued_count:
+                for idx in range(self._queued_count + 1, len(norm_segs) + 1):
+                    seg = norm_segs[idx - 1]
+                    base = segment_basename(seg)
+                    dst = self.paths.tts_parts / f"{base}.wav"
+                    fp = segment_fingerprint(seg, self._fingerprint_voice)
+                    rec = (self.checkpoint.get("audio") or {}).get(base, {})
+                    if (
+                        isinstance(rec, dict)
+                        and rec.get("fingerprint") == fp
+                        and dst.is_file()
+                        and dst.stat().st_size > 1000
+                    ):
+                        continue
+                    speak = spoken_text(seg["narration"])
+                    norm_speak = normalize_numbers_for_speech(speak)
+                    seg_seed = (
+                        int(
+                            hashlib.sha256(
+                                f"{self.job_dir.name}:{idx}:{base}".encode("utf-8")
+                            ).hexdigest()[:8],
+                            16,
+                        )
+                        % (2**31 - 1)
+                    ) or 1
+                    self._pending.append({
+                        "idx": idx,
+                        "seg": seg,
+                        "base": base,
+                        "dst": dst,
+                        "fp": fp,
+                        "speak": speak,
+                        "norm_speak": norm_speak,
+                        "seed": seg_seed,
+                        "est_speech_s": max(1.0, len(norm_speak) / 13.5),
+                    })
+                self._queued_count = len(norm_segs)
+            if is_final:
+                self._eof = True
+            self._cond.notify_all()
+
+    def finish(self, *, abort: bool = False, timeout: float = 120.0) -> None:
+        with self._cond:
+            if abort:
+                self._abort = True
+            self._eof = True
+            self._cond.notify_all()
+        if self._worker is not None:
+            self._worker.join(timeout=timeout)
+
+    def _consumer_loop(self) -> None:
+        from app.services import gpu_runpod as _gpu_mod
+
+        while True:
+            batch_to_run: list[dict[str, Any]] | None = None
+            with self._cond:
+                while True:
+                    if self._abort or self.deferred_park is not None or self.should_stop():
+                        return
+                    if not self._pending:
+                        if self._eof:
+                            return
+                        self._cond.wait(timeout=0.5)
+                        continue
+                    max_items = _gpu_mod.recap_gpu_batch_size()
+                    first_cap = 6 if not self._first_batch_dispatched else None
+                    max_chars = int(getattr(_gpu_mod, "RECAP_GPU_BATCH_CHAR_BUDGET", 1800))
+                    max_speech_s = float(getattr(_gpu_mod, "RECAP_GPU_BATCH_SPEECH_BUDGET_S", 45.0))
+                    parts = partition_gpu_recap_batches(
+                        self._pending,
+                        max_items=max_items,
+                        max_chars=max_chars,
+                        max_est_speech_s=max_speech_s,
+                        first_batch_max_items=first_cap,
+                    )
+                    eff_first_target = min(max_items, 6) if not self._first_batch_dispatched else max_items
+                    if len(parts) >= 2 or len(parts[0]) >= eff_first_target or self._eof:
+                        batch_to_run = parts[0]
+                        self._pending = self._pending[len(batch_to_run):]
+                        self._first_batch_dispatched = True
+                        break
+                    self._cond.wait(timeout=0.5)
+
+            if batch_to_run:
+                self._dispatch_stream_slice(batch_to_run)
+
+    def _dispatch_stream_slice(self, sub_items: list[dict[str, Any]]) -> None:
+        from app.services import gpu_runpod as _gpu_mod
+
+        if self._abort or self.deferred_park is not None or not sub_items:
+            return
+        total_est = max(self._total_hint, int(sub_items[-1]["idx"]))
+        ok, block_reason = self._sync_helper._can_run_full_gpu_segment(
+            total_segments=total_est,
+            checkpoint=self.checkpoint,
+            log_block=True,
+        )
+        if not ok:
+            self.deferred_park = RecapParkRequested(
+                f"VoxCPM streaming GPU batch unavailable at segment {sub_items[0]['idx']} ({block_reason}); parking cleanly after plan persists",
+                completed_units=len(self.checkpoint.get("audio") or {}),
+                total_units=total_est,
+                pinned_space=None,
+                reason_tag="gpu_congestion",
+            )
+            return
+
+        if len(sub_items) == 1:
+            it = sub_items[0]
+            try:
+                produced, gpu_s, exec_s, cold_s, calls = self._sync_helper._synthesize_paid_segment_full_gpu(
+                    idx=int(it["idx"]),
+                    total_segments=total_est,
+                    vox_engine=self._vox_engine,
+                    checkpoint=self.checkpoint,
+                    speak=it["speak"],
+                    dst=it["dst"],
+                    ctrl_prompt=self._batch_ctrl_prompt,
+                    persona_ref_wav=self._persona_ref_wav,
+                    persona_ref_text=self._persona_ref_text,
+                    preset_v=self._global_preset_v,
+                    speed_float=self._voxcpm_speed_float,
+                    skip_mastering=True,
+                    seed=int(it["seed"]),
+                )
+                if not produced or not Path(produced).is_file():
+                    raise RuntimeError(f"Empty streaming GPU audio for {it['base']}")
+                self._commit_stream_item(
+                    it,
+                    gpu_s=gpu_s,
+                    gpu_exec_s=exec_s,
+                    gpu_cold_s=cold_s,
+                    gpu_calls=int(calls),
+                    batch_len=1,
+                )
+            except RecapParkRequested as park_exc:
+                self.deferred_park = park_exc
+            except Exception as exc:
+                self.deferred_park = RecapParkRequested(
+                    f"VoxCPM streaming GPU scalar unavailable at segment {it['idx']} ({exc}); parking cleanly after plan persists",
+                    completed_units=len(self.checkpoint.get("audio") or {}),
+                    total_units=total_est,
+                    pinned_space=None,
+                    reason_tag="gpu_congestion",
+                )
+            return
+
+        job_cap_s = self._sync_helper._effective_job_gpu_cap_s(
+            total_segments=total_est, allow_hf_ledger=False
+        )
+        route_ctx = self._sync_helper._build_gpu_route_ctx(job_cap_s=job_cap_s, full_mode=True)
+        batch_job_key = self._sync_helper._full_mode_job_key()
+        split_needed = False
+        batch_res: dict[str, Any] | None = None
+        batch_wall = 0.0
+        try:
+            with _gpu_mod.recap_gpu_slot():
+                ok_in, slot_block = self._sync_helper._can_run_full_gpu_segment(
+                    total_segments=total_est,
+                    checkpoint=self.checkpoint,
+                    log_block=True,
+                )
+                if not ok_in:
+                    self.deferred_park = RecapParkRequested(
+                        f"VoxCPM streaming GPU blocked at segment {sub_items[0]['idx']} ({slot_block}); parking cleanly after plan persists",
+                        completed_units=len(self.checkpoint.get("audio") or {}),
+                        total_units=total_est,
+                        pinned_space=None,
+                        reason_tag="gpu_congestion",
+                    )
+                    return
+                payload_items = [
+                    {
+                        "id": it["base"],
+                        "segment_index": int(it["idx"]),
+                        "text": it["norm_speak"],
+                        "output_wav": it["dst"],
+                        "seed": int(it["seed"]),
+                    }
+                    for it in sub_items
+                ]
+                t0 = time.monotonic()
+                batch_res = self._vox_engine.synthesize_batch_gpu(
+                    items=payload_items,
+                    control_instruction=self._batch_ctrl_prompt,
+                    reference_wav=self._persona_ref_wav,
+                    prompt_text=self._persona_ref_text,
+                    preset_voice=self._global_preset_v,
+                    speed=self._voxcpm_speed_float,
+                    tier="paid",
+                    skip_mastering=True,
+                    base_seed=int(sub_items[0]["seed"]),
+                    ffmpeg_bin=self.ffmpeg,
+                    gpu_route_ctx=route_ctx,
+                    gpu_cancel_check=self.should_stop,
+                )
+                batch_wall = max(0.0, time.monotonic() - t0)
+        except RecapParkRequested as park_exc:
+            self.deferred_park = park_exc
+            return
+        except Exception as exc:
+            kind = str(getattr(exc, "kind", "") or "").lower()
+            msg = str(exc or "").lower()
+            is_splittable = (
+                (isinstance(exc, _gpu_mod.GpuJobError) and (kind == "output_too_large" or "output_too_large" in msg))
+                or (isinstance(exc, _gpu_mod.GpuUnavailableError) and kind in ("exec_overrun", "timed_out", "queue_timeout", "slice_timeout"))
+                or isinstance(exc, TimeoutError)
+                or "output_too_large" in msg
+            )
+            if isinstance(exc, _gpu_mod.GpuJobError) and kind == "output_too_large":
+                err_rep_s = max(0.0, float(getattr(exc, "gpu_seconds_used", 0.0) or 0.0))
+                err_exec_s = max(0.0, float(getattr(exc, "execution_s", 0.0) or 0.0)) or err_rep_s
+                err_cold_s = max(0.0, float(getattr(exc, "cold_start_s", 0.0) or 0.0))
+                lost_s = err_exec_s + err_cold_s
+                if lost_s > 0.0:
+                    self._sync_helper._add_job_gpu_s_used(lost_s)
+                    _gpu_mod.record_recap_gpu_seconds(lost_s, segments=0, full_mode=True, job_id=batch_job_key)
+                    with self._ckpt_lock:
+                        self.checkpoint["wasted_gpu_exec_s"] = round(
+                            max(0.0, float(self.checkpoint.get("wasted_gpu_exec_s") or 0.0)) + err_exec_s, 3
+                        )
+                        self.checkpoint["wasted_gpu_cold_s"] = round(
+                            max(0.0, float(self.checkpoint.get("wasted_gpu_cold_s") or 0.0)) + err_cold_s, 3
+                        )
+                        atomic_write_json(self.paths.checkpoint, self.checkpoint)
+            if len(sub_items) > 1 and is_splittable:
+                split_needed = True
+            else:
+                self.deferred_park = RecapParkRequested(
+                    f"VoxCPM streaming GPU batch unavailable at segment {sub_items[0]['idx']} ({exc}); parking cleanly after plan persists",
+                    completed_units=len(self.checkpoint.get("audio") or {}),
+                    total_units=total_est,
+                    pinned_space=None,
+                    reason_tag="gpu_congestion",
+                )
+                return
+
+        if split_needed:
+            mid = len(sub_items) // 2
+            self._dispatch_stream_slice(sub_items[:mid])
+            self._dispatch_stream_slice(sub_items[mid:])
+            return
+
+        if batch_res is None:
+            return
+        exec_s = max(0.0, float(batch_res.get("execution_s") or 0.0))
+        cold_s = max(0.0, float(batch_res.get("cold_start_s") or 0.0))
+        rep_s = max(0.0, float(batch_res.get("reported_gpu_s") or 0.0))
+        batch_gpu_s = exec_s + cold_s
+        if batch_gpu_s <= 0.0:
+            batch_gpu_s = rep_s if rep_s > 0.0 else batch_wall
+        if exec_s + cold_s <= 0.0 and batch_gpu_s > 0.0:
+            exec_s = batch_gpu_s
+
+        self._sync_helper._add_job_gpu_s_used(batch_gpu_s)
+        _gpu_mod.record_recap_gpu_seconds(
+            batch_gpu_s,
+            segments=len(sub_items),
+            full_mode=True,
+            job_id=batch_job_key,
+        )
+        n_sub = max(1, len(sub_items))
+        per_gpu_s = batch_gpu_s / n_sub
+        per_exec_s = exec_s / n_sub
+        for pos, it in enumerate(sub_items):
+            self._commit_stream_item(
+                it,
+                gpu_s=per_gpu_s + (cold_s if pos == 0 else 0.0),
+                gpu_exec_s=per_exec_s,
+                gpu_cold_s=cold_s if pos == 0 else 0.0,
+                gpu_calls=1 if pos == 0 else 0,
+                batch_len=n_sub,
+            )
+
+    def _commit_stream_item(
+        self,
+        it: dict[str, Any],
+        *,
+        gpu_s: float,
+        gpu_exec_s: float,
+        gpu_cold_s: float,
+        gpu_calls: int,
+        batch_len: int,
+    ) -> None:
+        seg = it["seg"]
+        base = it["base"]
+        dst = Path(it["dst"])
+        dur = probe_duration(self.ffprobe, dst)
+        if dur <= 0.05:
+            raise RuntimeError(f"Generated streaming GPU audio duration invalid: {dst}")
+        rec_row: dict[str, Any] = {
+            "fingerprint": it["fp"],
+            "provider": "voxcpm",
+            "fallback": False,
+            "file": str(dst),
+            "duration": round(dur, 3),
+            "video_start": seg["video_start"],
+            "video_end": seg["video_end"],
+            "text": seg["narration"],
+            "route": "gpu",
+            "gpu_s": round(max(0.0, float(gpu_s)), 3),
+            "gpu_exec_s": round(max(0.0, float(gpu_exec_s)), 3),
+            "gpu_cold_s": round(max(0.0, float(gpu_cold_s)), 3),
+            "gpu_calls": max(0, int(gpu_calls)),
+            "gpu_batch_size": max(1, int(batch_len)),
+            "unmastered": True,
+        }
+        with self._ckpt_lock:
+            self.checkpoint["recap_gpu_full_mode_used"] = True
+            self.checkpoint.setdefault("audio", {})[base] = rec_row
+            atomic_write_json(self.paths.checkpoint, self.checkpoint)
+            self.synthesized_count += 1
+        self.log(f"⚡ [stream] {base}.wav = {dur:.2f}s (gpu_batch n={batch_len})")

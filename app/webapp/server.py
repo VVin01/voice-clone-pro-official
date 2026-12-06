@@ -235,6 +235,84 @@ async def reset_stale_running_recap_jobs(
         return await _sweep(sess)
 
 
+async def sweep_orphaned_queued_tts_jobs(
+    session: AsyncSession | None = None,
+    *,
+    cutoff=None,
+    max_age_seconds: int = 120,
+) -> int:
+    """Fail orphaned QUEUED TTS jobs and refund drawn referral seconds (C5-c).
+
+    - Startup pass (`cutoff=_SERVER_BOOT_AT`): sweeps any TTS job left QUEUED
+      before this process booted (in-process `execute_tts_job` task died with the
+      old web process). Never touches post-boot QUEUED TTS jobs.
+    - Periodic pass (`cutoff=None`, `max_age_seconds=120`): sweeps any TTS job
+      stuck in QUEUED with `started_at IS NULL` older than 120 s.
+    - Strictly scoped to `Job.job_type == JobType.TTS.value`; never touches
+      Clone or Recap jobs.
+    """
+    from datetime import timedelta
+    from sqlalchemy import select, update
+    from app.db.session import AsyncSessionLocal
+    from app.models.enums import JobStatus, JobType
+    from app.models.schema import Job, utc_now
+    from app.services.tts_service import refund_tts_referral_seconds
+
+    eff_cutoff = cutoff if cutoff is not None else (utc_now() - timedelta(seconds=max(1, int(max_age_seconds))))
+    orphaned_predicate = (
+        Job.status == JobStatus.QUEUED.value,
+        Job.job_type == JobType.TTS.value,
+        Job.started_at.is_(None),
+        Job.created_at < eff_cutoff,
+    )
+
+    async def _run_sweep(sess: AsyncSession) -> int:
+        probe_id = (
+            await sess.execute(select(Job.id).where(*orphaned_predicate).limit(1))
+        ).scalar_one_or_none()
+        if probe_id is None:
+            return 0
+        rows = (await sess.execute(select(Job).where(*orphaned_predicate))).scalars().all()
+        handled = 0
+        for job in rows:
+            job_id = str(job.id)
+            user_id = int(job.user_id)
+            try:
+                res = await sess.execute(
+                    update(Job)
+                    .where(
+                        Job.id == job_id,
+                        Job.status == JobStatus.QUEUED.value,
+                        Job.job_type == JobType.TTS.value,
+                    )
+                    .values(
+                        status=JobStatus.FAILED.value,
+                        error_message="Server restarted before synthesis began",
+                        finished_at=utc_now(),
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if res.rowcount == 1:
+                    await refund_tts_referral_seconds(sess, user_id, job_id, keep_seconds=0)
+                    await sess.commit()
+                    handled += 1
+                    logger.info("Orphan sweep: QUEUED TTS job %s marked FAILED and referral seconds refunded", job_id)
+                else:
+                    await sess.rollback()
+            except Exception:
+                try:
+                    await sess.rollback()
+                except Exception:
+                    pass
+                logger.warning("Orphan sweep: failed to clean up QUEUED TTS job %s", job_id, exc_info=True)
+        return handled
+
+    if session is not None:
+        return await _run_sweep(session)
+    async with AsyncSessionLocal() as sess:
+        return await _run_sweep(sess)
+
+
 async def _dispatch_oldest_queued_recap() -> bool:
     """One recap queue-worker cycle: dispatch the oldest QUEUED recap job.
 
@@ -510,6 +588,16 @@ async def lifespan(app: FastAPI):
         import logging
         logging.getLogger(__name__).warning("Error resetting stale recap jobs on startup: %s", rec_err)
 
+    # C5-c: Sweep TTS jobs left QUEUED before this server process booted.
+    try:
+        tts_orphans = await sweep_orphaned_queued_tts_jobs(cutoff=_SERVER_BOOT_AT)
+        if tts_orphans:
+            import logging
+            logging.getLogger(__name__).info("Failed %d orphaned pre-boot QUEUED TTS jobs at startup", tts_orphans)
+    except Exception as tts_err:
+        import logging
+        logging.getLogger(__name__).warning("Error sweeping orphaned QUEUED TTS jobs on startup: %s", tts_err)
+
     # Restore recap jobs that parked at SCRIPT_READY before this
     # process started, and expire any that have already waited past
     # the 24h script-review TTL while the service was down.
@@ -570,6 +658,10 @@ async def lifespan(app: FastAPI):
             try:
                 from app.webapp.api import cleanup_expired_jobs
                 await cleanup_expired_jobs()
+            except Exception:
+                pass
+            try:
+                await sweep_orphaned_queued_tts_jobs(max_age_seconds=120)
             except Exception:
                 pass
             try:
@@ -675,6 +767,7 @@ async def lifespan(app: FastAPI):
                     orphans = await reset_stale_running_recap_jobs(absolute_cutoff=_SERVER_BOOT_AT)
                     if orphans:
                         _log.info("Periodic orphan sweep reset %d stranded RUNNING recap jobs", orphans)
+                    await sweep_orphaned_queued_tts_jobs(max_age_seconds=120)
                 if dispatched:
                     _recap_backoff.on_job_claimed()
                     _recap_backoff.on_job_completed(_now_m)
@@ -1003,7 +1096,6 @@ async def telegram_webhook(request: Request):
     return await telegram_webhook_endpoint(request)
 
 
-@webapp_app.middleware("http")
 async def telegram_webhook_path_dispatch(request: Request, call_next):
     """Dynamic path dispatcher for Telegram webhook requests.
 
@@ -1024,44 +1116,91 @@ async def telegram_webhook_path_dispatch(request: Request, call_next):
     return await call_next(request)
 
 
-@webapp_app.middleware("http")
+def _compute_spa_cache_headers(path: str, query: str) -> dict[str, str]:
+    headers: dict[str, str] = {"X-Content-Type-Options": "nosniff"}
+    if path == "/":
+        headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
+        headers["Pragma"] = "no-cache"
+        headers["Expires"] = "0"
+    elif path.startswith("/static/"):
+        if "v=" in query:
+            headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        elif path.startswith(("/static/fonts/", "/static/audio/")):
+            headers["Cache-Control"] = "public, max-age=604800"
+        else:
+            headers["Cache-Control"] = "no-cache"
+    return headers
+
+
 async def add_no_cache_headers(request: Request, call_next):
-    """Cache policy for the SPA (hunt F14).
-    - ``/`` (index.html): no-store. It is the asset manifest — the
-      ``?v=`` version strings in it decide which asset URLs the
-      client requests — so it must always be fresh after a deploy.
-    - ``/static/*``: no-cache (revalidate, never blind-store). The
-      blanket no-store previously forced every Mini App open to
-      re-download ~670 KB of JS/CSS. Asset URLs are versioned per
-      release in index.html (e.g. ``app.js?v=20261101_h7``),
-      so a deploy that changes an asset also changes its URL; and
-      Starlette StaticFiles answers the revalidation with ETag /
-      Last-Modified 304s, so even an unversioned edit is never
-      served stale — repeat opens just stop paying full price.
-    """
-    # Batch AJ H9: the curated personas' reference WAVs moved out of
-    # the static tree (they are cloning source material, not public
-    # assets). Defence in depth: even if a stale copy lingers under
-    # the static dir on some deployment, it is never served.
+    """Cache policy for the SPA (hunt F14)."""
     if request.url.path.startswith("/static/audio/references/"):
         from fastapi.responses import JSONResponse
 
         return JSONResponse({"detail": "Not found"}, status_code=404)
     response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    if request.url.path == "/":
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["Expires"] = "0"
-    elif request.url.path.startswith("/static/"):
-        query = str(getattr(request.url, "query", "") or "")
-        if "v=" in query:
-            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-        elif request.url.path.startswith(("/static/fonts/", "/static/audio/")):
-            response.headers["Cache-Control"] = "public, max-age=604800"
-        else:
-            response.headers["Cache-Control"] = "no-cache"
+    query = str(getattr(request.url, "query", "") or "")
+    for hdr_k, hdr_v in _compute_spa_cache_headers(request.url.path, query).items():
+        response.headers[hdr_k] = hdr_v
     return response
+
+
+class TelegramWebhookPathDispatchMiddleware:
+    """Pure ASGI Telegram webhook path dispatcher (avoids BaseHTTPMiddleware disconnect RuntimeError)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        if scope.get("method") == "POST" and scope.get("path") == get_webhook_path():
+            from app.webapp.telegram_webhook import is_webhook_active
+
+            if is_webhook_active():
+                req = Request(scope, receive=receive)
+                resp = await telegram_webhook_endpoint(req)
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+class NoCacheHeadersMiddleware:
+    """Pure ASGI SPA cache-control & static reference guard middleware (C5-b)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = str(scope.get("path") or "")
+        if path.startswith("/static/audio/references/"):
+            from fastapi.responses import JSONResponse
+
+            resp = JSONResponse({"detail": "Not found"}, status_code=404)
+            await resp(scope, receive, send)
+            return
+        raw_qs = scope.get("query_string") or b""
+        query = raw_qs.decode("latin-1", errors="ignore") if isinstance(raw_qs, (bytes, bytearray)) else str(raw_qs)
+        extra_headers = _compute_spa_cache_headers(path, query)
+
+        async def _send_with_headers(message):
+            if message.get("type") == "http.response.start":
+                from starlette.datastructures import MutableHeaders
+
+                hdrs = MutableHeaders(scope=message)
+                for hdr_k, hdr_v in extra_headers.items():
+                    hdrs[hdr_k] = hdr_v
+            await send(message)
+
+        await self.app(scope, receive, _send_with_headers)
+
+
+webapp_app.add_middleware(TelegramWebhookPathDispatchMiddleware)
+webapp_app.add_middleware(NoCacheHeadersMiddleware)
 
 
 # Bandwidth & Anti-Flood Shield: SmartGZip (HTML/JS/CSS/JSON/SVG only — never

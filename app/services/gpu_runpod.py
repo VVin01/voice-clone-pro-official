@@ -168,8 +168,23 @@ class GpuJobError(RuntimeError):
     """Non-capacity class (bad input, output too large, handler internal error,
     malformed response, transport hash mismatch): the existing failure path."""
 
-    def __init__(self, kind: str, message: str = "") -> None:
+    def __init__(
+        self,
+        kind: str,
+        message: str = "",
+        *,
+        gpu_seconds_used: float = 0.0,
+        cold_start_s: float = 0.0,
+        execution_s: float = 0.0,
+        delay_s: float = 0.0,
+        worker_id: str = "",
+    ) -> None:
         self.kind = str(kind or "internal")
+        self.gpu_seconds_used = max(0.0, float(gpu_seconds_used or 0.0))
+        self.cold_start_s = max(0.0, float(cold_start_s or 0.0))
+        self.execution_s = max(0.0, float(execution_s or 0.0))
+        self.delay_s = max(0.0, float(delay_s or 0.0))
+        self.worker_id = str(worker_id or "")
         msg = _scrub(f"gpu_job_error[{self.kind}] {message}".strip())
         super().__init__(msg)
 
@@ -328,8 +343,9 @@ RECAP_GPU_BATCH_MIN_SIZE = 1
 RECAP_GPU_BATCH_MAX_SIZE = 25
 DEFAULT_RECAP_TTS_GPU_WORKERS = 2
 RECAP_TTS_GPU_WORKERS_MAX = 4
-RECAP_GPU_BATCH_CHAR_BUDGET = 2200
-RECAP_GPU_BATCH_SPEECH_BUDGET_S = 65.0
+RECAP_GPU_BATCH_CHAR_BUDGET = 1800
+RECAP_GPU_BATCH_SPEECH_BUDGET_S = 45.0
+RECAP_STREAMING_MODES = ("off", "admin", "canary", "paid")
 
 
 def recap_gpu_daily_cap_s() -> int:
@@ -364,6 +380,38 @@ def recap_ffmpeg_pool_cap() -> int:
 def recap_phase2_audit_workers() -> int:
     val = _int_setting("recap_phase2_audit_workers", 4)
     return max(1, min(6, val))
+
+
+def recap_streaming_narration_mode() -> str:
+    raw = str(_setting("recap_streaming_narration_mode", "off") or "off").strip().lower()
+    return raw if raw in RECAP_STREAMING_MODES else "off"
+
+
+def recap_streaming_narration_covers_user(
+    *,
+    is_paid: bool,
+    is_admin: bool = False,
+    user_id: int | None = None,
+) -> bool:
+    """True when ``recap_streaming_narration_mode`` enables streaming narration for this caller."""
+    mode = recap_streaming_narration_mode()
+    if mode == "off" or not is_paid:
+        return False
+    eff_admin = bool(is_admin)
+    if not eff_admin and user_id is not None:
+        try:
+            eff_admin = bool(settings.is_admin(int(user_id)))
+        except Exception:
+            eff_admin = False
+    if mode == "admin":
+        return eff_admin
+    if mode == "canary" and not eff_admin:
+        try:
+            uid = int(user_id) if user_id is not None else None
+        except (TypeError, ValueError):
+            uid = None
+        return uid is not None and uid in canary_user_ids()
+    return True
 
 
 def recap_session_batch_covers_user(
@@ -698,11 +746,18 @@ def warm_gpu_workers_async(
     is_paid: bool = True,
     is_admin: bool = False,
     user_id: int | None = None,
+    reference_wav: Path | str | None = None,
+    warm_hold_ms: int | None = None,
+    work_dir: Path | str | None = None,
 ) -> None:
     """Best-effort non-blocking ``op='warm'`` wake during Whisper/planning.
 
     Only runs when both full-GPU mode and session batching cover the caller.
-    Never blocks, never raises, and never trips the GPU circuit breaker.
+    When ``reference_wav`` is supplied, encodes the voice reference and holds
+    briefly (``warm_hold_ms`` ~400 ms) across concurrent warm requests so
+    distinct RunPod workers compile CUDA kernels AND populate ``_PROMPT_CACHE_LRU``
+    for the job's real voice. Never blocks, never raises, and never trips the
+    GPU circuit breaker.
     """
     if not is_paid:
         return
@@ -720,15 +775,48 @@ def warm_gpu_workers_async(
             client = make_client()
             if client is None:
                 return
+            inp_payload: dict[str, Any] = {"op": "warm"}
+            if reference_wav is not None:
+                try:
+                    ref_p = Path(reference_wav)
+                    if ref_p.is_file():
+                        wdir = Path(work_dir) if work_dir is not None else ref_p.parent
+                        inp_payload["reference"] = encode_reference_payload(ref_p, wdir)
+                        eff_hold = 400 if warm_hold_ms is None else max(0, min(2000, int(warm_hold_ms)))
+                        inp_payload["warm_hold_ms"] = eff_hold
+                except Exception:
+                    pass
+            elif warm_hold_ms is not None:
+                try:
+                    inp_payload["warm_hold_ms"] = max(0, min(2000, int(warm_hold_ms)))
+                except (TypeError, ValueError):
+                    pass
             body = {
-                "input": {"op": "warm"},
+                "input": inp_payload,
                 "policy": {"ttl": 120_000, "executionTimeout": 30_000},
             }
-            for _ in range(n_workers):
-                try:
-                    client.http.post(f"{client._base}/run", json=body, headers=client._headers(), timeout=5.0)
-                except Exception:
-                    break
+            if n_workers > 1 and ("reference" in inp_payload or "warm_hold_ms" in inp_payload):
+                from concurrent.futures import ThreadPoolExecutor
+
+                def _post_one() -> None:
+                    try:
+                        client.http.post(f"{client._base}/run", json=body, headers=client._headers(), timeout=5.0)
+                    except Exception:
+                        pass
+
+                with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="gpu-warm-post") as pool:
+                    futs = [pool.submit(_post_one) for _ in range(n_workers)]
+                    for fut in futs:
+                        try:
+                            fut.result(timeout=6.0)
+                        except Exception:
+                            pass
+            else:
+                for _ in range(n_workers):
+                    try:
+                        client.http.post(f"{client._base}/run", json=body, headers=client._headers(), timeout=5.0)
+                    except Exception:
+                        break
         except Exception:
             pass
         finally:
@@ -1949,6 +2037,18 @@ class RunPodClient:
         output = data.get("output")
         if isinstance(output, Mapping) and output.get("error"):
             exc = _classify_handler_error(str(output.get("error")), bool(output.get("refresh_worker")))
+            if isinstance(exc, GpuJobError):
+                try:
+                    exc.gpu_seconds_used = max(0.0, float(output.get("gpu_seconds_used") or 0.0))
+                except (TypeError, ValueError):
+                    exc.gpu_seconds_used = 0.0
+                try:
+                    exc.cold_start_s = max(0.0, float(output.get("cold_start_s") or 0.0))
+                except (TypeError, ValueError):
+                    exc.cold_start_s = 0.0
+                exc.execution_s = _ms_to_s(data.get("executionTime"))
+                exc.delay_s = _ms_to_s(data.get("delayTime"))
+                exc.worker_id = str(output.get("worker_id") or "")
             raise exc from None
         if not isinstance(output, Mapping):
             raise GpuJobError("malformed_response", "completed without output dict")

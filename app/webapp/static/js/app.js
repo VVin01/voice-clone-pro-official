@@ -4039,7 +4039,15 @@ async function loadUserProfile() {
             try { moveSpeedPills(); } catch (e) {}
             try { moveSegPills(); } catch (e) {}
             if (adminTab) adminTab.classList.remove("hidden");
-            ensureAdminConsoleScript();
+            const admAlreadyActive = !!(adminTab && adminTab.classList.contains("active"));
+            if (admAlreadyActive && document.body) {
+                document.body.classList.add("monolith-admin-mode");
+            }
+            ensureAdminConsoleScript().then((ok) => {
+                if (ok && admAlreadyActive && typeof window.onAdminTabEntered === "function") {
+                    window.onAdminTabEntered();
+                }
+            });
         } else {
             if (monolithAdmBtn) monolithAdmBtn.classList.add("hidden");
             if (document.body) document.body.classList.remove("monolith-admin-mode");

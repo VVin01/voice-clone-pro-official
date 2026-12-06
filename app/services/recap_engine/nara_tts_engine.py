@@ -38,7 +38,11 @@ import numpy as np
 
 from app.config import settings
 from app.services.audio import concat_wav_files
-from app.services.key_rotation import botsetting_sync_read, botsetting_sync_write
+from app.services.key_rotation import (
+    botsetting_sync_mutate,
+    botsetting_sync_read,
+    botsetting_sync_write,
+)
 from app.services.speed import DEFAULT_SPEED, resolve_speed, resolve_speed_rate, resolve_speed_tempo
 from app.services.tts_service import _is_tts_combining_mark
 from app.services.voice_chunking import BURMESE_SYLLABLE_BREAK
@@ -103,6 +107,7 @@ NARA_MAX_MIXED_CHARS: int = 125
 NARA_MIN_LATIN_DIGIT_RATIO: float = 0.25
 
 # Grammar pauses bridged over -58 dBFS speech-shaped comfort noise.
+NARA_PAUSE_MICRO_SEC: float = 0.06
 NARA_PAUSE_CLAUSE_SEC: float = 0.15
 NARA_PAUSE_SENTENCE_SEC: float = 0.30
 NARA_PAUSE_PARAGRAPH_SEC: float = 0.45
@@ -111,6 +116,7 @@ NARA_PAUSE_PARAGRAPH_SEC: float = 0.45
 NARA_STATE_STORE_KEY: str = "aj_nara:state"
 BREAKER_FAILURE_THRESHOLD: int = 3
 BREAKER_COOLDOWN_S: float = 45.0
+HALF_OPEN_PROBE_TTL_S: float = 60.0
 HEALTH_CACHE_TTL_S: float = 5.0
 REQUEST_RETRY_BACKOFF_S: float = 1.5
 NARA_RECAP_WORKERS: int = 2  # matches bounded sidecar 1-2 worker capacity
@@ -158,12 +164,30 @@ def _yangon_day_str(ts: float | None = None) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
+def _empty_by_voice_map() -> dict[str, dict[str, int]]:
+    return {v: {"requests": 0, "failures": 0} for v in NARA_CANONICAL_VOICES}
+
+
+def _normalize_by_voice_map(raw: Any) -> dict[str, dict[str, int]]:
+    out = _empty_by_voice_map()
+    if isinstance(raw, dict):
+        for k, val in raw.items():
+            canon = NARA_SLUG_TO_CANONICAL.get(str(k or "").strip().lower())
+            if canon and isinstance(val, dict):
+                out[canon] = {
+                    "requests": int(val.get("requests") or 0),
+                    "failures": int(val.get("failures") or 0),
+                }
+    return out
+
+
 def _default_state(day: str | None = None) -> dict[str, Any]:
     return {
         "day": day or _yangon_day_str(),
         "consecutive_failures": 0,
         "breaker_open_until": 0.0,
         "half_open_probe_in_flight": False,
+        "half_open_probe_started_at": 0.0,
         "last_error": "",
         "health": {
             "reachable": False,
@@ -177,11 +201,26 @@ def _default_state(day: str | None = None) -> dict[str, Any]:
         "jobs_recap_today": 0,
         "audio_seconds_today": 0.0,
         "latencies_ms": [],
+        "queue_waits_ms": [],
         "rtf_sum": 0.0,
         "rtf_count": 0,
         "failures_today": 0,
         "edge_fallbacks_today": 0,
+        "phoneme_splits_today": 0,
+        "by_voice_today": _empty_by_voice_map(),
     }
+
+
+def _clear_stale_half_open_probe_in_place(st: dict[str, Any], now: float | None = None) -> bool:
+    if not st.get("half_open_probe_in_flight"):
+        return False
+    cur_t = now if now is not None else time.time()
+    started_at = float(st.get("half_open_probe_started_at") or 0.0)
+    if started_at <= 0.0 or (cur_t - started_at) > HALF_OPEN_PROBE_TTL_S:
+        st["half_open_probe_in_flight"] = False
+        st["half_open_probe_started_at"] = 0.0
+        return True
+    return False
 
 
 def _roll_day_if_needed(st: dict[str, Any], now: float | None = None) -> dict[str, Any]:
@@ -193,14 +232,42 @@ def _roll_day_if_needed(st: dict[str, Any], now: float | None = None) -> dict[st
         st["jobs_recap_today"] = 0
         st["audio_seconds_today"] = 0.0
         st["latencies_ms"] = []
+        st["queue_waits_ms"] = []
         st["rtf_sum"] = 0.0
         st["rtf_count"] = 0
         st["failures_today"] = 0
         st["edge_fallbacks_today"] = 0
+        st["phoneme_splits_today"] = 0
+        st["by_voice_today"] = _empty_by_voice_map()
+    else:
+        st["by_voice_today"] = _normalize_by_voice_map(st.get("by_voice_today"))
+        if not isinstance(st.get("queue_waits_ms"), list):
+            st["queue_waits_ms"] = []
+        st["phoneme_splits_today"] = int(st.get("phoneme_splits_today") or 0)
     return st
 
 
-def load_nara_state(*, force: bool = False) -> dict[str, Any]:
+def _hydrate_state_dict(raw: str | None, fallback_mem: dict[str, Any] | None = None) -> dict[str, Any]:
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                base = _default_state(parsed.get("day"))
+                base.update(parsed)
+                base["by_voice_today"] = _normalize_by_voice_map(base.get("by_voice_today"))
+                return base
+        except Exception:
+            pass
+    if fallback_mem:
+        cp = json.loads(json.dumps(fallback_mem))
+        cp["by_voice_today"] = _normalize_by_voice_map(cp.get("by_voice_today"))
+        return cp
+    return _default_state()
+
+
+def load_nara_state(*, force: bool = False, now: float | None = None) -> dict[str, Any]:
+    stale_cleared = False
+    payload_to_persist: str | None = None
     with _STATE_LOCK:
         if force or not _MEM_STATE:
             try:
@@ -208,24 +275,31 @@ def load_nara_state(*, force: bool = False) -> dict[str, Any]:
             except Exception:
                 raw = None
             if raw:
-                try:
-                    parsed = json.loads(raw)
-                    if isinstance(parsed, dict):
-                        base = _default_state(parsed.get("day"))
-                        base.update(parsed)
-                        _MEM_STATE.clear()
-                        _MEM_STATE.update(base)
-                except Exception:
-                    pass
-            if not _MEM_STATE:
+                hydrated = _hydrate_state_dict(raw, None)
+                _MEM_STATE.clear()
+                _MEM_STATE.update(hydrated)
+            elif not _MEM_STATE:
                 _MEM_STATE.update(_default_state())
-        _roll_day_if_needed(_MEM_STATE)
-        return json.loads(json.dumps(_MEM_STATE))
+        _roll_day_if_needed(_MEM_STATE, now=now)
+        if _clear_stale_half_open_probe_in_place(_MEM_STATE, now=now):
+            stale_cleared = True
+            payload_to_persist = json.dumps(_MEM_STATE, separators=(",", ":"), ensure_ascii=False)
+        snap = json.loads(json.dumps(_MEM_STATE))
+    if stale_cleared and payload_to_persist is not None:
+        try:
+            botsetting_sync_write(NARA_STATE_STORE_KEY, payload_to_persist)
+        except Exception:
+            logger.debug("Nara stale probe persist skipped", exc_info=True)
+    return snap
 
 
 def save_nara_state(st: dict[str, Any]) -> None:
     with _STATE_LOCK:
         _roll_day_if_needed(st)
+        if st.get("half_open_probe_in_flight") and not st.get("half_open_probe_started_at"):
+            st["half_open_probe_started_at"] = time.time()
+        elif not st.get("half_open_probe_in_flight"):
+            st["half_open_probe_started_at"] = 0.0
         _MEM_STATE.clear()
         _MEM_STATE.update(st)
         payload = json.dumps(st, separators=(",", ":"), ensure_ascii=False)
@@ -233,6 +307,43 @@ def save_nara_state(st: dict[str, Any]) -> None:
         botsetting_sync_write(NARA_STATE_STORE_KEY, payload)
     except Exception:
         logger.debug("Nara state DB persist skipped (in-memory mirror updated)", exc_info=True)
+
+
+def _mutate_nara_state(
+    mutator_fn: Callable[[dict[str, Any]], None],
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Atomically read-modify-write `aj_nara:state` across threads and OS processes (E5-1)."""
+    result_holder: dict[str, Any] = {}
+
+    def _apply(cur_raw: str | None) -> str:
+        st = _hydrate_state_dict(cur_raw, _MEM_STATE if _MEM_STATE else None)
+        _roll_day_if_needed(st, now=now)
+        _clear_stale_half_open_probe_in_place(st, now=now)
+        mutator_fn(st)
+        if st.get("half_open_probe_in_flight") and not st.get("half_open_probe_started_at"):
+            st["half_open_probe_started_at"] = now if now is not None else time.time()
+        elif not st.get("half_open_probe_in_flight"):
+            st["half_open_probe_started_at"] = 0.0
+        _MEM_STATE.clear()
+        _MEM_STATE.update(st)
+        result_holder["state"] = json.loads(json.dumps(st))
+        return json.dumps(st, separators=(",", ":"), ensure_ascii=False)
+
+    with _STATE_LOCK:
+        try:
+            botsetting_sync_mutate(
+                NARA_STATE_STORE_KEY,
+                _apply,
+                read_fn=botsetting_sync_read,
+                write_fn=botsetting_sync_write,
+            )
+        except Exception:
+            logger.debug("Nara state atomic mutate fallback to in-memory mirror", exc_info=True)
+            if "state" not in result_holder:
+                _apply(None)
+    return result_holder.get("state") or load_nara_state(now=now)
 
 
 def reset_nara_state_for_tests() -> None:
@@ -366,24 +477,68 @@ def is_nara_curated_voice(voice_id: Optional[str]) -> bool:
 
 def is_nara_breaker_open(*, now: float | None = None) -> bool:
     cur_t = now if now is not None else time.time()
-    st = load_nara_state()
+    st = load_nara_state(force=True, now=cur_t)
     return float(st.get("breaker_open_until") or 0.0) > cur_t
 
 
-def _record_breaker_success(*, latency_ms: float, audio_duration_s: float) -> None:
-    now = time.time()
-    with _STATE_LOCK:
-        st = load_nara_state()
+def _record_breaker_probe_reachable(*, now: float | None = None) -> None:
+    """Record that a half-open probe proved the sidecar is reachable (e.g. HTTP 422)."""
+    cur_t = now if now is not None else time.time()
+
+    def _mut(st: dict[str, Any]) -> None:
         st["consecutive_failures"] = 0
         st["breaker_open_until"] = 0.0
         st["half_open_probe_in_flight"] = False
+        st["half_open_probe_started_at"] = 0.0
+        h = dict(st.get("health") or {})
+        h["reachable"] = True
+        h["status"] = "warm"
+        h["checked_at"] = cur_t
+        st["health"] = h
+
+    _mutate_nara_state(_mut, now=cur_t)
+
+
+def _record_phoneme_split() -> None:
+    def _mut(st: dict[str, Any]) -> None:
+        st["phoneme_splits_today"] = int(st.get("phoneme_splits_today") or 0) + 1
+
+    _mutate_nara_state(_mut)
+
+
+def _record_breaker_success(
+    *,
+    latency_ms: float,
+    audio_duration_s: float,
+    voice: str | None = None,
+    synth_ms: float | None = None,
+) -> None:
+    now = time.time()
+    canon = NARA_SLUG_TO_CANONICAL.get(str(voice or "").strip().lower())
+
+    def _mut(st: dict[str, Any]) -> None:
+        st["consecutive_failures"] = 0
+        st["breaker_open_until"] = 0.0
+        st["half_open_probe_in_flight"] = False
+        st["half_open_probe_started_at"] = 0.0
         st["requests_today"] = int(st.get("requests_today") or 0) + 1
         st["audio_seconds_today"] = round(float(st.get("audio_seconds_today") or 0.0) + max(0.0, audio_duration_s), 3)
+        if canon:
+            by_v = _normalize_by_voice_map(st.get("by_voice_today"))
+            by_v[canon]["requests"] = int(by_v[canon].get("requests") or 0) + 1
+            st["by_voice_today"] = by_v
         lats = list(st.get("latencies_ms") or [])
         lats.append(round(float(latency_ms), 1))
         if len(lats) > 200:
             lats = lats[-200:]
         st["latencies_ms"] = lats
+        if synth_ms is not None and synth_ms >= 0.0:
+            q_wait = round(max(0.0, float(latency_ms) - float(synth_ms)), 1)
+            q_waits = list(st.get("queue_waits_ms") or [])
+            q_waits.append(q_wait)
+            if len(q_waits) > 200:
+                q_waits = q_waits[-200:]
+            st["queue_waits_ms"] = q_waits
         if audio_duration_s > 0.01:
             rtf = (latency_ms / 1000.0) / audio_duration_s
             st["rtf_sum"] = round(float(st.get("rtf_sum") or 0.0) + rtf, 4)
@@ -393,49 +548,57 @@ def _record_breaker_success(*, latency_ms: float, audio_duration_s: float) -> No
         h["status"] = "warm"
         h["checked_at"] = now
         st["health"] = h
-        save_nara_state(st)
+
+    _mutate_nara_state(_mut, now=now)
 
 
-def _record_breaker_failure(reason: str) -> bool:
+def _record_breaker_failure(reason: str, *, voice: str | None = None) -> bool:
     """Increment consecutive transport/5xx failure streak; returns True if breaker opened."""
     now = time.time()
-    with _STATE_LOCK:
-        st = load_nara_state()
+    canon = NARA_SLUG_TO_CANONICAL.get(str(voice or "").strip().lower())
+    opened_holder = [False]
+
+    def _mut(st: dict[str, Any]) -> None:
         streak = int(st.get("consecutive_failures") or 0) + 1
         st["consecutive_failures"] = streak
         st["failures_today"] = int(st.get("failures_today") or 0) + 1
+        if canon:
+            by_v = _normalize_by_voice_map(st.get("by_voice_today"))
+            by_v[canon]["failures"] = int(by_v[canon].get("failures") or 0) + 1
+            st["by_voice_today"] = by_v
         st["last_error"] = str(reason or "")[:240]
         st["half_open_probe_in_flight"] = False
-        opened = False
+        st["half_open_probe_started_at"] = 0.0
         if streak >= BREAKER_FAILURE_THRESHOLD:
             st["breaker_open_until"] = now + BREAKER_COOLDOWN_S
-            opened = True
+            opened_holder[0] = True
         h = dict(st.get("health") or {})
         h["reachable"] = False
         h["status"] = "down"
         h["checked_at"] = now
         st["health"] = h
-        save_nara_state(st)
-    return opened
+
+    _mutate_nara_state(_mut, now=now)
+    return opened_holder[0]
 
 
 def record_nara_job_outcome(*, kind: str, fell_back: bool = False) -> None:
-    with _STATE_LOCK:
-        st = load_nara_state()
+    def _mut(st: dict[str, Any]) -> None:
         if kind == "recap":
             st["jobs_recap_today"] = int(st.get("jobs_recap_today") or 0) + 1
         else:
             st["jobs_standalone_today"] = int(st.get("jobs_standalone_today") or 0) + 1
         if fell_back:
             st["edge_fallbacks_today"] = int(st.get("edge_fallbacks_today") or 0) + 1
-        save_nara_state(st)
+
+    _mutate_nara_state(_mut)
 
 
 def record_nara_edge_fallback() -> None:
-    with _STATE_LOCK:
-        st = load_nara_state()
+    def _mut(st: dict[str, Any]) -> None:
         st["edge_fallbacks_today"] = int(st.get("edge_fallbacks_today") or 0) + 1
-        save_nara_state(st)
+
+    _mutate_nara_state(_mut)
 
 
 def _percentile(sorted_vals: list[float], pct: float) -> float | None:
@@ -453,10 +616,12 @@ def _percentile(sorted_vals: list[float], pct: float) -> float | None:
 
 def get_nara_telemetry_snapshot(*, now: float | None = None) -> dict[str, Any]:
     cur_t = now if now is not None else time.time()
-    st = load_nara_state()
+    st = load_nara_state(force=True, now=cur_t)
     base_url = get_nara_base_url()
     health = dict(st.get("health") or {})
     lats = sorted(float(x) for x in (st.get("latencies_ms") or []) if isinstance(x, (int, float)))
+    q_waits = sorted(float(x) for x in (st.get("queue_waits_ms") or []) if isinstance(x, (int, float)))
+    by_voice = _normalize_by_voice_map(st.get("by_voice_today"))
     rtf_cnt = int(st.get("rtf_count") or 0)
     avg_rtf = round(float(st.get("rtf_sum") or 0.0) / rtf_cnt, 3) if rtf_cnt > 0 else None
     breaker_until = float(st.get("breaker_open_until") or 0.0)
@@ -489,9 +654,12 @@ def get_nara_telemetry_snapshot(*, now: float | None = None) -> dict[str, Any]:
             "audio_seconds": round(float(st.get("audio_seconds_today") or 0.0), 1),
             "warm_latency_p50_ms": _percentile(lats, 0.50),
             "warm_latency_p95_ms": _percentile(lats, 0.95),
+            "queue_wait_ms_p95": _percentile(q_waits, 0.95),
             "avg_rtf": avg_rtf,
             "failures": int(st.get("failures_today") or 0),
             "edge_fallbacks": int(st.get("edge_fallbacks_today") or 0),
+            "phoneme_splits_today": int(st.get("phoneme_splits_today") or 0),
+            "by_voice": by_voice,
         },
     }
 
@@ -617,40 +785,46 @@ def _adjust_cut_off_combining_mark(text: str, cut: int) -> int:
     return max(1, min(n, cur))
 
 
-def _choose_split_index(text: str, max_chars: int) -> int:
-    """Pick the best linguistic boundary <= max_chars without orphan combining marks."""
+def _choose_split_index_with_pause(text: str, max_chars: int) -> tuple[int, float]:
+    """Pick the best linguistic boundary <= max_chars with grammar-appropriate seam pause (E1-1)."""
     n = len(text)
     if n <= max_chars:
-        return n
+        return n, 0.0
     min_floor = max(16, max_chars // 3)
     window = text[: max_chars + 1]
 
-    # 1. Burmese minor stop (၊)
+    # 1. Burmese minor stop (၊) -> clause pause (0.15 s)
     cut = window.rfind("၊")
     if cut >= min_floor:
-        return _adjust_cut_off_combining_mark(text, cut + 1)
+        return _adjust_cut_off_combining_mark(text, cut + 1), NARA_PAUSE_CLAUSE_SEC
 
-    # 2. English clause separators (, ; :)
+    # 2. English clause separators (, ; :) -> clause pause (0.15 s)
     best_punc = max(window.rfind(","), window.rfind(";"), window.rfind(":"))
     if best_punc >= min_floor:
-        return _adjust_cut_off_combining_mark(text, best_punc + 1)
+        return _adjust_cut_off_combining_mark(text, best_punc + 1), NARA_PAUSE_CLAUSE_SEC
 
-    # 3. Whitespace
+    # 3. Whitespace -> micro-bridge (0.06 s)
     best_ws = window.rfind(" ")
     if best_ws >= min_floor:
-        return _adjust_cut_off_combining_mark(text, best_ws + 1)
+        return _adjust_cut_off_combining_mark(text, best_ws + 1), NARA_PAUSE_MICRO_SEC
 
-    # 4. Burmese syllable boundary
+    # 4. Burmese syllable boundary -> micro-bridge (0.06 s)
     syll_cuts = [m.start() for m in BURMESE_SYLLABLE_BREAK.finditer(text, 0, max_chars + 1) if m.start() >= min_floor]
     if syll_cuts:
-        return _adjust_cut_off_combining_mark(text, syll_cuts[-1])
+        return _adjust_cut_off_combining_mark(text, syll_cuts[-1]), NARA_PAUSE_MICRO_SEC
 
-    # Any syllable boundary before max_chars
+    # Any syllable boundary before max_chars -> micro-bridge (0.06 s)
     any_syll = [m.start() for m in BURMESE_SYLLABLE_BREAK.finditer(text, 1, max_chars + 1)]
     if any_syll:
-        return _adjust_cut_off_combining_mark(text, any_syll[-1])
+        return _adjust_cut_off_combining_mark(text, any_syll[-1]), NARA_PAUSE_MICRO_SEC
 
-    return _adjust_cut_off_combining_mark(text, max_chars)
+    return _adjust_cut_off_combining_mark(text, max_chars), NARA_PAUSE_MICRO_SEC
+
+
+def _choose_split_index(text: str, max_chars: int) -> int:
+    """Pick the best linguistic boundary <= max_chars without orphan combining marks."""
+    cut, _pause = _choose_split_index_with_pause(text, max_chars)
+    return cut
 
 
 def _split_long_unit(text: str, *, pause_after_end: float) -> list[NaraChunk]:
@@ -661,17 +835,18 @@ def _split_long_unit(text: str, *, pause_after_end: float) -> list[NaraChunk]:
         if len(rem) <= budget:
             out.append(NaraChunk(text=rem, pause_after_sec=pause_after_end))
             break
-        cut = _choose_split_index(rem, budget)
+        cut, split_pause = _choose_split_index_with_pause(rem, budget)
         left = rem[:cut].strip()
         right = rem[cut:].strip()
         if not left:
             cut = _adjust_cut_off_combining_mark(rem, min(len(rem), budget))
+            split_pause = NARA_PAUSE_MICRO_SEC
             left = rem[:cut].strip()
             right = rem[cut:].strip()
         if not right:
             out.append(NaraChunk(text=left, pause_after_sec=pause_after_end))
             break
-        out.append(NaraChunk(text=left, pause_after_sec=NARA_PAUSE_CLAUSE_SEC))
+        out.append(NaraChunk(text=left, pause_after_sec=split_pause))
         rem = right
     return out
 
@@ -757,11 +932,16 @@ def plan_nara_chunks(text: str, *, for_recap: bool = False) -> list[NaraChunk]:
 
 # ── Edge-trim helper & FFmpeg mastering ─────────────────────────────────────
 
-def _trim_raw_chunk_edge_silence_in_place(wav_path: Path, threshold_db: float = -52.0) -> None:
-    """Trim dead digital-zero / leading & trailing silence down to 20ms edges.
+def _trim_raw_chunk_edge_silence_in_place(
+    wav_path: Path,
+    threshold_db: float = -56.0,
+    guard_pad_s: float = 0.015,
+) -> None:
+    """Trim dead digital-zero / leading & trailing silence down to 15ms guard edges (E1-1).
 
-    Keeps natural room onset while guaranteeing raw sidecar padding does not
-    leave digital-zero frames ahead of ``concat_wav_files``'s 35ms comfort fade.
+    Relaxed -56 dB threshold + 15ms guard pad protects soft Burmese aspirates/fricatives
+    while guaranteeing raw sidecar padding does not leave digital-zero frames ahead of
+    ``concat_wav_files``'s 35ms comfort fade.
     """
     with wave.open(str(wav_path), "rb") as reader:
         params = reader.getparams()
@@ -779,7 +959,7 @@ def _trim_raw_chunk_edge_silence_in_place(wav_path: Path, threshold_db: float = 
     loud = np.nonzero(rms > 10.0 ** (threshold_db / 20.0))[0]
     if not loud.size:
         return
-    pad = int(round(rate * 0.020))
+    pad = int(round(rate * max(0.0, float(guard_pad_s))))
     start = max(0, int(loud[0]) * win - pad)
     end = min(samples.size, int(loud[-1] + 1) * win + pad)
     if end - start < int(rate * 0.06):
@@ -866,6 +1046,7 @@ class NaraTTSEngine:
         timeout_s: float | None = None,
         http_post: Callable[[str, dict[str, Any], float], Any] | None = None,
         http_get: Callable[[str, float], Any] | None = None,
+        normalize_numbers: bool = True,
     ) -> None:
         self.ffmpeg = ffmpeg or _find_ffmpeg("")
         self.work_dir = Path(work_dir)
@@ -877,6 +1058,7 @@ class NaraTTSEngine:
         self.timeout_s = float(timeout_s) if timeout_s is not None else get_nara_timeout_s()
         self._http_post = http_post
         self._http_get = http_get
+        self.normalize_numbers = bool(normalize_numbers)
         self._synth_lock = threading.Lock()
         self.VOICE_DATABASE: dict[str, dict[str, Any]] = {}
 
@@ -925,90 +1107,137 @@ class NaraTTSEngine:
                 _MEM_CLIENT_TIMEOUT_S = timeout_s
             return _MEM_CLIENT
 
-    def _call_sidecar_synthesize(self, canonical_voice: str, text: str) -> bytes:
-        # Circuit breaker check with single half-open recovery slot.
+    def _call_sidecar_synthesize(
+        self,
+        canonical_voice: str,
+        text: str,
+        *,
+        normalize_numbers: bool = True,
+    ) -> bytes:
+        # Circuit breaker check with single half-open recovery slot + 60s staleness TTL (C2-1).
         now = time.time()
         half_open = False
-        with _STATE_LOCK:
-            st = load_nara_state()
+        probe_claim_err: NaraTTSUnavailableError | None = None
+
+        def _claim_slot(st: dict[str, Any]) -> None:
+            nonlocal half_open, probe_claim_err
             until = float(st.get("breaker_open_until") or 0.0)
             if until > now:
-                raise NaraTTSUnavailableError(
+                probe_claim_err = NaraTTSUnavailableError(
                     f"Local CPU voice breaker is open until {int(until)}"
                 )
+                return
             if until > 0.0 and not st.get("half_open_probe_in_flight"):
                 st["half_open_probe_in_flight"] = True
-                save_nara_state(st)
+                st["half_open_probe_started_at"] = now
                 half_open = True
             elif until > 0.0 and st.get("half_open_probe_in_flight"):
-                raise NaraTTSUnavailableError("Local CPU voice recovery probe already in progress")
-
-        url = f"{self.base_url}/synthesize"
-        if not self.base_url and self._http_post is None:
-            raise NaraTTSUnavailableError("NARA_TTS_URL is not configured")
-
-        payload = {"voice": canonical_voice, "text": text, "normalize_numbers": True}
-        last_exc: Exception | None = None
-        max_attempts = 1 if half_open else 2
-        for attempt in range(max_attempts):
-            t0 = time.perf_counter()
-            try:
-                if self._http_post is not None:
-                    resp = self._http_post(url, payload, self.timeout_s)
-                else:
-                    client = self._get_shared_client(self.timeout_s)
-                    resp = client.post(url, json=payload, timeout=self.timeout_s)
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                status = int(getattr(resp, "status_code", 500))
-
-                if status == 200:
-                    wav_bytes = bytes(getattr(resp, "content", b""))
-                    if len(wav_bytes) < 64 or wav_bytes[:4] != b"RIFF":
-                        raise NaraTTSUnavailableError("Sidecar returned invalid WAV payload")
-                    hdr = getattr(resp, "headers", {}) or {}
-                    try:
-                        dur_s = float(hdr.get("X-Nara-Duration-S") or 0.0)
-                    except (TypeError, ValueError):
-                        dur_s = 0.0
-                    if dur_s <= 0.0:
-                        dur_s = max(0.0, (len(wav_bytes) - 44) / float(NARA_RAW_SAMPLE_RATE * 2))
-                    _record_breaker_success(latency_ms=elapsed_ms, audio_duration_s=dur_s)
-                    return wav_bytes
-
-                err_data = {}
-                try:
-                    err_data = resp.json() if getattr(resp, "content", None) else {}
-                except Exception:
-                    err_data = {}
-                err_code = str(err_data.get("code") or "")
-                err_detail = str(err_data.get("detail") or f"HTTP {status}")
-
-                if status == 422 and err_code == "PHONEME_LIMIT_EXCEEDED":
-                    raise _NaraPhonemeLimitError(err_detail, tokens=int(err_data.get("tokens") or 0))
-                if 400 <= status < 500 and status != 429:
-                    # Deterministic input/client error: clear half-open flag without opening breaker.
-                    if half_open:
-                        with _STATE_LOCK:
-                            s_clr = load_nara_state()
-                            s_clr["half_open_probe_in_flight"] = False
-                            save_nara_state(s_clr)
-                    raise _NaraBadInputError(f"Sidecar input error ({status}): {err_detail}")
-
-                # 5xx or 429: transient server unavailability -> retry once then count toward breaker.
-                last_exc = NaraTTSUnavailableError(f"Sidecar HTTP {status}: {err_detail}")
-            except (_NaraPhonemeLimitError, _NaraBadInputError):
-                raise
-            except Exception as exc:
-                last_exc = exc if isinstance(exc, NaraTTSUnavailableError) else NaraTTSUnavailableError(
-                    f"Sidecar transport error: {type(exc).__name__}: {exc}"
+                probe_claim_err = NaraTTSUnavailableError(
+                    "Local CPU voice recovery probe already in progress"
                 )
 
-            if attempt + 1 < max_attempts:
-                time.sleep(REQUEST_RETRY_BACKOFF_S)
+        _mutate_nara_state(_claim_slot, now=now)
+        if probe_claim_err is not None:
+            raise probe_claim_err
 
-        assert last_exc is not None
-        _record_breaker_failure(str(last_exc))
-        raise last_exc
+        try:
+            url = f"{self.base_url}/synthesize"
+            if not self.base_url and self._http_post is None:
+                raise NaraTTSUnavailableError("NARA_TTS_URL is not configured")
+
+            payload = {
+                "voice": canonical_voice,
+                "text": text,
+                "normalize_numbers": bool(normalize_numbers),
+            }
+            last_exc: Exception | None = None
+            max_attempts = 1 if half_open else 2
+            for attempt in range(max_attempts):
+                t0 = time.perf_counter()
+                try:
+                    if self._http_post is not None:
+                        resp = self._http_post(url, payload, self.timeout_s)
+                    else:
+                        client = self._get_shared_client(self.timeout_s)
+                        resp = client.post(url, json=payload, timeout=self.timeout_s)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    status = int(getattr(resp, "status_code", 500))
+
+                    if status == 200:
+                        wav_bytes = bytes(getattr(resp, "content", b""))
+                        if len(wav_bytes) < 64 or wav_bytes[:4] != b"RIFF":
+                            raise NaraTTSUnavailableError("Sidecar returned invalid WAV payload")
+                        hdr = getattr(resp, "headers", {}) or {}
+                        try:
+                            dur_s = float(hdr.get("X-Nara-Duration-S") or 0.0)
+                        except (TypeError, ValueError):
+                            dur_s = 0.0
+                        if dur_s <= 0.0:
+                            dur_s = max(0.0, (len(wav_bytes) - 44) / float(NARA_RAW_SAMPLE_RATE * 2))
+                        synth_ms_val: float | None = None
+                        raw_synth_ms = hdr.get("X-Nara-Synth-Ms")
+                        if raw_synth_ms is not None:
+                            try:
+                                synth_ms_val = float(raw_synth_ms)
+                            except (TypeError, ValueError):
+                                synth_ms_val = None
+                        _record_breaker_success(
+                            latency_ms=elapsed_ms,
+                            audio_duration_s=dur_s,
+                            voice=canonical_voice,
+                            synth_ms=synth_ms_val,
+                        )
+                        return wav_bytes
+
+                    err_data = {}
+                    try:
+                        err_data = resp.json() if getattr(resp, "content", None) else {}
+                    except Exception:
+                        err_data = {}
+                    _detail_obj = err_data.get("detail") if isinstance(err_data, dict) else None
+                    err_code = str(
+                        (err_data.get("code") if isinstance(err_data, dict) else None)
+                        or (_detail_obj.get("code") if isinstance(_detail_obj, dict) else None)
+                        or ""
+                    )
+                    err_tokens = (
+                        (err_data.get("tokens") if isinstance(err_data, dict) else None)
+                        or (_detail_obj.get("tokens") if isinstance(_detail_obj, dict) else None)
+                        or 0
+                    )
+                    err_detail = str(_detail_obj or f"HTTP {status}")
+
+                    if status == 422 and err_code == "PHONEME_LIMIT_EXCEEDED":
+                        # C2-1: HTTP 422 proves the sidecar is alive! Close any open/half-open breaker
+                        # so recursive syllable halving can synthesize both halves immediately.
+                        if half_open:
+                            _record_breaker_probe_reachable()
+                        raise _NaraPhonemeLimitError(err_detail, tokens=int(err_tokens or 0))
+                    if 400 <= status < 500 and status != 429:
+                        raise _NaraBadInputError(f"Sidecar input error ({status}): {err_detail}")
+
+                    # 5xx or 429: transient server unavailability -> retry once then count toward breaker.
+                    last_exc = NaraTTSUnavailableError(f"Sidecar HTTP {status}: {err_detail}")
+                except (_NaraPhonemeLimitError, _NaraBadInputError):
+                    raise
+                except Exception as exc:
+                    last_exc = exc if isinstance(exc, NaraTTSUnavailableError) else NaraTTSUnavailableError(
+                        f"Sidecar transport error: {type(exc).__name__}: {exc}"
+                    )
+
+                if attempt + 1 < max_attempts:
+                    time.sleep(REQUEST_RETRY_BACKOFF_S)
+
+            assert last_exc is not None
+            _record_breaker_failure(str(last_exc), voice=canonical_voice)
+            raise last_exc
+        finally:
+            if half_open:
+                def _ensure_probe_cleared(st: dict[str, Any]) -> None:
+                    st["half_open_probe_in_flight"] = False
+                    st["half_open_probe_started_at"] = 0.0
+
+                _mutate_nara_state(_ensure_probe_cleared)
 
     def _synth_piece_recursive(
         self,
@@ -1018,16 +1247,40 @@ class NaraTTSEngine:
         temp_dir: Path,
         counter: list[int],
         parts: list[tuple[Path, float]],
+        *,
+        normalize_numbers: bool = True,
     ) -> None:
         try:
-            wav_bytes = self._call_sidecar_synthesize(canonical_voice, text)
+            wav_bytes = self._call_sidecar_synthesize(
+                canonical_voice,
+                text,
+                normalize_numbers=normalize_numbers,
+            )
         except _NaraPhonemeLimitError:
+            _record_phoneme_split()
             left, right = halve_chunk_at_syllable(text)
-            self._synth_piece_recursive(
-                canonical_voice, left, NARA_PAUSE_CLAUSE_SEC, temp_dir, counter, parts
+            left_pause = (
+                NARA_PAUSE_CLAUSE_SEC
+                if left.endswith(("၊", ",", ";", ":"))
+                else NARA_PAUSE_MICRO_SEC
             )
             self._synth_piece_recursive(
-                canonical_voice, right, pause_after_sec, temp_dir, counter, parts
+                canonical_voice,
+                left,
+                left_pause,
+                temp_dir,
+                counter,
+                parts,
+                normalize_numbers=normalize_numbers,
+            )
+            self._synth_piece_recursive(
+                canonical_voice,
+                right,
+                pause_after_sec,
+                temp_dir,
+                counter,
+                parts,
+                normalize_numbers=normalize_numbers,
             )
             return
 
@@ -1045,6 +1298,7 @@ class NaraTTSEngine:
         out_path: Path,
         for_recap: bool,
         skip_mastering: bool,
+        normalize_numbers: bool = True,
     ) -> Path:
         canon = self.canonical_voice(voice)
         chunks = plan_nara_chunks(text, for_recap=for_recap)
@@ -1058,7 +1312,13 @@ class NaraTTSEngine:
             counter = [0]
             for ch in chunks:
                 self._synth_piece_recursive(
-                    canon, ch.text, ch.pause_after_sec, temp_dir, counter, parts
+                    canon,
+                    ch.text,
+                    ch.pause_after_sec,
+                    temp_dir,
+                    counter,
+                    parts,
+                    normalize_numbers=normalize_numbers,
                 )
 
             if not parts:
@@ -1133,15 +1393,17 @@ class NaraTTSEngine:
         output_path: Path | None = None,
         skip_mastering: bool = False,
         for_recap: bool = False,
+        normalize_numbers: bool | None = None,
     ) -> Path:
         """Synthesize full passage synchronously into a cached 44.1 kHz mono pcm_s16le WAV."""
+        eff_norm_nums = self.normalize_numbers if normalize_numbers is None else bool(normalize_numbers)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         canon = self.canonical_voice(voice)
         if output_path is not None:
             dst = Path(output_path)
         else:
             key = hashlib.sha1(
-                f"{self.fingerprint(canon)}|recap={int(for_recap)}|skipm={int(skip_mastering)}|{text}".encode("utf-8")
+                f"{self.fingerprint(canon)}|recap={int(for_recap)}|skipm={int(skip_mastering)}|num={int(eff_norm_nums)}|{text}".encode("utf-8")
             ).hexdigest()[:16]
             dst = self.work_dir / f"nara_{key}.wav"
         if dst.is_file() and dst.stat().st_size > 1000:
@@ -1152,6 +1414,7 @@ class NaraTTSEngine:
             out_path=dst,
             for_recap=for_recap,
             skip_mastering=skip_mastering,
+            normalize_numbers=eff_norm_nums,
         )
 
     def synthesize_recap_segment(

@@ -242,17 +242,17 @@ def _get_narration_floor_mode() -> str:
         raw = getattr(_cfg_settings, "recap_narration_floor_mode", None)
     except Exception:
         raw = None
-    val = str(raw or os.getenv("RECAP_NARRATION_FLOOR_MODE", "full_only") or "full_only").strip().lower()
-    return val if val in _VALID_NARRATION_FLOOR_MODES else "full_only"
+    val = str(raw or os.getenv("RECAP_NARRATION_FLOOR_MODE", "degrade_stamped") or "degrade_stamped").strip().lower()
+    return val if val in _VALID_NARRATION_FLOOR_MODES else "degrade_stamped"
 
 
 def _get_stage_timeout_seconds(stage: str | None) -> int | None:
     if stage not in PLANNER_TELEMETRY_STAGES:
         return None
     attr_map = {
-        "translate": ("recap_translate_timeout_seconds", "RECAP_TRANSLATE_TIMEOUT_SECONDS", 45),
-        "audit": ("recap_audit_timeout_seconds", "RECAP_AUDIT_TIMEOUT_SECONDS", 35),
-        "compress": ("recap_audit_timeout_seconds", "RECAP_AUDIT_TIMEOUT_SECONDS", 35),
+        "translate": ("recap_translate_timeout_seconds", "RECAP_TRANSLATE_TIMEOUT_SECONDS", 28),
+        "audit": ("recap_audit_timeout_seconds", "RECAP_AUDIT_TIMEOUT_SECONDS", 22),
+        "compress": ("recap_audit_timeout_seconds", "RECAP_AUDIT_TIMEOUT_SECONDS", 22),
         "context": ("recap_context_timeout_seconds", "RECAP_CONTEXT_TIMEOUT_SECONDS", 25),
     }
     attr_name, env_name, default_val = attr_map[stage]
@@ -787,14 +787,34 @@ def _configure_gemini_key_pool(
     # and _gemini_json records each success against the model that
     # actually served, so the NEXT job's order reflects real usage
     # across the whole chain.
-    if _key_rotation is not None:
+    _healthy_count = len(key_pool)
+    _wi = max(0, int(worker_index or 0))
+    # D2-1: parallel batch workers (identified by the shared dead_model_keys set the
+    # worker factories pass) use a deterministic, cursor-free healthy-first order so
+    # worker k starts at healthy key (k % H) — N parallel workers always start on N
+    # distinct HEALTHY keys. Sequential logical calls keep the Batch DN/U path below.
+    _parallel_worker = dead_model_keys is not None
+    if _key_rotation is not None and _parallel_worker:
+        try:
+            _kh = _key_rotation.health_for("gemini")
+            _head_model = models[0] if models else ""
+            _healthy_items = [it for it in key_pool if not _kh.in_cooldown(it[1], _head_model)]
+            if _healthy_items:
+                _cooled_items = [it for it in key_pool if it not in _healthy_items]
+                key_pool = _healthy_items + _cooled_items
+                _healthy_count = len(_healthy_items)
+        except Exception:
+            pass
+    elif _key_rotation is not None:
         try:
             _pool_keys = [key for _label, key in key_pool]
-            _ordered = _key_rotation.health_for("gemini").order_for_model(
+            _ordered_healthy = _key_rotation.health_for("gemini").order_for_model(
                 _pool_keys, models[0] if models else ""
             )
-            _seen = set(_ordered)
-            _ordered = _ordered + [k for k in _pool_keys if k not in _seen]
+            if _ordered_healthy:
+                _healthy_count = len(_ordered_healthy)
+            _seen = set(_ordered_healthy)
+            _ordered = _ordered_healthy + [k for k in _pool_keys if k not in _seen]
             if _ordered != _pool_keys:
                 _rank = {key: idx for idx, key in enumerate(_ordered)}
                 key_pool = sorted(key_pool, key=lambda item: _rank[item[1]])
@@ -802,10 +822,10 @@ def _configure_gemini_key_pool(
             pass
 
     model_index = 0
-    _wi = max(0, int(worker_index or 0))
     _kp_n = len(key_pool)
-    _kp_cycle = max(1, _kp_n // max(1, math.gcd(_kp_n, 4)))
-    stride_offset = ((_wi * 4) + (_wi // _kp_cycle)) % _kp_n
+    _stride_denom = _healthy_count if (0 < _healthy_count < _kp_n) else _kp_n
+    _kp_cycle = max(1, _stride_denom // max(1, math.gcd(_stride_denom, 4)))
+    stride_offset = ((_wi * 4) + (_wi // _kp_cycle)) % _stride_denom
     key_index = stride_offset
     _dead_keys: set[tuple[str, str]] = dead_model_keys if dead_model_keys is not None else set()
     _dead_lock = dead_lock if dead_lock is not None else threading.Lock()
@@ -4477,6 +4497,7 @@ class RecapPlanBuilder:
         else:
             self.voice_speed = str(voice_speed or DEFAULT_SPEED).strip() or DEFAULT_SPEED
         self.max_video_slow = max(1.0, float(max_video_slow or DEFAULT_MAX_VIDEO_SLOW))
+        self.on_segments_ready: Callable[[list[dict[str, Any]], bool], None] | None = None
 
     def _duration_budget_key(self) -> str:
         return (
@@ -4509,7 +4530,17 @@ class RecapPlanBuilder:
             pass
         gc.collect()
 
-    def build(self, *, source: Path, job_dir: Path, source_title: str = "", reuse: bool = True) -> tuple[Path, dict[str, Any]]:
+    def build(
+        self,
+        *,
+        source: Path,
+        job_dir: Path,
+        source_title: str = "",
+        reuse: bool = True,
+        on_segments_ready: Callable[[list[dict[str, Any]], bool], None] | None = None,
+        **_extra_kw: Any,
+    ) -> tuple[Path, dict[str, Any]]:
+        eff_stream_cb = on_segments_ready if on_segments_ready is not None else self.on_segments_ready
         self._validate_runtime()
         source = source.resolve()
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -4634,15 +4665,17 @@ class RecapPlanBuilder:
             self.log(f"🌐 Multilingual Audio → Myanmar Recap | Speech Engine: {engine_label} | lang={whisper_language}")
             self.progress(0, 4, "Speech timestamp transcription")
             self.log(f"🎙️ [1/4] {engine_label} — video timestamp transcript...")
-            whisper = whisper_mod.WhisperTimestampService(
-                model_size=whisper_model,
-                backend=str(runtime_cfg.get("whisper_backend", os.getenv("WHISPER_BACKEND", "auto"))),
-                device=str(runtime_cfg.get("whisper_device", os.getenv("WHISPER_DEVICE", "cuda"))),
-                compute_type=str(runtime_cfg.get("whisper_compute_type", os.getenv("WHISPER_COMPUTE_TYPE", "float16"))),
-                language=whisper_lang_arg,
-                log=self.log,
-            )
-            whisper_media = _prepare_whisper_audio(self.ffmpeg, source, job_dir, duration, self.log)
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="recap-whisper-prep") as _prep_pool:
+                _prep_fut = _prep_pool.submit(_prepare_whisper_audio, self.ffmpeg, source, job_dir, duration, self.log)
+                whisper = whisper_mod.WhisperTimestampService(
+                    model_size=whisper_model,
+                    backend=str(runtime_cfg.get("whisper_backend", os.getenv("WHISPER_BACKEND", "auto"))),
+                    device=str(runtime_cfg.get("whisper_device", os.getenv("WHISPER_DEVICE", "cuda"))),
+                    compute_type=str(runtime_cfg.get("whisper_compute_type", os.getenv("WHISPER_COMPUTE_TYPE", "float16"))),
+                    language=whisper_lang_arg,
+                    log=self.log,
+                )
+                whisper_media = _prep_fut.result()
             transcript = whisper.transcribe(str(whisper_media), duration)
             transcript["source_title"] = source_title or source.stem
             transcript["backend"] = transcript.get("backend") or ("groq-whisper" if has_groq else "faster-whisper")
@@ -4827,6 +4860,46 @@ class RecapPlanBuilder:
 
             unit_index = {int(x["id"]): idx for idx, x in enumerate(units)}
 
+            def _emit_stream_prefix(rows: list[dict[str, Any]], *, is_final: bool = False) -> None:
+                if eff_stream_cb is None:
+                    return
+                if not is_final:
+                    # D1-1: never stream the last unit of a non-final batch (nor any unit of the
+                    # final batch before audit_script_ending_credit runs) so segment_basename
+                    # boundaries are 100% final and identical to make_translation_plan().
+                    if len(rows) >= len(units) or len(rows) <= 1:
+                        return
+                    safe_count = len(rows) - 1
+                    covered_prefix = assign_full_coverage_boundaries(rows, duration)[:safe_count]
+                    stream_segs: list[dict[str, Any]] = []
+                    for unit in covered_prefix:
+                        tr = _clean(unit.get("translation"))
+                        if not tr or (
+                            _has_speakable_content(unit.get("source_text"))
+                            and not _has_speakable_content(tr)
+                        ):
+                            return
+                        source_ids = [
+                            int(val)
+                            for val in (unit.get("source_transcript_ids") or [unit["source_transcript_id"]])
+                        ]
+                        stream_segs.append({
+                            "source_segment_ids": source_ids,
+                            "atomic_id": int(unit["id"]),
+                            "gemini_start": round(float(unit["speech_start"]), 3),
+                            "gemini_end": round(float(unit["speech_end"]), 3),
+                            "timestamp": unit["timestamp"],
+                            "video_start": round(float(unit["video_start"]), 3),
+                            "video_end": round(float(unit["video_end"]), 3),
+                            "source_text": unit["source_text"],
+                            "narration": tr,
+                            "translation": tr,
+                            "semantic_boundary": str(unit.get("semantic_boundary") or ""),
+                            "forced_boundary": bool(unit.get("forced_boundary", False)),
+                            "visual_reason": "V2-style local timestamp translation anchor",
+                        })
+                    eff_stream_cb(stream_segs, False)
+
             def _write_translations_checkpoint(rows: list[dict[str, Any]]) -> None:
                 _atomic_json(translations_file, {
                     "planner_mode": PLANNER_MODE,
@@ -4839,6 +4912,7 @@ class RecapPlanBuilder:
                     "items": list(rows),
                     "planner_models": _job_tel.to_dict() if _job_tel is not None else {},
                 })
+                _emit_stream_prefix(rows, is_final=False)
 
             _dead_model_keys: set[tuple[str, str]] = set()
             _dead_lock = threading.Lock()
@@ -4953,6 +5027,9 @@ class RecapPlanBuilder:
                         for r in repaired_map[bi0_r]:
                             translated_all[row_pos[int(r["id"])]] = r
                         _write_translations_checkpoint(translated_all)
+
+            if translated_all and eff_stream_cb is not None and pending:
+                _emit_stream_prefix(translated_all, is_final=False)
 
             if self.translate_workers > 1 and len(pending) > 1:
                 translated_all = translate_batches_in_parallel(
@@ -5138,6 +5215,8 @@ class RecapPlanBuilder:
             "atomic_units": len(translated_all),
             "planner_models": _planner_models_out,
         })
+        if eff_stream_cb is not None:
+            eff_stream_cb(list(plan["segments"]), True)
         if _job_tel is not None:
             _summary_line = _job_tel.format_summary_line(
                 job_dir_label=job_dir.name,

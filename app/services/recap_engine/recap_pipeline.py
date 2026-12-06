@@ -18,8 +18,9 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+from concurrent.futures import ThreadPoolExecutor
 from recap_planner import DEFAULT_MAX_VIDEO_SLOW, DEFAULT_SPEED, RecapPlanBuilder
-from core import EdgeSmartSync, probe_duration, probe_video_size, frame_layout, source_band_to_canvas_box, user_blur_box_to_canvas_box, extract_preview_with_overlays, detect_source_subtitle_bands, resolve_subtitle_font, subtitle_plate_box, reconcile_source_bands, subtitle_anchor_y, subtitle_anchor_x, ensure_plate_contains_anchor, _layout_content_box
+from core import EdgeSmartSync, StreamingNarrationSession, probe_duration, probe_video_size, frame_layout, source_band_to_canvas_box, user_blur_box_to_canvas_box, extract_preview_with_overlays, detect_source_subtitle_bands, resolve_subtitle_font, subtitle_plate_box, reconcile_source_bands, subtitle_anchor_y, subtitle_anchor_x, ensure_plate_contains_anchor, _layout_content_box
 # Batch DD: manual blur-box list conversion, protection levels and
 # the Strong post-process live in core beside their single-box /
 # zoom counterparts so render and preview share them.
@@ -382,6 +383,7 @@ def run_recap_pipeline(
     part_index: int = 1,
     total_parts: int = 1,
     prev_part_summary: str = "",
+    phase: str = "full",
 ) -> Dict[str, Any]:
     """
     Executes the full Recap English -> Myanmar workflow:
@@ -442,17 +444,74 @@ def run_recap_pipeline(
     gemini_env = Path(env_path) if env_path else root_dir / ".env"
 
     # Step 1: PLANNER (Whisper -> Gemini Context -> Translation -> Smart Sync Plan)
+    _is_plan_only_phase = str(phase or "full").strip().lower() in ("plan", "script", "script_review")
+    _stream_session: Optional[StreamingNarrationSession] = None
     if str(tts_engine or "").strip().lower() == "voxcpm" and bool(paid_tier) and voice_choice_mode is None:
         try:
             from app.services import gpu_runpod as _gpu_mod
+
+            _warm_ref: str | Path | None = (
+                voxcpm_ref_audio if (voxcpm_ref_audio and Path(voxcpm_ref_audio).is_file()) else None
+            )
+            if _warm_ref is None:
+                _v_str_w = str(voice or "").strip()
+                _preset_cand_w = _v_str_w[7:] if _v_str_w.startswith("voxcpm_") else _v_str_w
+                if _preset_cand_w and not _preset_cand_w.startswith("nara_"):
+                    try:
+                        from app.services.curated_voices import get_persona_reference
+
+                        _p_ref_w, _ = get_persona_reference(_preset_cand_w)
+                        if _p_ref_w and Path(_p_ref_w).is_file():
+                            _warm_ref = _p_ref_w
+                    except Exception:
+                        pass
 
             _gpu_mod.warm_gpu_workers_async(
                 is_paid=bool(paid_tier),
                 is_admin=bool(is_admin),
                 user_id=user_id,
+                reference_wav=_warm_ref,
+                work_dir=target_job_dir,
             )
+            if (
+                not _is_plan_only_phase
+                and _gpu_mod.recap_streaming_narration_covers_user(
+                    is_paid=bool(paid_tier), is_admin=bool(is_admin), user_id=user_id
+                )
+                and _gpu_mod.recap_full_gpu_mode_covers_user(
+                    is_paid=bool(paid_tier), is_admin=bool(is_admin), user_id=user_id
+                )
+                and _gpu_mod.recap_session_batch_covers_user(
+                    is_paid=bool(paid_tier), is_admin=bool(is_admin), user_id=user_id
+                )
+            ):
+                _stream_overlays: dict[str, Any] = {
+                    "tts_engine": str(tts_engine or "voxcpm"),
+                    "is_female": bool(is_female),
+                }
+                if voxcpm_control:
+                    _stream_overlays["voxcpm_control"] = str(voxcpm_control)
+                if voxcpm_ref_audio:
+                    _stream_overlays["voxcpm_ref_audio"] = str(voxcpm_ref_audio)
+                _stream_session = StreamingNarrationSession(
+                    job_dir=target_job_dir,
+                    source_path=source,
+                    voice=voice,
+                    edge_tts_rate=voice_speed,
+                    edge_tts_pitch="+0Hz",
+                    ffmpeg_path=ffmpeg_bin,
+                    ffprobe_path=ffprobe_bin,
+                    overlays=_stream_overlays,
+                    paid_tier=bool(paid_tier),
+                    job_id=job_id,
+                    user_id=user_id,
+                    is_admin=bool(is_admin),
+                    needed_gpu_s=needed_gpu_s,
+                    should_stop=stop_check,
+                    log=_log,
+                )
         except Exception:
-            pass
+            _stream_session = None
     has_groq = bool(os.getenv("GROQ_API_KEYS") or os.getenv("GROQ_API_KEY"))
     groq_label = "⚡ [1/4] Groq Cloud Whisper Turbo Transcription..." if has_groq else "🎙️ [1/4] Neural Whisper Audio Transcription..."
     _progress(1, 4, groq_label)
@@ -471,6 +530,37 @@ def run_recap_pipeline(
         voice_speed=voice_speed,
         max_video_slow=DEFAULT_MAX_VIDEO_SLOW,
     )
+    if _stream_session is not None:
+        planner.on_segments_ready = _stream_session.on_segments_ready
+
+    # D3-1: overlap probe_video_size + detect_source_subtitle_bands concurrently
+    # with planner.build()'s 16 kHz mono audio extraction (~4-8 s saved).
+    _max_short_side = 1080 if paid_tier else 720
+    _bg_band_logs: list[str] = []
+
+    def _probe_and_detect_bg() -> dict[str, Any]:
+        bg_res: dict[str, Any] = {
+            "size": None,
+            "size_err": None,
+            "raw_bands": None,
+            "det_err": None,
+            "ran_detect": False,
+        }
+        try:
+            bg_res["size"] = probe_video_size(ffprobe_bin, source)
+        except Exception as s_err:
+            bg_res["size_err"] = s_err
+        if blur_subtitles and not blur_box_explicit and blur_auto_detect:
+            bg_res["ran_detect"] = True
+            try:
+                if bg_res["size"] is None:
+                    bg_res["size"] = probe_video_size(ffprobe_bin, source)
+                bg_res["raw_bands"] = detect_source_subtitle_bands(
+                    ffmpeg_bin, ffprobe_bin, source, target_job_dir, log=_bg_band_logs.append
+                )
+            except Exception as d_err:
+                bg_res["det_err"] = d_err
+        return bg_res
 
     _part_kw = (
         {
@@ -481,34 +571,74 @@ def run_recap_pipeline(
         if int(total_parts or 1) > 1 or str(prev_part_summary or "").strip()
         else {}
     )
-    plan_path, plan = planner.build(
-        source=source,
-        job_dir=target_job_dir,
-        source_title=_clean_planner_source_title(source_title, source.stem),
-        reuse=True,
-        **_part_kw,
-    )
+    _planner_failed = False
+    _bg_media_res: dict[str, Any] = {}
+    _bg_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recap-band-probe")
+    _bg_fut = _bg_pool.submit(_probe_and_detect_bg)
+    try:
+        plan_path, plan = planner.build(
+            source=source,
+            job_dir=target_job_dir,
+            source_title=_clean_planner_source_title(source_title, source.stem),
+            reuse=True,
+            **_part_kw,
+        )
+    except BaseException:
+        _planner_failed = True
+        raise
+    finally:
+        try:
+            _bg_media_res = _bg_fut.result() if not _planner_failed else {}
+        except Exception:
+            _bg_media_res = {}
+        _bg_pool.shutdown(wait=True)
+        if _stream_session is not None:
+            _stream_session.finish(abort=_planner_failed)
 
     if stop_check():
         raise InterruptedError("Recap stopped after planning stage.")
+
+    if _is_plan_only_phase:
+        return {
+            "plan_path": str(plan_path),
+            "job_dir": str(target_job_dir),
+            "segments": len(plan.get("segments", [])),
+            "plan": plan,
+            "part_summary": plan.get("part_summary", ""),
+            "stage_timings": plan.get("stage_timings") or {},
+            "planner_models": plan.get("planner_models") or {},
+        }
 
     # Build production overlays (Blur boxes, Logo, Synced subtitles)
     overlays: dict[str, Any] = {}
     # R39: the render layout is computed once, up front — the subtitle
     # plate geometry (92% band, line-fitted height, letterbox rim
     # anchor) and the source-band conversion below both need it.
-    _max_short_side = 1080 if paid_tier else 720
     _layout = None
-    try:
-        _src_w0, _src_h0 = probe_video_size(ffprobe_bin, source)
-        _layout = frame_layout(
-            output_ratio, frame_fill, _src_w0, _src_h0,
-            crop_top=crop_top, crop_bottom=crop_bottom,
-            crop_left=crop_left, crop_right=crop_right,
-            max_short_side=_max_short_side,
-        )
-    except Exception as layout_err:
-        _log(f"⚠️ Layout probe skipped ({layout_err}); subtitle plate keeps the legacy box")
+    if _bg_media_res.get("size") is not None:
+        try:
+            _src_w0, _src_h0 = _bg_media_res["size"]
+            _layout = frame_layout(
+                output_ratio, frame_fill, _src_w0, _src_h0,
+                crop_top=crop_top, crop_bottom=crop_bottom,
+                crop_left=crop_left, crop_right=crop_right,
+                max_short_side=_max_short_side,
+            )
+        except Exception as layout_err:
+            _log(f"⚠️ Layout probe skipped ({layout_err}); subtitle plate keeps the legacy box")
+    elif _bg_media_res.get("size_err") is not None:
+        _log(f"⚠️ Layout probe skipped ({_bg_media_res['size_err']}); subtitle plate keeps the legacy box")
+    else:
+        try:
+            _src_w0, _src_h0 = probe_video_size(ffprobe_bin, source)
+            _layout = frame_layout(
+                output_ratio, frame_fill, _src_w0, _src_h0,
+                crop_top=crop_top, crop_bottom=crop_bottom,
+                crop_left=crop_left, crop_right=crop_right,
+                max_short_side=_max_short_side,
+            )
+        except Exception as layout_err:
+            _log(f"⚠️ Layout probe skipped ({layout_err}); subtitle plate keeps the legacy box")
     _plate = None
     # R40 item 3: the plate is fed the SUBTITLE's sub_y — before,
     # it was fed blur_y, so a job with sub_y=67/blur_y=85 shipped
@@ -584,6 +714,8 @@ def run_recap_pipeline(
     _band_layout = None
     if blur_subtitles and _user_box is None and blur_auto_detect:
         try:
+            for _bl in _bg_band_logs:
+                _log(_bl)
             # Detected bands are SOURCE-frame fractions; the preset
             # boxes above and every blur-box consumer use CANVAS
             # fractions. Convert through the render layout first so
@@ -591,16 +723,27 @@ def run_recap_pipeline(
             # actually describes (round-4 tear fix).
             _band_layout = _layout
             if _band_layout is None:
-                _src_w, _src_h = probe_video_size(ffprobe_bin, source)
+                if _bg_media_res.get("size") is not None:
+                    _src_w, _src_h = _bg_media_res["size"]
+                else:
+                    _src_w, _src_h = probe_video_size(ffprobe_bin, source)
                 _band_layout = frame_layout(
                     output_ratio, frame_fill, _src_w, _src_h,
                     crop_top=crop_top, crop_bottom=crop_bottom,
                     crop_left=crop_left, crop_right=crop_right,
                     max_short_side=_max_short_side,
                 )
+            if _bg_media_res.get("ran_detect"):
+                if _bg_media_res.get("det_err") is not None:
+                    raise _bg_media_res["det_err"]
+                _raw_detected = _bg_media_res.get("raw_bands") or []
+            else:
+                _raw_detected = detect_source_subtitle_bands(
+                    ffmpeg_bin, ffprobe_bin, source, target_job_dir, log=_log
+                )
             _canvas_bands = [
                 source_band_to_canvas_box(band, _band_layout)
-                for band in detect_source_subtitle_bands(ffmpeg_bin, ffprobe_bin, source, target_job_dir, log=_log)
+                for band in _raw_detected
             ]
         except Exception as det_err:
             _detection_failed = True
@@ -799,6 +942,9 @@ def run_recap_pipeline(
     )
     runner.voice_volume_percent = 100
     runner.short_pauses = True
+    if _stream_session is not None:
+        runner.deferred_stream_park = _stream_session.deferred_park
+        runner.stream_vox_context = _stream_session.vox_context
 
     result = runner.run()
     # Quality Pass §2E: fold EdgeSmartSync stage_timings back onto

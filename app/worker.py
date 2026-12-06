@@ -2151,6 +2151,7 @@ async def process_single_job(
                     nara_eng = NaraTTSEngine(
                         work_dir=temp_dir,
                         rate=job.speed_preset or DEFAULT_SPEED,
+                        normalize_numbers=False,
                     )
                     await loop.run_in_executor(
                         None,
@@ -3576,6 +3577,8 @@ async def claim_and_process_next_job(
     from app.services.queue import claim_next_queued_job, has_queued_job_probe
 
     if session is not None:
+        if isinstance(session, AsyncSession):
+            await refresh_dynamic_settings_if_changed(session, min_interval_s=0.0)
         if allow_recap is None:
             allow_recap = getattr(settings, "recap_on_queue", False)
         job = await claim_next_queued_job(
@@ -3611,7 +3614,7 @@ async def claim_and_process_next_job(
             return False
 
     async with AsyncSessionLocal() as claim_session:
-        await refresh_dynamic_settings_if_changed(claim_session)
+        await refresh_dynamic_settings_if_changed(claim_session, min_interval_s=0.0)
         eff_allow_recap = (
             allow_recap
             if allow_recap is not None

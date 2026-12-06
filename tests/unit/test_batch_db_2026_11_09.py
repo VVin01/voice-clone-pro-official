@@ -121,9 +121,19 @@ def test_db_restart_waits_for_inflight_render_and_discards_its_error(tmp_path, m
     monkeypatch.setattr(gem_mod, "GeminiTTSEngine", _FakeGemini)
     monkeypatch.setattr(gem_mod, "collect_gemini_keys", lambda: ["dummy-key"])
 
+    persona_done = threading.Event()
+    persona_lock = threading.Lock()
+    render_started = threading.Event()
+
     def _fake_persona(text, persona_id, output_wav, speed=1.1, log_fn=None):
-        _persona_calls["n"] += 1
-        return _write_wav(Path(output_wav), freq=550)
+        render_started.wait(timeout=30)
+        try:
+            wav_path = _write_wav(Path(output_wav), freq=550)
+            with persona_lock:
+                _persona_calls["n"] += 1
+            return wav_path
+        finally:
+            persona_done.set()
 
     monkeypatch.setattr(cv, "synthesize_curated_persona", _fake_persona)
     _FakeGemini.calls = 0
@@ -150,13 +160,15 @@ def test_db_restart_waits_for_inflight_render_and_discards_its_error(tmp_path, m
     # did: its output file was wiped mid-encode and the faststart
     # re-open found nothing.
     real_render = core.render_video_part
-    render_started = threading.Event()
     release_render = threading.Event()
     render_calls = {"n": 0}
+    render_calls_lock = threading.Lock()
 
     def _blocking_render(*args, **kwargs):
-        render_calls["n"] += 1
-        if render_calls["n"] == 1:
+        with render_calls_lock:
+            render_calls["n"] += 1
+            call_num = render_calls["n"]
+        if call_num == 1:
             render_started.set()
             release_render.wait(timeout=30)
             raise RuntimeError(
@@ -200,6 +212,7 @@ def test_db_restart_waits_for_inflight_render_and_discards_its_error(tmp_path, m
         while _persona_calls["n"] < 1 and time.time() < deadline:
             time.sleep(0.05)
         assert _persona_calls["n"] == 1
+        persona_done.wait(timeout=30)
         # While the pass-0 render is still in flight, the restart
         # must NOT proceed: no pass-2 persona calls, job still alive.
         # (The buggy stop proceeded after its single join window and
