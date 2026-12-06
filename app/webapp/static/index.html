@@ -154,7 +154,7 @@
                 radial-gradient(420px 320px at 50% 40%, rgba(249, 115, 22, 0.12), transparent 70%),
                 radial-gradient(520px 420px at 50% 60%, rgba(10, 132, 255, 0.08), transparent 72%);
             color: #0F172A;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans Myanmar", "Helvetica Neue", Arial, sans-serif;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Padauk, "Noto Sans Myanmar", "Helvetica Neue", Arial, sans-serif;
             pointer-events: auto;
             cursor: pointer;
             user-select: none;
@@ -2453,6 +2453,9 @@
                                     <span id="monolith-adm-hero-rev" class="text-2xl font-extrabold tabular">0 MMK</span>
                                 </div>
                                 <div id="monolith-adm-hero-sub" class="text-xs text-muted mt-0.5 tabular"></div>
+                                <div class="adm-ov-tile" id="adm-ov-today-tile">
+                                    <span data-i18n="adm_tile_today_lbl">ဒီနေ့ ဝင်ငွေ</span> · <span id="adm-income-today">—</span> · <span id="adm-tile-today-sub">—</span>
+                                </div>
                             </div>
                             <button type="button" class="mini-chip" onclick="openIncomeDetail('today')" data-i18n="monolith_hero_detail_btn">အသေးစိတ်</button>
                         </div>
@@ -2490,7 +2493,7 @@
                                 </div>
                                 <div class="adm-users-funnel-legend" id="adm-users-funnel-legend">—</div>
                             </div>
-                            <div class="adm-users-sec-hd" data-i18n="adm_users_sec_gate">Join Gate အခြေအနေ</div>
+                            <div class="adm-users-sec-hd" data-i18n="adm_users_sec_gate">ဝင်ခွင့်စစ်ဆေးမှု အခြေအနေ</div>
                             <div class="adm-users-rows">
                                 <div class="adm-users-row" data-gate-tier="complete">
                                     <span class="adm-users-row-lbl" data-i18n="adm_users_gate_complete">Join Gate ပြီးသူ</span>
@@ -2554,18 +2557,13 @@
                             <span class="adm-ov-tile-num" id="adm-income-month">—</span>
                             <span class="adm-ov-tile-sub" id="adm-income-month-count">—</span>
                         </div>
-                        <div class="adm-ov-tile">
-                            <span class="adm-ov-tile-lbl" data-i18n="adm_tile_today_lbl">ဒီနေ့ ဝင်ငွေ</span>
-                            <span class="adm-ov-tile-num" id="adm-income-today">—</span>
-                            <span class="adm-ov-tile-sub" id="adm-tile-today-sub">—</span>
-                        </div>
                     </div>
 
                     <div id="adm-overview-error"></div>
 
                     <div class="card glass mt-3" id="adm-top-plans-card">
                         <div class="card-header-row">
-                            <div class="card-label" data-i18n="adm_top_plans_title">🏆 အရောင်းရဆုံး Plan များ · အချိန်တိုင်း</div>
+                            <div class="card-label" data-i18n="adm_top_plans_title">အရောင်းရဆုံး ပက်ကေ့ချ်များ · အချိန်တိုင်း</div>
                             <button type="button" class="mini-chip" onclick="openIncomeDetail('all')"><span data-i18n="admin_income_details_btn">အသေးစိတ် ›</span></button>
                         </div>
                         <div class="adm-top-plans-list mt-2" id="adm-top-plans-list">
@@ -3128,6 +3126,8 @@
                 <!-- ── SCREEN: Settings ─────────────────────────────── -->
                 <div class="adm-screen hidden" id="adm-screen-settings">
                     <div class="card-label adm-settings-master-title mb-2" data-i18n="admin_settings_header">⚙️ စနစ် ဆက်တင်များ</div>
+                    <div class="adm-settings-group" id="adm-settings-group-config">
+                    <div class="adm-settings-group-hd" data-i18n="adm_settings_grp_config">လုပ်ငန်း လည်ပတ်မှု ဆက်တင်များ</div>
                     <!-- Mode-exclusive with #adm-acc-pricing: shown only when body.monolith-admin-mode is active -->
                     <div class="card glass vcp-card mb-3" id="monolith-adm-pricing-vault" data-vault-open="0">
                         <button type="button" class="monolith-vault-toggle" id="btn-monolith-vault-toggle" aria-expanded="false" aria-controls="monolith-adm-pricing-body" onclick="toggleMonolithPricingVault()">
@@ -3922,7 +3922,10 @@
                             </div>
                         </div>
                     </details>
+                    </div>
 
+                    <div class="adm-settings-group mt-4" id="adm-settings-group-diag">
+                    <div class="adm-settings-group-hd" data-i18n="adm_settings_grp_diag">စနစ် စစ်ဆေးမှုနှင့် မှတ်တမ်းများ</div>
                     <!-- 8. စနစ် စစ်ဆေးမှုနှင့် အဆင့်မြင့် ဆက်တင် -->
                     <details class="card glass vcp-card adm-accordion mt-3" id="adm-acc-diagnostics">
                         <summary class="adm-acc-head">
@@ -4187,11 +4190,13 @@
                             </details>
                         </div>
                     </details>
+                    </div>
 
                     <div class="adm-settings-save-bar mt-3 hidden" id="adm-settings-save-bar">
                         <button class="btn gold-gradient-btn w-100" id="btn-save-admin-settings" onclick="saveAdminSettings()">
                             <span class="btn-icon">💾</span>
                             <span data-i18n="btn_save_settings">ဆက်တင်များ သိမ်းမည်</span>
+                            <span id="adm-settings-dirty-badge" class="adm-dirty-cnt-badge hidden">0</span>
                         </button>
                     </div>
                 </div>
@@ -4314,7 +4319,7 @@
         <!-- Monolith Admin Pricing-Edit Sheet (writes to real POST /api/admin/pricing/{code}) -->
         <div id="monolith-pricing-sheet" class="hidden" role="dialog" aria-modal="true" aria-labelledby="monolith-ps-title" onclick="if(event.target===this) closeMonolithPricingSheet()">
             <div class="monolith-sheet-panel space-y-3.5">
-                <div class="w-9 h-1 rounded-full mx-auto opacity-30" style="background:#fafafa"></div>
+                <div class="w-9 h-1 rounded-full mx-auto monolith-sheet-grabber"></div>
                 <div class="flex items-center justify-between gap-2">
                     <div class="min-w-0">
                         <h3 id="monolith-ps-title" class="text-sm font-bold truncate">—</h3>

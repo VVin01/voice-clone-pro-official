@@ -1755,7 +1755,7 @@ const translations = {
         adm_tile_users_lbl: "စုစုပေါင်း အသုံးပြုသူ",
         adm_tile_users_sub: "ဒီနေ့ အသစ် +{count}",
         adm_users_funnel_legend: "Gate ပြီးသူ {complete}% · မပြီးသေး {pending}%",
-        adm_users_sec_gate: "Join Gate အခြေအနေ",
+        adm_users_sec_gate: "ဝင်ခွင့်စစ်ဆေးမှု အခြေအနေ",
         adm_users_gate_complete: "Join Gate ပြီးသူ",
         adm_users_gate_channel: "Channel ပဲ Join ထားသူ",
         adm_users_gate_group: "Group ပဲ Join ထားသူ",
@@ -1773,7 +1773,7 @@ const translations = {
         adm_tile_month_sub: "{count} ကြိမ်",
         adm_tile_today_lbl: "ဒီနေ့ ဝင်ငွေ",
         adm_tile_today_sub: "စစ်ဆေးရန် စောင့်နေတာ {count}",
-        adm_top_plans_title: "🏆 အရောင်းရဆုံး Plan များ · အချိန်တိုင်း",
+        adm_top_plans_title: "အရောင်းရဆုံး ပက်ကေ့ချ်များ · အချိန်တိုင်း",
         adm_top_plans_empty: "အတည်ပြုပြီး အရောင်းမှတ်တမ်း မရှိသေးပါ",
         adm_ov_tap_banned: "စာရင်း ကြည့်မည်",
         adm_triage_btn_failed: "အမှား စစ်မည် ›",
@@ -1913,6 +1913,16 @@ const translations = {
         adm_local_tts_canary_lbl: "Canary User ID များ · ကော်မာခြား",
         adm_local_tts_voices_lbl: "ဖွင့်ထားသော အသံ Slug များ · ကော်မာခြား",
         adm_local_tts_timeout_lbl: "စောင့်ဆိုင်းချိန် အများဆုံး · စက္ကန့်",
+        adm_settings_grp_config: "လုပ်ငန်း လည်ပတ်မှု ဆက်တင်များ",
+        adm_settings_grp_diag: "စနစ် စစ်ဆေးမှုနှင့် မှတ်တမ်းများ",
+        voice_curated_err_network: "အင်တာနက်ချိတ်ဆက်မှု ကြာနေပါသည် — အသံစာရင်းကို ပြန်ခေါ်ပါ",
+        voice_curated_err_auth: "အကောင့်အတည်ပြုမှု သက်တမ်းကုန်နေပါသည် — Mini App ကို ပြန်ဖွင့်ပါ",
+        voice_curated_err_server: "အသံစာရင်း ခေတ္တမရနိုင်သေးပါ — ခဏနေ ပြန်စမ်းပါ",
+        voice_group_free: "အခမဲ့ အသံများ",
+        voice_group_vip: "VIP စတူဒီယို အသံများ",
+        adm_confirm_gpu_critical: "GPU လမ်းကြောင်း သို့မဟုတ် နေ့စဉ် ကန့်သတ်ချက် အပြောင်းအလဲသည် လက်ရှိ အလုပ်များအပေါ် ချက်ချင်း သက်ရောက်ပါမည်။ အတည်ပြုပါသလား?",
+        adm_confirm_lba_activate: "Local Bot API ပြောင်းဖွင့်ရန် အတည်ပြုပါသလား?\n\n• Official Telegram Bot API မှ တစ်ကြိမ် logOut ပြုလုပ်ပါမည်။\n• တရားဝင် Cloud Bot API သို့ ပြန်ပြောင်းလိုပါက ~၁၀ မိနစ်ခန့် Lockout စောင့်ဆိုင်းရနိုင်ပါသည်။\n• Local Bot API ဆာဗာ အဆင်သင့်ဖြစ်နေမှသာ အတည်ပြုပါ။",
+        service_unavailable_neutral: "ဝန်ဆောင်မှု ခေတ္တ မအားလပ်သေးပါ — ခဏစောင့်ပြီး ပြန်စမ်းကြည့်ပါ။",
     },
     en: {
         // App Top Bar & Brand
@@ -3681,7 +3691,7 @@ const translations = {
         adm_tile_month_sub: "{count} payments",
         adm_tile_today_lbl: "Today Revenue",
         adm_tile_today_sub: "Pending review: {count}",
-        adm_top_plans_title: "🏆 Top Selling Plans · All Time",
+        adm_top_plans_title: "Top Selling Plans · All Time",
         adm_top_plans_empty: "No approved plan sales yet",
         adm_ov_tap_banned: "View Banned",
         adm_triage_btn_failed: "Inspect Failed ›",
@@ -3821,6 +3831,16 @@ const translations = {
         adm_local_tts_canary_lbl: "Canary User IDs · Comma Separated",
         adm_local_tts_voices_lbl: "Enabled Voice Slugs · Comma Separated",
         adm_local_tts_timeout_lbl: "Request Timeout · Seconds",
+        adm_settings_grp_config: "Operational Configuration",
+        adm_settings_grp_diag: "Diagnostics & Logs",
+        voice_curated_err_network: "Connection timed out while loading voices — tap Retry",
+        voice_curated_err_auth: "Session expired — please reopen the Mini App",
+        voice_curated_err_server: "Voice list is temporarily unavailable — please retry",
+        voice_group_free: "Free Voices",
+        voice_group_vip: "VIP Studio Voices",
+        adm_confirm_gpu_critical: "Changing live GPU routing to all/off or setting a daily cap to 0 immediately affects live traffic. Confirm save?",
+        adm_confirm_lba_activate: "Activate Local Bot API?\n\n• Runs a one-time official Telegram Bot API logOut.\n• Imposes an ~10-minute cloud Bot API lockout before switching back.\n• Confirm only if the Local Bot API server is healthy.",
+        service_unavailable_neutral: "Service temporarily unavailable — please try again shortly.",
     }
 };
 
@@ -3982,6 +4002,14 @@ if (typeof window !== "undefined") window.vcpRenderUiTextWithIcons = vcpRenderUi
         }
     });
 
+    // Apply label attributes (e.g., <optgroup label="...">)
+    document.querySelectorAll("[data-i18n-label]").forEach(el => {
+        const key = el.getAttribute("data-i18n-label");
+        if (key && translations[lang] && translations[lang][key]) {
+            el.label = translations[lang][key];
+        }
+    });
+
     // Refresh Phase 1-4 dynamic i18n surfaces (status strip, recent projects,
     // custom presets, voice/TTS cost badges & excess banners)
     if (typeof window.refreshPhase1to4LanguageSurfaces === "function") {
@@ -4004,6 +4032,15 @@ if (typeof window !== "undefined") window.vcpRenderUiTextWithIcons = vcpRenderUi
     }
     if (typeof window.refreshActiveResultBoxesLanguage === "function") {
         window.refreshActiveResultBoxesLanguage();
+    }
+
+    // A-11: Re-measure sliding capsule pills on the new language's labels immediately.
+    if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(() => {
+            try { if (typeof window.moveNavPill === "function") window.moveNavPill(); } catch (e) {}
+            try { if (typeof window.moveSpeedPills === "function") window.moveSpeedPills(); } catch (e) {}
+            try { if (typeof window.moveSegPills === "function") window.moveSegPills(); } catch (e) {}
+        });
     }
 
     // Notify backend if user is authenticated. The promise is kept

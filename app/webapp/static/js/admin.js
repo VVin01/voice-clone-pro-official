@@ -914,11 +914,7 @@ function paintOverviewOpsFromStats(ov) {
             actBtn.id = "admp-lba-activate";
             actBtn.textContent = "🚀 " + _admL("Local Bot API (2,000 MB) ပြောင်းဖွင့်မည်", "Activate Local Bot API (2,000 MB)");
             actBtn.onclick = () => {
-                const confirmMsg = _admL(
-                    "⚠️ Local Bot API ပြောင်းဖွင့်ရန် အတည်ပြုချက်\n\n• Official Telegram API မှ logOut ပြုလုပ်ပြီး Local Bot API (2,000 MB upload) သို့ ပြောင်းလဲချိတ်ဆက်ပါမည်။\n• Local Bot API ဆာဗာ အဆင်သင့်ဖြစ်နေမှသာ အတည်ပြုပါ။",
-                    "Activate Local Bot API? This runs official Telegram logOut and switches bot upload transport."
-                );
-                _admAskConfirm(confirmMsg, async () => {
+                showStudioConfirm(t("adm_confirm_lba_activate"), async () => {
                     actBtn.disabled = true;
                     try {
                         const aRes = await fetchWithTimeout("/api/admin/local-bot-api/activate", {
@@ -1020,8 +1016,8 @@ function renderAdminSlips(slips) {
         return;
     }
     listEl.innerHTML = arr.map(s => {
-        const refLine = s.payment_reference ? `<div class="text-xs" style="color:#38bdf8">🧾 Ref: <code>${escapeHtml(s.payment_reference)}</code></div>` : "";
-        const lockLine = s.review_claimed_by ? `<div class="text-xs" style="color:#f59e0b">🔒 ${escapeHtml(_admL("Admin စစ်ဆေးနေဆဲ", "Claimed by Admin"))} ${escapeHtml(s.review_claimed_by)}</div>` : "";
+        const refLine = s.payment_reference ? `<div class="text-xs adm-text-info">🧾 Ref: <code>${escapeHtml(s.payment_reference)}</code></div>` : "";
+        const lockLine = s.review_claimed_by ? `<div class="text-xs adm-text-warn">🔒 ${escapeHtml(_admL("Admin စစ်ဆေးနေဆဲ", "Claimed by Admin"))} ${escapeHtml(s.review_claimed_by)}</div>` : "";
         const vTxt = (s.validity_days === 0) ? _admL("သက်တမ်းမကုန်", "No Expiry") : `${s.validity_days ?? 30} ${_admL("ရက်", "d")}`;
         const alloc = [
             Number(s.minutes || 0) > 0 ? `${admFmtSecs(Number(s.minutes) * 60)} Voice` : "",
@@ -1029,8 +1025,8 @@ function renderAdminSlips(slips) {
             vTxt,
         ].filter(Boolean).join(" · ");
         const imgHtml = s.slip_url
-            ? `<img data-auth-slip="${escapeHtml(s.slip_url)}" alt="slip" style="width:64px;height:64px;object-fit:cover;border-radius:8px;cursor:pointer;flex-shrink:0;background:rgba(255,255,255,0.06)" onclick="typeof openSlipModal==='function'&&openSlipModal('${escapeHtml(s.slip_url)}')">`
-            : `<div style="width:64px;height:64px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:22px;background:rgba(255,255,255,0.06);flex-shrink:0">🧾</div>`;
+            ? `<img data-auth-slip="${escapeHtml(s.slip_url)}" alt="slip" class="adm-slip-thumb" onclick="typeof openSlipModal==='function'&&openSlipModal('${escapeHtml(s.slip_url)}')">`
+            : `<div class="adm-slip-thumb is-fallback">🧾</div>`;
         return `<div class="admp-card-item">
             <div class="admp-row" style="align-items:flex-start;flex-wrap:nowrap">
                 ${imgHtml}
@@ -1039,7 +1035,7 @@ function renderAdminSlips(slips) {
                         <strong class="text-xs">${escapeHtml(s.package_name || s.package_code)} — ${escapeHtml(admFmtMmk(s.amount_mmk || 0))}</strong>
                         <span class="text-xs text-muted">${escapeHtml(admFmtYangon(s.created_at))}</span>
                     </div>
-                    <div class="text-xs mt-1"><a href="javascript:void(0)" onclick="admFillUser(${Number(s.user_id)})" style="color:#d4af37;font-weight:600">${escapeHtml(s.user_name)} ${s.username ? `(@${escapeHtml(s.username)})` : ""}</a> · ID ${escapeHtml(String(s.user_id))}</div>
+                    <div class="text-xs mt-1"><a href="javascript:void(0)" onclick="admFillUser(${Number(s.user_id)})" class="adm-user-link">${escapeHtml(s.user_name)} ${s.username ? `(@${escapeHtml(s.username)})` : ""}</a> · ID ${escapeHtml(String(s.user_id))}</div>
                     <div class="text-xs text-muted">${escapeHtml(alloc)} · <code>${escapeHtml(s.id)}</code></div>
                     ${refLine}${lockLine}
                 </div>
@@ -1214,7 +1210,7 @@ async function loadAdminOrders(status) {
                     <span class="admp-badge ${bCls}">${escapeHtml(stDisp)}</span>
                 </div>
                 <div class="admp-between text-xs text-muted mt-1">
-                    <span><a href="javascript:void(0)" onclick="admFillUser(${Number(o.user_id)})" style="color:#d4af37">${escapeHtml(o.user_name)}</a> (${escapeHtml(String(o.user_id))}) · ${admFmtSecs(Number(o.minutes || 0) * 60)} / ${admFmtCredits(o.recap_credits)} Credit / ${escapeHtml(vTxt)}${refTxt}</span>
+                    <span><a href="javascript:void(0)" onclick="admFillUser(${Number(o.user_id)})" class="adm-user-link">${escapeHtml(o.user_name)}</a> (${escapeHtml(String(o.user_id))}) · ${admFmtSecs(Number(o.minutes || 0) * 60)} / ${admFmtCredits(o.recap_credits)} Credit / ${escapeHtml(vTxt)}${refTxt}</span>
                     <div class="admp-row">${slipBtn}<span>${escapeHtml(dt)}</span></div>
                 </div>
                 ${rejTxt}
@@ -1296,7 +1292,7 @@ async function loadExpiringWatchlist() {
             const pkgLabel = g.package_name || g.package_code || g.source_type || "Package";
             return `<div class="admp-card-item">
                 <div class="admp-between">
-                    <div><a href="javascript:void(0)" onclick="admFillUser(${Number(g.user_id)})" style="color:#d4af37;font-weight:600" class="text-xs">${escapeHtml(g.user_name)} ${g.username ? `(@${escapeHtml(g.username)})` : ""}</a> · <span class="text-xs">${escapeHtml(remTxt)}</span></div>
+                    <div><a href="javascript:void(0)" onclick="admFillUser(${Number(g.user_id)})" class="text-xs adm-user-link">${escapeHtml(g.user_name)} ${g.username ? `(@${escapeHtml(g.username)})` : ""}</a> · <span class="text-xs">${escapeHtml(remTxt)}</span></div>
                     <span class="admp-badge ${warnCls}">⏳ ${escapeHtml(String(g.days_left))} ${_admL("ရက်ကျန်", "d")}</span>
                 </div>
                 <div class="admp-between text-xs text-muted mt-1">
@@ -1304,7 +1300,7 @@ async function loadExpiringWatchlist() {
                     <div class="admp-row">
                         <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.grant_id))}" data-days="7" data-g-user="${escapeHtml(g.user_name)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+${escapeHtml(_admL("၇ ရက်", "7d"))}</button>
                         <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.grant_id))}" data-days="30" data-g-user="${escapeHtml(g.user_name)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+${escapeHtml(_admL("၃၀ ရက်", "30d"))}</button>
-                        <button type="button" class="mini-chip" style="color:#ef4444" aria-label="${escapeHtml(_admL("ရုပ်သိမ်းမည်", "Revoke"))}" data-g-rev="${escapeHtml(String(g.grant_id))}" data-g-user="${escapeHtml(g.user_name)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-rem="${escapeHtml(remTxt)}">🚫 ${escapeHtml(_admL("ရုပ်သိမ်း", "Revoke"))}</button>
+                        <button type="button" class="mini-chip adm-chip-danger" aria-label="${escapeHtml(_admL("ရုပ်သိမ်းမည်", "Revoke"))}" data-g-rev="${escapeHtml(String(g.grant_id))}" data-g-user="${escapeHtml(g.user_name)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-rem="${escapeHtml(remTxt)}">🚫 ${escapeHtml(_admL("ရုပ်သိမ်း", "Revoke"))}</button>
                     </div>
                 </div>
             </div>`;
@@ -1566,9 +1562,9 @@ function closeAdminMediaModal() {
 // Shared "media gone" panel for the admin media modal. The copy states the
 function mediaGonePanelHtml(jobId) {
     return `
-        <div class="admin-media-err-banner mt-3 p-3 text-center" style="border-radius: 12px; border: 1px solid rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.08);">
+        <div class="admin-media-err-banner mt-3 p-3 text-center">
             <div style="font-size: 1.6rem; margin-bottom: 4px;">⌛</div>
-            <strong style="color: #fca5a5; font-size: 13px;">${t("admin_media_gone_title")}</strong>
+            <strong class="adm-media-gone-title">${t("admin_media_gone_title")}</strong>
             <p class="text-xs text-muted mt-1" style="line-height: 1.5;">
                 ${t("admin_media_gone_desc")}
             </p>
@@ -2022,7 +2018,7 @@ function renderUserDetailGrantsCard(u) {
         const actions = (isActive && g.id) ? `<div class="admp-row mt-1">
             <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.id))}" data-days="7" data-g-user="${escapeHtml(uName)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+${escapeHtml(_admSafeLocal("၇ ရက်", "7d"))}</button>
             <button type="button" class="mini-chip" data-g-ext="${escapeHtml(String(g.id))}" data-days="30" data-g-user="${escapeHtml(uName)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-exp="${escapeHtml(g.expires_at || "")}">+${escapeHtml(_admSafeLocal("၃၀ ရက်", "30d"))}</button>
-            <button type="button" class="mini-chip" style="color:#ef4444" aria-label="${escapeHtml(_admSafeLocal("ရုပ်သိမ်းမည်", "Revoke"))}" data-g-rev="${escapeHtml(String(g.id))}" data-g-user="${escapeHtml(uName)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-rem="${escapeHtml(remTxt)}">🚫 ${escapeHtml(_admSafeLocal("ရုပ်သိမ်း", "Revoke"))}</button>
+            <button type="button" class="mini-chip adm-chip-danger" aria-label="${escapeHtml(_admSafeLocal("ရုပ်သိမ်းမည်", "Revoke"))}" data-g-rev="${escapeHtml(String(g.id))}" data-g-user="${escapeHtml(uName)}" data-g-pkg="${escapeHtml(pkgLabel)}" data-g-rem="${escapeHtml(remTxt)}">🚫 ${escapeHtml(_admSafeLocal("ရုပ်သိမ်း", "Revoke"))}</button>
         </div>` : "";
         return `<div class="admp-card-item">
             <div class="admp-between">
@@ -3001,7 +2997,7 @@ async function adminRetryJob(jobId) {
         }
         if (statusBox) {
             statusBox.innerHTML = `
-                <div class="text-xs mt-1 p-2" style="background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 8px; color: #38bdf8;">
+                <div class="text-xs mt-1 p-2 adm-retry-box is-info">
                     ⏳ <strong>${t("admin_retry_queued_note")}</strong>
                 </div>
             `;
@@ -3070,7 +3066,7 @@ function pollAdminJobProgress(jobId) {
                     const goneBox = document.getElementById(`retry-status-box-${jobId}`);
                     if (goneBox) {
                         goneBox.innerHTML = `
-                            <div class="text-xs mt-1 p-2" style="background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 8px; color: #fca5a5;">
+                            <div class="text-xs mt-1 p-2 adm-retry-box is-err">
                                 ⚠️ <strong>${escapeHtml(t("poll_job_gone"))}</strong>
                             </div>
                         `;
@@ -3105,7 +3101,7 @@ function pollAdminJobProgress(jobId) {
                         ? ` · ${Math.round(data.progress_percent)}%`
                         : "";
                     statusBox.innerHTML = `
-                        <div class="text-xs mt-1 p-2" style="background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 8px; color: #0284c7;">
+                        <div class="text-xs mt-1 p-2 adm-retry-box is-info">
                             <div>⏳ <strong>${step}${escapeHtml(label)}${realPct}</strong></div>
                             <div class="vcp-job-progress is-indeterminate mt-1" aria-hidden="true"><div class="vcp-job-progress-fill"></div></div>
                         </div>
@@ -3122,7 +3118,7 @@ function pollAdminJobProgress(jobId) {
                 }
                 if (statusBox) {
                     statusBox.innerHTML = `
-                        <div class="text-xs mt-1 p-2" style="background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.35); border-radius: 8px; color: #34d399;">
+                        <div class="text-xs mt-1 p-2 adm-retry-box is-ok">
                             🎉 <strong>${t("admin_retry_status_done")}</strong>
                         </div>
                     `;
@@ -3160,7 +3156,7 @@ function pollAdminJobProgress(jobId) {
                 }
                 if (statusBox) {
                     statusBox.innerHTML = `
-                        <div class="text-xs mt-1 p-2" style="background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 8px; color: #fca5a5;">
+                        <div class="text-xs mt-1 p-2 adm-retry-box is-err">
                             ⚠️ <strong>${escapeHtml(t("adm_error_prefix"))}</strong> ${escapeHtml(displayJobError(data.error_message) || t("adm_exec_failed"))}
                         </div>
                     `;
@@ -3988,9 +3984,9 @@ function renderAdminAnalytics(d) {
     const tokTotal = (tel.gemini_input_tokens || 0) + (tel.gemini_output_tokens || 0);
     body.innerHTML = `
         <div class="adm-analytics-grid">
-            <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_profit_lbl"))}</span><span class="stat-num ${(c.estimated_gross_profit_mmk || 0) >= 0 ? "text-green" : "text-danger"}">${escapeHtml(admFmtMmk(c.estimated_gross_profit_mmk || 0))}</span></div>
+            <div class="card glass stat-mini-card adm-analytics-hero"><span class="stat-lbl">${escapeHtml(t("adm_profit_lbl"))}</span><span class="stat-num ${(c.estimated_gross_profit_mmk || 0) >= 0 ? "text-green" : "text-danger"}">${escapeHtml(admFmtMmk(c.estimated_gross_profit_mmk || 0))}</span></div>
             <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_cost_lbl"))}</span><span class="stat-num">$${(c.total_cost_usd || 0).toFixed(2)} · ${escapeHtml(admFmtMmk(c.total_cost_mmk || 0))}</span></div>
-            <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_arpu_lbl"))}</span><span class="stat-num" style="font-size:13px;">${escapeHtml(admFmtMmk(c.arpu_mmk || 0))} / ${escapeHtml(admFmtMmk(avgJobMmk))}</span></div>
+            <div class="card glass stat-mini-card"><span class="stat-lbl">${escapeHtml(t("adm_arpu_lbl"))}</span><span class="stat-num adm-stat-num-compact">${escapeHtml(admFmtMmk(c.arpu_mmk || 0))} / ${escapeHtml(admFmtMmk(avgJobMmk))}</span></div>
         </div>
         <div class="mt-2 text-xs text-muted">${escapeHtml(_admL("အလုပ်စုစုပေါင်း", "Jobs"))}: ${Number(usg.total_jobs || 0)} (${_ADM_SVG_CHECK}${Number(usg.success_jobs || 0)} / ${_ADM_SVG_X}${Number(usg.failed_jobs || 0)}) • ${admFmtCredits(usg.total_recap_credits_consumed || 0)} Credit, ${admFmtSecs(Number(usg.total_voice_minutes_consumed || 0) * 60)} • ${escapeHtml(_admL("ပြန်အမ်း", "Refunds"))}: ${admFmtCredits(usg.refunded_recap_credits || 0)} Credit</div>
         <div class="adm-cost-row mt-2"><span>${escapeHtml(t("adm_exp_lbl"))} · ${escapeHtml(_admL("၇ ရက်အတွင်း", "≤7d"))}: <b>${exp.expiring_7d_count || 0}</b></span><b>-${admFmtCredits(exp.expired_recap_credits || 0)} Credit · -${admFmtSecs(Number(exp.expired_voice_minutes || 0) * 60)}</b></div>
@@ -4144,12 +4140,39 @@ const ADMIN_SETTINGS_KEY_TO_IDS = {
 for (const [elId, settingKey] of ADMIN_TUTORIAL_LINK_FIELDS) {
     ADMIN_SETTINGS_KEY_TO_IDS[settingKey] = [elId];
 }
-const ADMIN_SETTINGS_TRACKED_IDS = new Set(Object.values(ADMIN_SETTINGS_KEY_TO_IDS).flat());
+// B-03 / Pillar 3: Sibling map for Paid GPU + Free Overflow controls inside #adm-acc-gpu.
+// Kept outside ADMIN_SETTINGS_KEY_TO_IDS to preserve existing pin tests while enabling unified dirty tracking and saves.
+const ADMIN_GPU_ACC_KEY_TO_IDS = {
+    gpu_tier_mode: ["adm-gpu-mode-sel"],
+    gpu_active_account: ["adm-gpu-account-sel"],
+    recap_gpu_full_mode: ["adm-gpu-recap-full-sel"],
+    recap_gpu_daily_cap_s: ["adm-gpu-recap-cap"],
+    recap_gpu_session_mode: ["adm-gpu-recap-session-sel"],
+    recap_gpu_batch_size: ["adm-gpu-recap-batch-size"],
+    recap_tts_gpu_workers: ["adm-gpu-recap-workers"],
+    gpu_canary_user_ids: ["adm-gpu-canary-ids"],
+    free_gpu_overflow_enabled: ["adm-fg-enabled-toggle"],
+    free_gpu_daily_budget_usd: ["adm-fg-budget"],
+    free_gpu_max_batches_per_day: ["adm-fg-max-batches"],
+    free_gpu_batch_size: ["adm-fg-batch-size"],
+    free_gpu_backstop_wait_s: ["adm-fg-backstop-wait"],
+    free_gpu_backstop_min_jobs: ["adm-fg-backstop-min"],
+    free_gpu_min_balance_usd: ["adm-fg-min-balance"],
+    free_gpu_max_jobs_per_user_per_day: ["adm-fg-per-user"],
+    free_gpu_promote_after_resumes: ["adm-fg-promote-resumes"],
+};
+const ADMIN_ALL_SETTINGS_KEY_TO_IDS = { ...ADMIN_SETTINGS_KEY_TO_IDS, ...ADMIN_GPU_ACC_KEY_TO_IDS };
+const ADMIN_SETTINGS_TRACKED_IDS = new Set(Object.values(ADMIN_ALL_SETTINGS_KEY_TO_IDS).flat());
 
-// Batch BY + Round 4B Part 1 (F-07): dirty tracking scoped strictly to ADMIN_SETTINGS_KEY_TO_IDS
+// Batch BY + Round 4B Part 1 (F-07) + Audit R2 (B-03): unified dirty tracking across Settings + #adm-acc-gpu
 const adminSettingsDirty = new Set();
 let _adminSettingsDirtyBound = false;
 let _adminSettingsSavedSnapshot = {};
+
+function _snapshotSettingsEl(el) {
+    if (!el || !el.id || (el.closest && el.closest("#adm-settings-save-bar"))) return;
+    _adminSettingsSavedSnapshot[el.id] = (el.type === "checkbox" || el.type === "radio") ? !!el.checked : el.value;
+}
 
 function _snapshotAdminSettingsValues() {
     const pane = document.getElementById("adm-screen-settings");
@@ -4167,32 +4190,46 @@ function _snapshotAdminSettingsValues() {
     _adminSettingsSavedSnapshot = snap;
 }
 
-function _checkAdminSettingsDirty() {
+function _countAdminSettingsDirty() {
     const pane = document.getElementById("adm-screen-settings");
-    if (!pane || !Object.keys(_adminSettingsSavedSnapshot).length) return false;
+    if (!pane || !Object.keys(_adminSettingsSavedSnapshot).length) return 0;
+    let count = 0;
     for (const id of ADMIN_SETTINGS_TRACKED_IDS) {
         if (!(id in _adminSettingsSavedSnapshot)) continue;
         const el = document.getElementById(id);
         if (!el || (el.closest && el.closest("#adm-settings-save-bar"))) continue;
         const saved = _adminSettingsSavedSnapshot[id];
         if (el.type === "checkbox" || el.type === "radio") {
-            if (el.checked !== saved) return true;
+            if (el.checked !== saved) count++;
         } else {
-            if (el.value !== saved) return true;
+            if (el.value !== saved) count++;
         }
     }
-    return false;
+    return count;
+}
+
+function _checkAdminSettingsDirty() {
+    return _countAdminSettingsDirty() > 0;
 }
 
 function updateAdminSettingsSaveBar(forceHide = false) {
     const bar = document.getElementById("adm-settings-save-bar");
     if (!bar) return;
+    const badge = document.getElementById("adm-settings-dirty-badge");
     if (forceHide || (typeof admCurrentSection !== "undefined" && admCurrentSection !== "settings")) {
         bar.classList.add("hidden");
+        if (badge) {
+            badge.textContent = "0";
+            badge.classList.add("hidden");
+        }
         return;
     }
-    const isDirty = _checkAdminSettingsDirty();
-    bar.classList.toggle("hidden", !isDirty);
+    const dirtyCount = _countAdminSettingsDirty();
+    bar.classList.toggle("hidden", dirtyCount === 0);
+    if (badge) {
+        badge.textContent = String(dirtyCount);
+        badge.classList.toggle("hidden", dirtyCount === 0);
+    }
 }
 
 function _bindAdminSettingsDirtyTracking() {
@@ -4205,7 +4242,11 @@ function _bindAdminSettingsDirtyTracking() {
         if (!targetId || !ADMIN_SETTINGS_TRACKED_IDS.has(targetId) || (e.target.closest && e.target.closest("#adm-settings-save-bar"))) {
             return;
         }
-        adminSettingsDirty.add(targetId);
+        if (_isSettingsElDirty(targetId) || !(targetId in _adminSettingsSavedSnapshot)) {
+            adminSettingsDirty.add(targetId);
+        } else {
+            adminSettingsDirty.delete(targetId);
+        }
         updateAdminSettingsSaveBar();
     };
     pane.addEventListener("input", mark);
@@ -4491,6 +4532,141 @@ function _isSettingsElDirty(elId) {
     return (el.type === "checkbox" || el.type === "radio") ? (el.checked !== saved) : (el.value !== saved);
 }
 
+function _collectGpuQuickPayload() {
+    const modeSel = document.getElementById("adm-gpu-mode-sel");
+    const accSel = document.getElementById("adm-gpu-account-sel");
+    const rfSel = document.getElementById("adm-gpu-recap-full-sel");
+    const rcEl = document.getElementById("adm-gpu-recap-cap");
+    const rSessSel = document.getElementById("adm-gpu-recap-session-sel");
+    const rBatchEl = document.getElementById("adm-gpu-recap-batch-size");
+    const rWorkersEl = document.getElementById("adm-gpu-recap-workers");
+    const gcEl = document.getElementById("adm-gpu-canary-ids");
+    const out = {};
+    if (modeSel && modeSel.value) out.gpu_tier_mode = modeSel.value;
+    if (accSel && accSel.value) out.gpu_active_account = accSel.value;
+    if (rfSel && rfSel.value) out.recap_gpu_full_mode = rfSel.value;
+    if (rcEl && rcEl.value !== "") {
+        const capNum = parseInt(rcEl.value, 10);
+        if (Number.isFinite(capNum)) out.recap_gpu_daily_cap_s = capNum;
+    }
+    if (rSessSel && rSessSel.value) out.recap_gpu_session_mode = rSessSel.value;
+    if (rBatchEl && rBatchEl.value !== "") {
+        const batchNum = parseInt(rBatchEl.value, 10);
+        if (Number.isFinite(batchNum)) out.recap_gpu_batch_size = batchNum;
+    }
+    if (rWorkersEl && rWorkersEl.value !== "") {
+        const wNum = parseInt(rWorkersEl.value, 10);
+        if (Number.isFinite(wNum)) out.recap_tts_gpu_workers = wNum;
+    }
+    if (gcEl) out.gpu_canary_user_ids = (gcEl.value || "").trim();
+    return out;
+}
+
+function _collectFreeGpuPayload() {
+    const readNum = (id, isInt) => {
+        const el = document.getElementById(id);
+        if (!el || el.value === "" || el.value == null) return undefined;
+        const n = isInt ? parseInt(el.value, 10) : parseFloat(el.value);
+        return Number.isFinite(n) ? n : undefined;
+    };
+    const masterEl = document.getElementById("adm-fg-enabled-toggle");
+    const out = {};
+    if (masterEl) out.free_gpu_overflow_enabled = !!masterEl.checked;
+    const numMap = [
+        ["adm-fg-budget", "free_gpu_daily_budget_usd", false],
+        ["adm-fg-max-batches", "free_gpu_max_batches_per_day", true],
+        ["adm-fg-batch-size", "free_gpu_batch_size", true],
+        ["adm-fg-backstop-wait", "free_gpu_backstop_wait_s", true],
+        ["adm-fg-backstop-min", "free_gpu_backstop_min_jobs", true],
+        ["adm-fg-min-balance", "free_gpu_min_balance_usd", false],
+        ["adm-fg-per-user", "free_gpu_max_jobs_per_user_per_day", true],
+        ["adm-fg-promote-resumes", "free_gpu_promote_after_resumes", true],
+    ];
+    for (const [id, key, isInt] of numMap) {
+        const v = readNum(id, isInt);
+        if (v !== undefined) out[key] = v;
+    }
+    return out;
+}
+
+function _collectLocalCpuTtsPayload() {
+    const out = {};
+    const modeEl = document.getElementById("adm-local-tts-mode-sel");
+    if (modeEl) out.nara_tts_mode = modeEl.value || "off";
+    const canaryEl = document.getElementById("adm-local-tts-canary-ids");
+    if (canaryEl) out.nara_canary_user_ids = canaryEl.value.trim();
+    const voicesEl = document.getElementById("adm-local-tts-voices");
+    if (voicesEl) out.nara_enabled_voices = voicesEl.value.trim();
+    const timeoutVal = parseInt(document.getElementById("adm-local-tts-timeout")?.value, 10);
+    if (Number.isFinite(timeoutVal)) out.nara_request_timeout_s = timeoutVal;
+    return out;
+}
+
+function _collectDirtyGpuAccordionSiblings(excludeKeySet) {
+    // Only merge sibling #adm-acc-gpu fields that the user explicitly interacted with (dirty)
+    const allGpuAcc = {
+        ..._collectGpuQuickPayload(),
+        ..._collectFreeGpuPayload(),
+        ..._collectLocalCpuTtsPayload(),
+    };
+    const merged = {};
+    for (const [key, val] of Object.entries(allGpuAcc)) {
+        if (excludeKeySet && excludeKeySet.has(key)) continue;
+        const ids = ADMIN_ALL_SETTINGS_KEY_TO_IDS[key] || [];
+        if (ids.some(id => adminSettingsDirty.has(id) && _isSettingsElDirty(id))) {
+            merged[key] = val;
+        }
+    }
+    return merged;
+}
+
+function _needsGpuCriticalConfirm(payload) {
+    if (!payload || typeof payload !== "object") return false;
+    const modeKeys = [
+        ["gpu_tier_mode", "adm-gpu-mode-sel"],
+        ["recap_gpu_full_mode", "adm-gpu-recap-full-sel"],
+        ["recap_gpu_session_mode", "adm-gpu-recap-session-sel"],
+        ["nara_tts_mode", "adm-local-tts-mode-sel"],
+    ];
+    for (const [key, id] of modeKeys) {
+        if (!(key in payload)) continue;
+        const nextVal = String(payload[key] || "").toLowerCase();
+        if (nextVal !== "all" && nextVal !== "off") continue;
+        if (id in _adminSettingsSavedSnapshot && String(_adminSettingsSavedSnapshot[id] || "").toLowerCase() === nextVal) {
+            continue;
+        }
+        return true;
+    }
+    const zeroCapKeys = [
+        ["recap_gpu_daily_cap_s", "adm-gpu-recap-cap"],
+        ["free_gpu_daily_budget_usd", "adm-fg-budget"],
+        ["free_gpu_max_batches_per_day", "adm-fg-max-batches"],
+    ];
+    for (const [key, id] of zeroCapKeys) {
+        if (!(key in payload)) continue;
+        const n = Number(payload[key]);
+        if (!Number.isFinite(n) || n !== 0) continue;
+        if (id in _adminSettingsSavedSnapshot && Number(_adminSettingsSavedSnapshot[id]) === 0) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+function _clearSavedKeysDirtyState(payload) {
+    if (!payload || typeof payload !== "object") return;
+    for (const key of Object.keys(payload)) {
+        const ids = ADMIN_ALL_SETTINGS_KEY_TO_IDS[key] || [];
+        for (const id of ids) {
+            adminSettingsDirty.delete(id);
+            const el = document.getElementById(id);
+            if (el) _snapshotSettingsEl(el);
+        }
+    }
+    updateAdminSettingsSaveBar();
+}
+
 async function saveAdminSettings() {
     haptic("medium");
     const tutLink = document.getElementById("adm-set-tutorial-link")?.value?.trim();
@@ -4647,8 +4823,10 @@ async function saveAdminSettings() {
         ...(Number.isFinite(parseInt(document.getElementById("adm-local-tts-timeout")?.value, 10))
             ? { nara_request_timeout_s: parseInt(document.getElementById("adm-local-tts-timeout").value, 10) }
             : {}),
+        ..._collectGpuQuickPayload(),
+        ..._collectFreeGpuPayload(),
     };
-    const keyToIds = ADMIN_SETTINGS_KEY_TO_IDS;
+    const keyToIds = ADMIN_ALL_SETTINGS_KEY_TO_IDS;
 
     const hasSnapshot = Object.keys(_adminSettingsSavedSnapshot).length > 0;
     const payload = {};
@@ -4666,6 +4844,7 @@ async function saveAdminSettings() {
     }
 
     updateTutorialUI(fullPayload);
+    const savedGpuAccKey = Object.keys(payload).some(k => k in ADMIN_GPU_ACC_KEY_TO_IDS);
 
     const doSaveSettings = async () => {
         const saveBtn = document.getElementById("btn-save-admin-settings");
@@ -4684,6 +4863,9 @@ async function saveAdminSettings() {
             updateAdminSettingsSaveBar(true);
             showStudioToast((res.data && res.data.message) || t("admin_settings_saved"), "success");
             loadAdminSettings();
+            if (savedGpuAccKey && typeof loadAdminGpuStatus === "function") {
+                loadAdminGpuStatus(false);
+            }
         } catch (e) {
             showStudioToast(adminErrorText("admin_settings_save_err", e.message), "error");
         } finally {
@@ -4707,6 +4889,9 @@ async function saveAdminSettings() {
             oldVal: _adminSettingsSavedSnapshot["adm-set-required-group-id"] || emptyLbl,
             newVal: payload.required_group_id || emptyLbl,
         }));
+    }
+    if (_needsGpuCriticalConfirm(payload)) {
+        warnLines.push(t("adm_confirm_gpu_critical"));
     }
 
     if (warnLines.length) {
@@ -4908,7 +5093,7 @@ async function loadAdminGroupAiConsole(force = false) {
                     const catDisp = catLabelMap[act.category] || String(act.category || "—");
                     return `<div class="admp-card-item adm-gai-action-card">
                         <div class="admp-between">
-                            <div><a href="javascript:void(0)" onclick="admFillUser(${parseInt(act.user_id, 10) || 0})" style="color:#d4af37;font-weight:700">ID ${escapeHtml(String(act.user_id))}</a> · <span class="text-muted">${escapeHtml(catDisp)}</span></div>
+                            <div><a href="javascript:void(0)" onclick="admFillUser(${parseInt(act.user_id, 10) || 0})" class="adm-user-link">ID ${escapeHtml(String(act.user_id))}</a> · <span class="text-muted">${escapeHtml(catDisp)}</span></div>
                             <span class="text-muted">${escapeHtml(timeStr)}</span>
                         </div>
                         <div class="admp-row mt-1">${actionBadge}${banBadge}${actorMeta}</div>
@@ -5132,33 +5317,33 @@ function renderAdminGpuStatus(d) {
     const kVal = Number(rec.k || 1.15).toFixed(3);
     setTxt("adm-gpu-breaker-sub", `k=${kVal} · ${escapeHtml(d.gpu_tier_mode || "off")}`);
 
-    const modeSel = document.getElementById("adm-gpu-mode-sel");
-    if (modeSel && d.gpu_tier_mode) modeSel.value = d.gpu_tier_mode;
-    const accSel = document.getElementById("adm-gpu-account-sel");
-    if (accSel && d.configured_account_setting) accSel.value = d.configured_account_setting;
-    const rfSel = document.getElementById("adm-gpu-recap-full-sel");
+    const paintAndSnapVal = (id, val) => {
+        const el = document.getElementById(id);
+        if (!el || val == null) return;
+        if (!adminSettingsDirty.has(id)) {
+            el.value = String(val);
+            _snapshotSettingsEl(el);
+        }
+    };
+    if (d.gpu_tier_mode) paintAndSnapVal("adm-gpu-mode-sel", d.gpu_tier_mode);
+    if (d.configured_account_setting) paintAndSnapVal("adm-gpu-account-sel", d.configured_account_setting);
     const rfMode = (d.recap_full_gpu && d.recap_full_gpu.mode) || d.recap_gpu_full_mode;
-    if (rfSel && rfMode) rfSel.value = rfMode;
-    const rcEl = document.getElementById("adm-gpu-recap-cap");
+    if (rfMode) paintAndSnapVal("adm-gpu-recap-full-sel", rfMode);
     const rcCap = (d.recap_full_gpu && d.recap_full_gpu.daily_cap_s != null)
         ? d.recap_full_gpu.daily_cap_s
         : d.recap_gpu_daily_cap_s;
-    if (rcEl && rcCap != null) rcEl.value = String(rcCap);
-    const rSessSel = document.getElementById("adm-gpu-recap-session-sel");
+    if (rcCap != null) paintAndSnapVal("adm-gpu-recap-cap", rcCap);
     const rSessMode = (d.recap_full_gpu && d.recap_full_gpu.session_mode) || d.recap_gpu_session_mode;
-    if (rSessSel && rSessMode) rSessSel.value = rSessMode;
-    const rBatchEl = document.getElementById("adm-gpu-recap-batch-size");
+    if (rSessMode) paintAndSnapVal("adm-gpu-recap-session-sel", rSessMode);
     const rBatchSz = (d.recap_full_gpu && d.recap_full_gpu.batch_size != null)
         ? d.recap_full_gpu.batch_size
         : d.recap_gpu_batch_size;
-    if (rBatchEl && rBatchSz != null) rBatchEl.value = String(rBatchSz);
-    const rWorkersEl = document.getElementById("adm-gpu-recap-workers");
+    if (rBatchSz != null) paintAndSnapVal("adm-gpu-recap-batch-size", rBatchSz);
     const rWorkers = (d.recap_full_gpu && d.recap_full_gpu.tts_workers != null)
         ? d.recap_full_gpu.tts_workers
         : d.recap_tts_gpu_workers;
-    if (rWorkersEl && rWorkers != null) rWorkersEl.value = String(rWorkers);
-    const gcEl = document.getElementById("adm-gpu-canary-ids");
-    if (gcEl && d.gpu_canary_user_ids != null) gcEl.value = String(d.gpu_canary_user_ids);
+    if (rWorkers != null) paintAndSnapVal("adm-gpu-recap-workers", rWorkers);
+    if (d.gpu_canary_user_ids != null) paintAndSnapVal("adm-gpu-canary-ids", d.gpu_canary_user_ids);
 
     const jobsEl = document.getElementById("adm-gpu-jobs-list");
     if (jobsEl) {
@@ -5267,7 +5452,10 @@ function renderAdminFreeGpuOverflow(fg) {
     };
     const setVal = (id, v) => {
         const el = document.getElementById(id);
-        if (el && v !== undefined && v !== null) el.value = String(v);
+        if (el && v !== undefined && v !== null && !adminSettingsDirty.has(id)) {
+            el.value = String(v);
+            _snapshotSettingsEl(el);
+        }
     };
 
     const pillEl = document.getElementById("adm-fg-status-pill");
@@ -5352,7 +5540,10 @@ function renderAdminFreeGpuOverflow(fg) {
     );
 
     const masterEl = document.getElementById("adm-fg-enabled-toggle");
-    if (masterEl) masterEl.checked = !!fg.enabled;
+    if (masterEl && !adminSettingsDirty.has("adm-fg-enabled-toggle")) {
+        masterEl.checked = !!fg.enabled;
+        _snapshotSettingsEl(masterEl);
+    }
 
     const pauseBtn = document.getElementById("btn-adm-fg-pause");
     if (pauseBtn) {
@@ -5406,33 +5597,25 @@ function renderAdminFreeGpuOverflow(fg) {
 }
 
 async function saveAdminFreeGpuSettings(btnEl) {
-    const readNum = (id, isInt) => {
-        const el = document.getElementById(id);
-        if (!el || el.value === "" || el.value == null) return undefined;
-        const n = isInt ? parseInt(el.value, 10) : parseFloat(el.value);
-        return Number.isFinite(n) ? n : undefined;
+    const basePayload = _collectFreeGpuPayload();
+    const siblingPayload = _collectDirtyGpuAccordionSiblings(new Set(Object.keys(basePayload)));
+    const payload = { ...basePayload, ...siblingPayload };
+    const doSave = async () => {
+        const r = await _admMutate("/api/admin/settings", { method: "POST", body: payload }, btnEl);
+        if (!r.ok) return;
+        _clearSavedKeysDirtyState(payload);
+        showStudioToast(r.data?.message || _admL("သိမ်းပြီးပါပြီ", "Saved"), "success");
+        await loadAdminGpuStatus(false);
     };
-    const masterEl = document.getElementById("adm-fg-enabled-toggle");
-    const payload = {};
-    if (masterEl) payload.free_gpu_overflow_enabled = !!masterEl.checked;
-    const numMap = [
-        ["adm-fg-budget", "free_gpu_daily_budget_usd", false],
-        ["adm-fg-max-batches", "free_gpu_max_batches_per_day", true],
-        ["adm-fg-batch-size", "free_gpu_batch_size", true],
-        ["adm-fg-backstop-wait", "free_gpu_backstop_wait_s", true],
-        ["adm-fg-backstop-min", "free_gpu_backstop_min_jobs", true],
-        ["adm-fg-min-balance", "free_gpu_min_balance_usd", false],
-        ["adm-fg-per-user", "free_gpu_max_jobs_per_user_per_day", true],
-        ["adm-fg-promote-resumes", "free_gpu_promote_after_resumes", true],
-    ];
-    for (const [id, key, isInt] of numMap) {
-        const v = readNum(id, isInt);
-        if (v !== undefined) payload[key] = v;
+    if (_needsGpuCriticalConfirm(payload)) {
+        return new Promise((resolve) => {
+            showStudioConfirm(t("adm_confirm_gpu_critical"), async () => {
+                await doSave();
+                resolve();
+            });
+        });
     }
-    const r = await _admMutate("/api/admin/settings", { method: "POST", body: payload }, btnEl);
-    if (!r.ok) return;
-    showStudioToast(r.data?.message || _admL("သိမ်းပြီးပါပြီ", "Saved"), "success");
-    await loadAdminGpuStatus(false);
+    await doSave();
 }
 
 async function toggleAdminFreeGpuPause(btnEl) {
@@ -5468,36 +5651,25 @@ function flushAdminFreeGpuQueue(btnEl) {
 }
 
 async function saveAdminGpuQuickSettings(btnEl) {
-    const modeSel = document.getElementById("adm-gpu-mode-sel");
-    const accSel = document.getElementById("adm-gpu-account-sel");
-    const rfSel = document.getElementById("adm-gpu-recap-full-sel");
-    const rcEl = document.getElementById("adm-gpu-recap-cap");
-    const rSessSel = document.getElementById("adm-gpu-recap-session-sel");
-    const rBatchEl = document.getElementById("adm-gpu-recap-batch-size");
-    const rWorkersEl = document.getElementById("adm-gpu-recap-workers");
-    const gcEl = document.getElementById("adm-gpu-canary-ids");
-    const payload = {};
-    if (modeSel && modeSel.value) payload.gpu_tier_mode = modeSel.value;
-    if (accSel && accSel.value) payload.gpu_active_account = accSel.value;
-    if (rfSel && rfSel.value) payload.recap_gpu_full_mode = rfSel.value;
-    if (rcEl && rcEl.value !== "") {
-        const capNum = parseInt(rcEl.value, 10);
-        if (Number.isFinite(capNum)) payload.recap_gpu_daily_cap_s = capNum;
+    const basePayload = _collectGpuQuickPayload();
+    const siblingPayload = _collectDirtyGpuAccordionSiblings(new Set(Object.keys(basePayload)));
+    const payload = { ...basePayload, ...siblingPayload };
+    const doSave = async () => {
+        const r = await _admMutate("/api/admin/settings", { method: "POST", body: payload }, btnEl);
+        if (!r.ok) return;
+        _clearSavedKeysDirtyState(payload);
+        showStudioToast(r.data?.message || _admL("သိမ်းပြီးပါပြီ", "Saved"), "success");
+        await loadAdminGpuStatus(false);
+    };
+    if (_needsGpuCriticalConfirm(payload)) {
+        return new Promise((resolve) => {
+            showStudioConfirm(t("adm_confirm_gpu_critical"), async () => {
+                await doSave();
+                resolve();
+            });
+        });
     }
-    if (rSessSel && rSessSel.value) payload.recap_gpu_session_mode = rSessSel.value;
-    if (rBatchEl && rBatchEl.value !== "") {
-        const batchNum = parseInt(rBatchEl.value, 10);
-        if (Number.isFinite(batchNum)) payload.recap_gpu_batch_size = batchNum;
-    }
-    if (rWorkersEl && rWorkersEl.value !== "") {
-        const wNum = parseInt(rWorkersEl.value, 10);
-        if (Number.isFinite(wNum)) payload.recap_tts_gpu_workers = wNum;
-    }
-    if (gcEl) payload.gpu_canary_user_ids = (gcEl.value || "").trim();
-    const r = await _admMutate("/api/admin/settings", { method: "POST", body: payload }, btnEl);
-    if (!r.ok) return;
-    showStudioToast(r.data?.message || _admL("သိမ်းပြီးပါပြီ", "Saved"), "success");
-    await loadAdminGpuStatus(false);
+    await doSave();
 }
 
 window.loadAdminGpuStatus = loadAdminGpuStatus;

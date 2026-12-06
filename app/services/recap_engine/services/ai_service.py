@@ -3,11 +3,14 @@
 Proxy: GEMINI_PROXY in the .env file wins (e.g. http://127.0.0.1:10808, or "none" for direct).
 Without it a local v2rayN proxy on 127.0.0.1:10808 is used when it is running, else direct.
 """
+import logging
 import os
 import socket
 
 from google import genai
 from google.genai import types  # noqa: F401  (the planner reads ai_service.types)
+
+logger = logging.getLogger(__name__)
 
 _LOCAL_PROXY = "http://127.0.0.1:10808"
 
@@ -35,7 +38,10 @@ class AIService:
             except Exception:
                 pass
         if not self.api_key:
-            raise ValueError("⚠️ GEMINI_API_KEY မတွေ့ပါ! .env ဖိုင်ကို စစ်ဆေးပါ။")
+            logger.error(
+                "AIService init failed: GEMINI_API_KEY is missing from environment and key pool."
+            )
+            raise ValueError("AI service temporarily unavailable")
         self.proxy = gemini_proxy()
         if self.proxy:
             try:

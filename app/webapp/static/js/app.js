@@ -252,6 +252,7 @@ window.blockedLinkInfo = blockedLinkInfo;
 function displayJobError(raw) {
     const s = (raw == null ? '' : String(raw)).trim();
     if (!s) return '';
+    if (/GEMINI_API_KEY|\.env\b/i.test(s)) return t('service_unavailable_neutral');
     if (s.startsWith('⚠️')) return localizeServerText(s.replace(/^⚠️\s*/, ''));
     const info = blockedLinkInfo(s);
     if (info.blocked) {
@@ -3900,6 +3901,9 @@ async function toggleLanguage() {
     if (typeof loadVipWalletHistory === "function" && (_vipOrdersLoaded || document.getElementById("tab-profile")?.classList.contains("active"))) {
         loadVipWalletHistory(true);
     }
+    if (typeof loadUserHistory === "function" && (window.__historyLoadedOnce || document.getElementById("tab-history")?.classList.contains("active"))) {
+        loadUserHistory();
+    }
     if (state && state.user && typeof paintHomeTilePeriods === "function") {
         paintHomeTilePeriods(state.user, window._lastTtsQuota || null);
     }
@@ -4121,17 +4125,34 @@ function renderCuratedVoices() {
         errBox.classList.add("hidden");
     }
 
+    const populateGrouped = (selEl, arr) => {
+        const freeItems = arr.filter(v => v && v.tier_required === "free");
+        const vipItems = arr.filter(v => !v || v.tier_required !== "free");
+        const groups = [
+            [freeItems, "voice_group_free"],
+            [vipItems, "voice_group_vip"],
+        ];
+        groups.forEach(([items, lblKey]) => {
+            if (!items.length) return;
+            const og = document.createElement("optgroup");
+            og.label = t(lblKey);
+            og.setAttribute("data-i18n-label", lblKey);
+            items.forEach(v => {
+                const opt = document.createElement("option");
+                opt.value = v.id;
+                opt.textContent = formatPersonaOptionLabel(v);
+                og.appendChild(opt);
+            });
+            selEl.appendChild(og);
+        });
+    };
+
     const voiceSel = document.getElementById("voice-persona-select");
     if (voiceSel) {
         voiceSel.innerHTML = "";
         const list = filtered.length ? filtered : voices;
-        list.forEach(v => {
-            const opt = document.createElement("option");
-            opt.value = v.id;
-            opt.textContent = formatPersonaOptionLabel(v);
-            voiceSel.appendChild(opt);
-        });
-        const hasVal = Array.from(voiceSel.options).some(o => o.value === state.selectedPersona);
+        populateGrouped(voiceSel, list);
+        const hasVal = list.some(v => v && v.id === state.selectedPersona);
         if (hasVal) {
             voiceSel.value = state.selectedPersona;
         } else if (list.length) {
@@ -4154,17 +4175,12 @@ function renderCuratedVoices() {
     const recapSel = document.getElementById("recap-persona-select");
     if (recapSel && voices.length) {
         recapSel.innerHTML = "";
-        voices.forEach(v => {
-            const opt = document.createElement("option");
-            opt.value = v.id;
-            opt.textContent = formatPersonaOptionLabel(v);
-            recapSel.appendChild(opt);
-        });
+        populateGrouped(recapSel, voices);
         const chosenRecap = state.recapVoice || getDefaultPersonaSlug();
-        if (Array.from(recapSel.options).some(o => o.value === chosenRecap)) {
+        if (voices.some(v => v && v.id === chosenRecap)) {
             recapSel.value = chosenRecap;
-        } else if (recapSel.options.length) {
-            state.recapVoice = recapSel.options[0].value;
+        } else if (voices.length) {
+            state.recapVoice = voices[0].id;
             recapSel.value = state.recapVoice;
         }
         if (typeof resyncRecapPersonaSelect === "function") resyncRecapPersonaSelect();
@@ -4318,7 +4334,11 @@ window.togglePersonaPicker = togglePersonaPicker;
 async function loadCuratedVoices() {
     try {
         const res = await fetchWithTimeout("/api/voices/curated", { headers: getAuthHeaders() });
-        if (!res.ok) throw new Error(`curated ${res.status}`);
+        if (!res.ok) {
+            const err = new Error(`curated ${res.status}`);
+            err.httpStatus = res.status;
+            throw err;
+        }
         const voices = await res.json();
         state.curatedVoices = voices;
         renderCuratedVoices();
@@ -4326,7 +4346,11 @@ async function loadCuratedVoices() {
         console.warn("Could not load curated voices:", e);
         const errBox = document.getElementById("voice-persona-load-error");
         if (errBox && !(state.curatedVoices || []).length) {
-            errBox.innerHTML = `<div class="adm-state-error"><span data-i18n="home_load_error">${escapeHtml(t("home_load_error"))}</span> <button type="button" class="mini-chip" onclick="loadCuratedVoices()" data-i18n="admin_retry">${escapeHtml(t("admin_retry"))}</button></div>`;
+            const st = e && Number(e.httpStatus);
+            const errKey = (st === 401 || st === 403)
+                ? "voice_curated_err_auth"
+                : (st >= 500 ? "voice_curated_err_server" : "voice_curated_err_network");
+            errBox.innerHTML = `<div class="adm-state adm-state-error"><span data-i18n="${errKey}">${escapeHtml(t(errKey))}</span><button type="button" class="mini-chip" onclick="loadCuratedVoices()" data-i18n="admin_retry">${escapeHtml(t("admin_retry"))}</button></div>`;
             errBox.classList.remove("hidden");
         }
     }
@@ -6723,11 +6747,14 @@ function getRecapEstVoiceSeconds() {
     return Math.max(1, Math.ceil(eff * 1.0));
 }
 
+let _lastDualQuoteCreditsCost = null;
+
 function paintRecapDualQuote(creditsCost) {
     const u = state.user;
     const isAdmin = !!(u && u.is_admin);
     const eng = state.recapTtsEngine || "voxcpm";
     const cost = Math.max(0.01, Math.round((Number(creditsCost) || 1) * 100) / 100);
+    _lastDualQuoteCreditsCost = cost;
 
     const creditMathEl = document.getElementById("recap-step4-credit-math");
     const surchargeTag = document.getElementById("recap-quality-max-surcharge-tag");
@@ -6735,12 +6762,14 @@ function paintRecapDualQuote(creditsCost) {
     if (creditMathEl) {
         if (isAdmin) {
             creditMathEl.textContent = t("recap_step4_credit_admin");
-            creditMathEl.classList.remove("hidden");
+            creditMathEl.style.color = "";
+            creditMathEl.classList.remove("vcp-text-err", "hidden");
         } else if (u && typeof u.recap_credits === "number") {
             const before = Math.round(Number(u.available_recap_credits ?? u.recap_credits) * 100) / 100;
             const after = Math.max(0, Math.round((before - cost) * 100) / 100);
             creditMathEl.textContent = tf("recap_step4_credit_math", { before, cost, after });
-            creditMathEl.style.color = before < cost ? "#f87171" : "";
+            creditMathEl.style.color = "";
+            creditMathEl.classList.toggle("vcp-text-err", before < cost);
             creditMathEl.classList.remove("hidden");
         } else {
             creditMathEl.classList.add("hidden");
@@ -6779,7 +6808,8 @@ function paintRecapDualQuote(creditsCost) {
                     est: estMin,
                     after: afterMin,
                 });
-                voiceMathEl.style.color = availSec < estSec ? "#f87171" : "";
+                voiceMathEl.style.color = "";
+                voiceMathEl.classList.toggle("vcp-text-err", availSec < estSec);
                 voiceMathEl.classList.remove("hidden");
             } else {
                 voiceMathEl.classList.add("hidden");
@@ -7162,10 +7192,10 @@ function setupRecapVisualEditor() {
                 durSpan.className = "mini-tag text-danger";
                 const maxM = Math.floor(maxAllowed / 60);
                 const msg = state.user?.is_vip ? tf("recap_over_max_vip", { max: maxM }) : t("recap_over_max_free");
-                durSpan.innerHTML = `⏱️ ${escapeHtml(data.estimated_duration || "00:00")} <span style="color:#ef4444; font-weight:700; margin-left:4px;">(${escapeHtml(msg)})</span>`;
+                durSpan.innerHTML = `⏱️ ${escapeHtml(data.estimated_duration || "00:00")} <span class="vcp-inline-status-err">(${escapeHtml(msg)})</span>`;
             } else {
                 durSpan.className = "mini-tag";
-                durSpan.innerHTML = `⏱️ ${escapeHtml(data.estimated_duration || "00:00")} <span style="color:#10b981; font-weight:700; margin-left:4px;">(${escapeHtml(t("recap_duration_valid") || "Ready")})</span>`;
+                durSpan.innerHTML = `⏱️ ${escapeHtml(data.estimated_duration || "00:00")} <span class="recap-ready-badge vcp-inline-status-ok">(${escapeHtml(t("recap_duration_valid") || "Ready")})</span>`;
             }
         }
         if (subSpan) subSpan.innerText = data.has_subtitles ? t("recap_sub_ready") : t("recap_sub_ai");
@@ -7474,7 +7504,7 @@ function setupRecapVisualEditor() {
             if (isOverLimit) {
                 durSpan.className = "mini-tag text-danger";
                 const tierLabel = state.user?.is_vip ? "VIP" : t("tier_free_label");
-                durSpan.innerHTML = `⏱️ ${esc(data.estimated_duration)} <span style="color:#ef4444; font-weight:700; margin-left:4px;">(${esc(tf("recap_over_limit_label", { tier: tierLabel }))})</span>`;
+                durSpan.innerHTML = `⏱️ ${esc(data.estimated_duration)} <span class="vcp-inline-status-err">(${esc(tf("recap_over_limit_label", { tier: tierLabel }))})</span>`;
                 if (btnStartRecap) {
                     btnStartRecap.disabled = true;
                     btnStartRecap.style.opacity = "0.5";
@@ -7482,7 +7512,7 @@ function setupRecapVisualEditor() {
                 showStudioToast(t("toast_duration_over"), 'warning');
             } else {
                 durSpan.className = "mini-tag";
-                durSpan.innerHTML = `⏱️ ${esc(data.estimated_duration)} <span class="recap-ready-badge" style="color:#10b981; font-weight:700; margin-left:4px;">(${esc(t("recap_upload_ready_badge"))})</span>`;
+                durSpan.innerHTML = `⏱️ ${esc(data.estimated_duration)} <span class="recap-ready-badge vcp-inline-status-ok">(${esc(t("recap_upload_ready_badge"))})</span>`;
                 if (btnStartRecap && !recapJobIsActive()) {
                     btnStartRecap.disabled = false;
                     btnStartRecap.style.opacity = "";
@@ -8770,7 +8800,8 @@ function setupRecapVisualEditor() {
                 innerMovie.style.height = "100%";
                 innerMovie.style.top = "0%";
                 innerMovie.style.left = "0%";
-                innerMovie.style.boxShadow = "none";
+                innerMovie.style.boxShadow = "";
+                innerMovie.classList.remove("has-frame-halo");
                 if (rCropped >= rCanvas) {
                     cropCoverH = 100.0 * zoom;
                     cropCoverW = 100.0 * zoom * (rCropped / rCanvas);
@@ -8788,7 +8819,8 @@ function setupRecapVisualEditor() {
                 innerMovie.style.height = `${effectiveHeight.toFixed(3)}%`;
                 innerMovie.style.top = `${((100 - effectiveHeight) / 2).toFixed(3)}%`;
                 innerMovie.style.left = "0%";
-                innerMovie.style.boxShadow = "0 0 35px rgba(0, 0, 0, 0.9), 0 0 15px rgba(245, 158, 11, 0.25)";
+                innerMovie.style.boxShadow = "";
+                innerMovie.classList.add("has-frame-halo");
             } else {
                 // Cropped picture is narrower/taller than canvas (pillarbox bars on left & right)
                 const effectiveWidth = Math.max(12, Math.min(100, (rCropped / rCanvas) * 100.0));
@@ -8796,7 +8828,8 @@ function setupRecapVisualEditor() {
                 innerMovie.style.width = `${effectiveWidth.toFixed(3)}%`;
                 innerMovie.style.left = `${((100 - effectiveWidth) / 2).toFixed(3)}%`;
                 innerMovie.style.top = "0%";
-                innerMovie.style.boxShadow = "0 0 35px rgba(0, 0, 0, 0.9), 0 0 15px rgba(245, 158, 11, 0.25)";
+                innerMovie.style.boxShadow = "";
+                innerMovie.classList.add("has-frame-halo");
             }
 
             // Exact asymmetric crop + center zoom coordinates inside innerMovie
@@ -10333,6 +10366,14 @@ function setupRecapVisualEditor() {
         const val = btn.querySelector(".t-val");
         if (val) val.innerText = on ? t("toggle_on") : t("toggle_off");
     }
+    window.refreshRecapStep2LocaleToggles = function () {
+        syncToggleBtn("btn-toggle-subs", state.recapBurnSubs);
+        syncToggleBtn("btn-toggle-blur", state.recapBlurSubs);
+        syncToggleBtn("btn-toggle-logo", state.recapLogo);
+        syncToggleBtn("btn-toggle-sub-shadow", !!state.recapSubShadow);
+        syncToggleBtn("btn-toggle-sub-bold", state.recapSubBold !== false);
+        if (typeof updateSubtitleCharsEstimator === "function") updateSubtitleCharsEstimator();
+    };
     // Batch AM (S9 cosmetic): while the source-subtitle Blur toggle
     function syncBlurSlidersEnabled() {
         const off = state.recapBlurSubs === false;
@@ -12198,30 +12239,37 @@ async function loadVipWalletHistory(force) {
     if (_vipOrdersLoaded && !force) return;
     _vipOrdersLoaded = true;
     const gEl = document.getElementById("vip-grants-list");
+    let hadErr = false;
+    const retryStrip = `<div class="adm-state adm-state-error"><span data-i18n="admin_load_error">${escapeHtml(t("admin_load_error"))}</span><button type="button" class="mini-chip" onclick="loadVipWalletHistory(true)" data-i18n="admin_retry">${escapeHtml(t("admin_retry"))}</button></div>`;
     if (gEl) {
         try {
             const rw = await fetchWithTimeout("/api/wallet/summary", { headers: getAuthHeaders() });
-            if (rw.ok) {
-                const wd = await rw.json();
-                gEl.innerHTML = renderGrantsRowsHtml(wd.grants || []);
-            }
-        } catch (e) { gEl.innerHTML = `<p class="text-muted text-xs">—</p>`; }
+            if (!rw.ok) throw new Error(`wallet ${rw.status}`);
+            const wd = await rw.json();
+            gEl.innerHTML = renderGrantsRowsHtml(wd.grants || []);
+        } catch (e) {
+            hadErr = true;
+            gEl.innerHTML = retryStrip;
+        }
     }
     const ordEl = document.getElementById("vip-orders-list");
     if (ordEl) {
         try {
             const r = await fetchWithTimeout("/api/vip/orders", { headers: getAuthHeaders() });
-            if (r.ok) {
-                const d = await r.json();
-                const list = d.orders || [];
-                ordEl.innerHTML = list.length ? list.map(o => `
+            if (!r.ok) throw new Error(`orders ${r.status}`);
+            const d = await r.json();
+            const list = d.orders || [];
+            ordEl.innerHTML = list.length ? list.map(o => `
                     <div class="vcp-tx-row">
                         <div><b>${escapeHtml(o.package_name || o.package_code)}</b><br><span class="text-xs text-muted">${admFmtDate(o.created_at)} • ${(o.amount_mmk || 0).toLocaleString()} MMK</span></div>
                         <span class="badge-status ${String(o.status || "").toLowerCase()}">${escapeHtml(o.status)}</span>
                     </div>`).join("") : `<p class="text-muted text-xs" data-i18n="admin_empty">${escapeHtml(t("admin_empty"))}</p>`;
-            }
-        } catch (e) { ordEl.innerHTML = `<p class="text-muted text-xs">—</p>`; }
+        } catch (e) {
+            hadErr = true;
+            ordEl.innerHTML = retryStrip;
+        }
     }
+    if (hadErr) _vipOrdersLoaded = false;
     loadVipWalletTx("");
 }
 window.loadVipWalletHistory = loadVipWalletHistory;
@@ -12641,7 +12689,7 @@ function updateTtsCharCount() {
         const rawMax = state.user?.character_limit || (state.user?.is_vip ? (state.user?.character_limit_purchased ?? 15000) : (state.user?.character_limit_free ?? 3000));
         const max = Math.min(Number(rawMax) || 3000, Number(state.user?.tts_character_limit || 15000));
         counter.textContent = `${len} / ${max} ${t("char_counter_unit")}`;
-        counter.style.color = len > max ? "#ef4444" : "var(--text-muted)";
+        counter.style.color = len > max ? "var(--m-err-text, #dc2626)" : "var(--text-muted)";
         syncTtsExcessAndCost(len, max);
     }
 }
@@ -13760,6 +13808,7 @@ function renderHistoryHub() {
     const openRow = container.querySelector(".hub-row.open");
     if (openRow) wireHubDetailAudio(openRow);
 }
+window.renderHistoryHub = renderHistoryHub;
 
 async function loadUserHistory() {
     const container = document.getElementById("hub-history-list");
@@ -14683,6 +14732,12 @@ function refreshPhase1to4LanguageSurfaces() {
         }
         if (typeof window.refreshRecapStep2Summary === "function") {
             window.refreshRecapStep2Summary();
+        }
+        if (typeof window.refreshRecapStep2LocaleToggles === "function") {
+            window.refreshRecapStep2LocaleToggles();
+        }
+        if (typeof paintRecapDualQuote === "function" && (_lastDualQuoteCreditsCost != null || document.getElementById("recap-step4-credit-math")?.textContent)) {
+            paintRecapDualQuote(_lastDualQuoteCreditsCost || 1);
         }
         if (typeof window.ddSyncCustomFontUi === "function") {
             window.ddSyncCustomFontUi();
