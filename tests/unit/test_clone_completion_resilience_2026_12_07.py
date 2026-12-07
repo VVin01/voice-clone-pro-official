@@ -721,3 +721,281 @@ async def test_synthesis_failure_still_marks_failed_and_refunds_unchanged(isolat
             await verify_s.execute(select(WalletReservation).where(WalletReservation.job_id == jid))
         ).scalar_one()
         assert res_row.status == "RELEASED"
+
+
+# ---------------------------------------------------------------------------
+# 8. Production retry ladder preserved + injectable sleep / backoff overrides
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_production_retry_constants_and_injectable_sleep_and_env_override(
+    isolated_db, monkeypatch
+):
+    _engine, maker, _storage = isolated_db
+    # Restore module constants to verify real production ladder is untouched.
+    monkeypatch.undo()
+    assert worker_mod.COMPLETION_RETRY_MAX_ATTEMPTS == 5
+    assert worker_mod.COMPLETION_RETRY_BACKOFF_SECONDS == (5.0, 15.0, 30.0, 60.0)
+    assert worker_mod.DELIVERY_RETRY_MAX_ATTEMPTS == 3
+    assert worker_mod.DELIVERY_RETRY_BACKOFF_SECONDS == (1.0, 3.0)
+
+    # Env override honored by helper without mutating module constants.
+    monkeypatch.setenv("VCP_COMPLETION_RETRY_BACKOFF_SECONDS", "0.25,0.5")
+    assert worker_mod._resolve_retry_backoffs(
+        worker_mod.COMPLETION_RETRY_BACKOFF_SECONDS,
+        env_var="VCP_COMPLETION_RETRY_BACKOFF_SECONDS",
+    ) == (0.25, 0.5)
+    # Explicit override beats env var.
+    assert worker_mod._resolve_retry_backoffs(
+        worker_mod.COMPLETION_RETRY_BACKOFF_SECONDS,
+        override=(0.1, 0.2),
+        env_var="VCP_COMPLETION_RETRY_BACKOFF_SECONDS",
+    ) == (0.1, 0.2)
+    monkeypatch.delenv("VCP_COMPLETION_RETRY_BACKOFF_SECONDS", raising=False)
+
+    # Injectable sleep_fn receives the exact production (5, 15, 30, 60) ladder instantaneously.
+    uid = 700008
+    jid = "vc_resil_sleep_ladder_1"
+    storage = _storage
+    monkeypatch.setattr(settings, "storage_root", storage)
+    monkeypatch.setattr(settings, "instance_primary", True)
+    monkeypatch.setattr(worker_mod, "AsyncSessionLocal", maker)
+    await _seed_voice_job(maker, user_id=uid, job_id=jid, welcome_seconds=300, reserve_seconds=60)
+
+    staged = _write_valid_wav(storage / "dp_refs" / jid / "completed_output.wav", seconds=6.0)
+    meta = {
+        "duration_seconds": 6,
+        "staged_wav_path": str(staged),
+        "out_filename": f"{jid}.wav",
+        "model_name": "VoxCPM Cloud",
+        "auto_deliver": False,
+    }
+    recorded_delays: list[float] = []
+
+    async def _record_sleep(delay_s: float) -> None:
+        recorded_delays.append(delay_s)
+
+    async def _always_fail_settle(*_a, **_kw):
+        raise sa_exc.OperationalError("SELECT 1", {}, Exception("transient db down"))
+
+    async with maker() as s:
+        job = await s.get(Job, jid)
+        with patch.object(worker_mod, "settle_job_reservation", side_effect=_always_fail_settle):
+            ok, parked = await worker_mod._complete_synthesized_voice_job(
+                session=s,
+                job=job,
+                bot=None,
+                job_id=jid,
+                user_id=uid,
+                target_chat_id=uid,
+                target_msg_id=None,
+                meta=meta,
+                prior_dp_choice_state=None,
+                sleep_fn=_record_sleep,
+            )
+
+    assert ok is False and parked is True
+    assert recorded_delays == [5.0, 15.0, 30.0, 60.0]
+
+
+# ---------------------------------------------------------------------------
+# 9. Secondary worker cloud-sync failure -> parks resumable -> resumes cleanly
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_secondary_worker_cloud_sync_failure_parks_and_resumes_without_resynthesis(
+    isolated_db, monkeypatch
+):
+    _engine, maker, _storage = isolated_db
+    uid = 700009
+    jid = "vc_resil_sec_sync_1"
+    await _seed_voice_job(maker, user_id=uid, job_id=jid, welcome_seconds=300, reserve_seconds=60)
+
+    monkeypatch.setattr(settings, "instance_primary", False)
+    monkeypatch.setattr(settings, "worker_token", "wk-secondary-test")
+
+    synth_calls = 0
+
+    def _fake_synth(self_eng, *, output_wav: Path, **_kw):
+        nonlocal synth_calls
+        synth_calls += 1
+        return _write_valid_wav(Path(output_wav), seconds=14.0)
+
+    upload_attempts = 0
+    cloud_up = {"ok": False}
+
+    async def _flaky_cloud_sync(_jid: str, _path: Path) -> bool:
+        nonlocal upload_attempts
+        upload_attempts += 1
+        return cloud_up["ok"]
+
+    bot1 = _mock_bot()
+    async with maker() as s:
+        job = await s.get(Job, jid)
+        job.auto_deliver = False  # Mini App job: cloud copy is required for delivery
+        with (
+            patch.object(vox_mod.VoxCPMEngine, "synthesize", _fake_synth),
+            patch("app.worker.get_wav_duration_seconds", return_value=14),
+            patch("app.worker.sync_output_to_cloud", side_effect=_flaky_cloud_sync),
+        ):
+            ok1 = await worker_mod.process_single_job(session=s, job=job, bot=bot1)
+
+    assert ok1 is False
+    assert synth_calls == 1
+    assert upload_attempts == worker_mod.COMPLETION_RETRY_MAX_ATTEMPTS
+    assert worker_mod.has_staged_clone_completion(jid) is True
+
+    async with maker() as verify_s:
+        parked = await verify_s.get(Job, jid)
+        assert parked.status == JobStatus.WAITING_CHOICE.value
+        assert vc_mod.is_completion_pending_state(vc_mod.parse_choice_state(parked.voice_choice_state))
+        bal_mid = await ledger_mod.get_minute_balance(verify_s, uid)
+        assert bal_mid.welcome_seconds == 300
+        assert bal_mid.reserved_welcome_seconds == 60
+
+    # Cloud web recovers; sweep re-queues; next worker pass uploads & completes with 0 re-synthesis.
+    cloud_up["ok"] = True
+    sweep_res = await vc_mod.sweep_parked_jobs(bot=None)
+    assert sweep_res["resumed"] == 1
+
+    async with maker() as s:
+        claimed = await queue_mod.claim_next_queued_job(s, engine_filter="voxcpm")
+        assert claimed is not None and claimed.id == jid
+
+    bot2 = _mock_bot()
+    async with maker() as s:
+        resumed = await s.get(Job, jid)
+        with (
+            patch.object(
+                vox_mod.VoxCPMEngine,
+                "synthesize",
+                side_effect=AssertionError("MUST NOT re-synthesize on cloud-sync resume!"),
+            ),
+            patch("app.worker.sync_output_to_cloud", side_effect=_flaky_cloud_sync),
+        ):
+            ok2 = await worker_mod.process_single_job(session=s, job=resumed, bot=bot2)
+
+    assert ok2 is True
+    assert synth_calls == 1
+    assert upload_attempts == worker_mod.COMPLETION_RETRY_MAX_ATTEMPTS + 1
+    assert worker_mod.has_staged_clone_completion(jid) is False
+
+    async with maker() as verify_s:
+        done = await verify_s.get(Job, jid)
+        assert done.status == JobStatus.SUCCESS.value
+        assert done.seconds_consumed == 14
+        bal_end = await ledger_mod.get_minute_balance(verify_s, uid)
+        assert bal_end.welcome_seconds == 300 - 14
+        assert bal_end.reserved_welcome_seconds == 0
+
+
+# ---------------------------------------------------------------------------
+# 10. sync_output_to_cloud URL fallback & X-Origin-Secret + cancel short-circuit
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sync_output_to_cloud_uses_settings_mini_app_url_and_origin_secret(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "instance_primary", False)
+    monkeypatch.setattr(settings, "worker_token", "wk-url-test")
+    monkeypatch.setattr(settings, "mini_app_url", "https://vcp-web.example.test/")
+    monkeypatch.setattr(settings, "cf_origin_secret", "origin-sec-123")
+    monkeypatch.delenv("RENDER_EXTERNAL_URL", raising=False)
+    monkeypatch.delenv("MINI_APP_URL", raising=False)
+
+    wav = _write_valid_wav(tmp_path / "out.wav", seconds=2.0)
+    captured: dict[str, object] = {}
+
+    class _FakeResp:
+        is_success = True
+        status_code = 200
+        text = "ok"
+
+    class _FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, *, files=None, headers=None):
+            captured["url"] = url
+            captured["headers"] = dict(headers or {})
+            return _FakeResp()
+
+    with patch("httpx.AsyncClient", _FakeClient):
+        ok = await worker_mod.sync_output_to_cloud("job-url-1", wav)
+
+    assert ok is True
+    assert captured["url"] == "https://vcp-web.example.test/api/internal/worker/upload-result/job-url-1"
+    assert captured["headers"]["X-Worker-Token"] == "wk-url-test"
+    assert captured["headers"]["X-Worker-Defer-Status"] == "1"
+    assert captured["headers"]["X-Origin-Secret"] == "origin-sec-123"
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_failing_cloud_sync_exits_cancelled_without_retries(
+    isolated_db, monkeypatch
+):
+    from sqlalchemy import update
+
+    _engine, maker, _storage = isolated_db
+    uid = 700010
+    jid = "vc_resil_cancel_sync_1"
+    await _seed_voice_job(maker, user_id=uid, job_id=jid, welcome_seconds=300, reserve_seconds=60)
+
+    monkeypatch.setattr(settings, "instance_primary", False)
+    monkeypatch.setattr(settings, "worker_token", "wk-cancel-sync")
+
+    sync_calls = 0
+
+    async def _cancel_and_fail_upload(_jid: str, _path: Path) -> bool:
+        nonlocal sync_calls
+        sync_calls += 1
+        async with maker() as cs:
+            await cs.execute(update(Job).where(Job.id == _jid).values(status=JobStatus.CANCELLED.value))
+            await cs.commit()
+        return False  # Simulates 409 from upload_worker_job_result on CANCELLED row
+
+    def _fake_synth(self_eng, *, output_wav: Path, **_kw):
+        return _write_valid_wav(Path(output_wav), seconds=8.0)
+
+    async with maker() as s:
+        job = await s.get(Job, jid)
+        with (
+            patch.object(vox_mod.VoxCPMEngine, "synthesize", _fake_synth),
+            patch("app.worker.get_wav_duration_seconds", return_value=8),
+            patch("app.worker.sync_output_to_cloud", side_effect=_cancel_and_fail_upload),
+        ):
+            ok = await worker_mod.process_single_job(session=s, job=job, bot=_mock_bot())
+
+    assert ok is False
+    assert sync_calls == 1  # Zero retry loops burned on a cancelled job!
+    async with maker() as verify_s:
+        row = await verify_s.get(Job, jid)
+        assert row.status == JobStatus.CANCELLED.value
+        bal = await ledger_mod.get_minute_balance(verify_s, uid)
+        assert bal.welcome_seconds == 300
+        assert bal.reserved_welcome_seconds == 0
+
+
+# ---------------------------------------------------------------------------
+# 11. Test harness .env isolation (VPS Gate 1 parity)
+# ---------------------------------------------------------------------------
+
+
+def test_conftest_isolates_settings_from_dotenv_while_honoring_os_environ(monkeypatch):
+    from app.config.settings import Settings
+
+    assert Settings.model_config.get("env_file") is None
+    assert settings.instance_primary is True
+    assert settings.worker_token == ""
+    monkeypatch.setenv("MINI_APP_URL", "https://env-check.example.test")
+    assert Settings().mini_app_url == "https://env-check.example.test"

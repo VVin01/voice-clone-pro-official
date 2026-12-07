@@ -323,7 +323,12 @@ async def sync_output_to_cloud(job_id: str, file_path: Path) -> bool:
     worker_token = (getattr(settings, "worker_token", "") or "").strip()
     if not worker_token:
         return True
-    cloud_url = os.getenv("RENDER_EXTERNAL_URL", "").strip() or os.getenv("MINI_APP_URL", "").strip() or "https://voice-clone-studio-c1er.onrender.com"
+    cloud_url = (
+        os.getenv("RENDER_EXTERNAL_URL", "").strip()
+        or os.getenv("MINI_APP_URL", "").strip()
+        or (getattr(settings, "mini_app_url", "") or "").strip()
+        or "https://voice-clone-studio-c1er.onrender.com"
+    ).rstrip("/")
     if not file_path or not file_path.is_file():
         return False
     is_mp4 = file_path.suffix.lower() == ".mp4"
@@ -338,6 +343,9 @@ async def sync_output_to_cloud(job_id: str, file_path: Path) -> bool:
                     "X-Worker-Token": worker_token,
                     "X-Worker-Defer-Status": "1",
                 }
+                cf_secret = (getattr(settings, "cf_origin_secret", "") or "").strip()
+                if cf_secret:
+                    headers["X-Origin-Secret"] = cf_secret
                 url = f"{cloud_url}/api/internal/worker/upload-result/{job_id}"
                 resp = await client.post(url, files=files, headers=headers)
                 if resp.is_success:
@@ -588,6 +596,38 @@ COMPLETION_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
 # 3 attempts total (0s + 1s + 3s = 4s).
 DELIVERY_RETRY_MAX_ATTEMPTS = 3
 DELIVERY_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 3.0)
+# Injectable async sleep hook for completion/delivery retry loops.
+# Production leaves this None (uses real `asyncio.sleep` with the full 5/15/30/60s ladder).
+_completion_sleep_fn: Any = None
+
+
+def _resolve_retry_backoffs(
+    default_backoffs: tuple[float, ...],
+    *,
+    override: tuple[float, ...] | list[float] | None = None,
+    env_var: str = "",
+) -> tuple[float, ...]:
+    """Return effective retry backoff ladder, honoring explicit injection or env override.
+
+    Production leaves `override=None` and `env_var` unset, preserving the exact
+    production defaults (`(5.0, 15.0, 30.0, 60.0)` and `(1.0, 3.0)`).
+    """
+    if override is not None:
+        return tuple(max(0.0, float(x)) for x in override)
+    if env_var:
+        raw = (os.getenv(env_var, "") or "").strip()
+        if raw:
+            try:
+                parsed = tuple(
+                    max(0.0, float(tok.strip()))
+                    for tok in raw.split(",")
+                    if tok.strip()
+                )
+                if parsed:
+                    return parsed
+            except ValueError:
+                pass
+    return tuple(default_backoffs)
 
 
 def _safe_orm_attr(obj: Any, attr: str, default: Any = None) -> Any:
@@ -1036,6 +1076,9 @@ async def _deliver_completed_voice_job(
     target_msg_id: int | None,
     audio_source_path: Path,
     meta: dict[str, Any],
+    max_attempts: int | None = None,
+    backoff_seconds: tuple[float, ...] | list[float] | None = None,
+    sleep_fn: Any = None,
 ) -> bool:
     """Deliver a completed voice job to Telegram with bounded retry and ZERO DB IO."""
     if not (bot and target_chat_id):
@@ -1054,12 +1097,19 @@ async def _deliver_completed_voice_job(
     fallback_note = t("worker_fallback_note", lang) if used_fallback else ""
     trim_note = t("worker_ref_trim_note", lang) if reference_trimmed else ""
 
-    max_attempts = max(1, int(DELIVERY_RETRY_MAX_ATTEMPTS))
-    backoffs = tuple(DELIVERY_RETRY_BACKOFF_SECONDS)
+    eff_max_attempts = max(
+        1, int(DELIVERY_RETRY_MAX_ATTEMPTS if max_attempts is None else max_attempts)
+    )
+    backoffs = _resolve_retry_backoffs(
+        DELIVERY_RETRY_BACKOFF_SECONDS,
+        override=backoff_seconds,
+        env_var="VCP_DELIVERY_RETRY_BACKOFF_SECONDS",
+    )
+    _sleep = sleep_fn if sleep_fn is not None else (_completion_sleep_fn or asyncio.sleep)
     delivered = False
 
     if auto_deliver:
-        for attempt in range(1, max_attempts + 1):
+        for attempt in range(1, eff_max_attempts + 1):
             try:
                 if audio_source_path.stat().st_size > _effective_telegram_send_limit_bytes():
                     from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
@@ -1119,7 +1169,7 @@ async def _deliver_completed_voice_job(
                     await safe_edit_status(bot, target_chat_id, target_msg_id, t("status_completed", lang))
                 break
             except Exception as send_err:
-                if _is_permanent_telegram_delivery_error(send_err) or attempt >= max_attempts:
+                if _is_permanent_telegram_delivery_error(send_err) or attempt >= eff_max_attempts:
                     logger.warning("Failed to deliver audio via Telegram for job %s: %s", job_id, send_err)
                     break
                 delay_s = float(backoffs[min(attempt - 1, len(backoffs) - 1)]) if backoffs else 0.0
@@ -1127,14 +1177,14 @@ async def _deliver_completed_voice_job(
                     "Transient Telegram audio delivery failure for job %s (attempt %d/%d, retry in %.1fs): %s",
                     job_id,
                     attempt,
-                    max_attempts,
+                    eff_max_attempts,
                     delay_s,
                     send_err,
                 )
                 if delay_s > 0:
-                    await asyncio.sleep(delay_s)
+                    await _sleep(delay_s)
     else:
-        for attempt in range(1, max_attempts + 1):
+        for attempt in range(1, eff_max_attempts + 1):
             try:
                 app_url = settings.mini_app_url
                 kb = build_voice_completion_keyboard(lang, job_id=job_id, app_url=app_url)
@@ -1161,7 +1211,7 @@ async def _deliver_completed_voice_job(
                     pass
                 break
             except Exception as notify_err:
-                if _is_permanent_telegram_delivery_error(notify_err) or attempt >= max_attempts:
+                if _is_permanent_telegram_delivery_error(notify_err) or attempt >= eff_max_attempts:
                     logger.warning("Could not send completion alert to user %s: %s", target_chat_id, notify_err)
                     break
                 delay_s = float(backoffs[min(attempt - 1, len(backoffs) - 1)]) if backoffs else 0.0
@@ -1169,12 +1219,12 @@ async def _deliver_completed_voice_job(
                     "Transient Telegram alert failure for job %s (attempt %d/%d, retry in %.1fs): %s",
                     job_id,
                     attempt,
-                    max_attempts,
+                    eff_max_attempts,
                     delay_s,
                     notify_err,
                 )
                 if delay_s > 0:
-                    await asyncio.sleep(delay_s)
+                    await _sleep(delay_s)
         if target_msg_id:
             await safe_edit_status(bot, target_chat_id, target_msg_id, t("status_completed", lang))
 
@@ -1192,6 +1242,9 @@ async def _complete_synthesized_voice_job(
     target_msg_id: int | None,
     meta: dict[str, Any],
     prior_dp_choice_state: dict[str, Any] | None,
+    max_attempts: int | None = None,
+    backoff_seconds: tuple[float, ...] | list[float] | None = None,
+    sleep_fn: Any = None,
 ) -> tuple[bool, bool]:
     """Resilient completion sequence after synthesis has written & validated the output audio.
 
@@ -1211,8 +1264,15 @@ async def _complete_synthesized_voice_job(
     """
     from types import SimpleNamespace
 
-    max_attempts = max(1, int(COMPLETION_RETRY_MAX_ATTEMPTS))
-    backoffs = tuple(COMPLETION_RETRY_BACKOFF_SECONDS)
+    eff_max_attempts = max(
+        1, int(COMPLETION_RETRY_MAX_ATTEMPTS if max_attempts is None else max_attempts)
+    )
+    backoffs = _resolve_retry_backoffs(
+        COMPLETION_RETRY_BACKOFF_SECONDS,
+        override=backoff_seconds,
+        env_var="VCP_COMPLETION_RETRY_BACKOFF_SECONDS",
+    )
+    _sleep = sleep_fn if sleep_fn is not None else (_completion_sleep_fn or asyncio.sleep)
     duration_seconds = int(meta.get("duration_seconds") or 0)
     used_fallback = bool(meta.get("used_fallback"))
     reference_trimmed = bool(meta.get("reference_trimmed"))
@@ -1232,7 +1292,7 @@ async def _complete_synthesized_voice_job(
         Path(str(meta["permanent_wav_path"])) if meta.get("permanent_wav_path") else None
     )
 
-    for attempt in range(1, max_attempts + 1):
+    for attempt in range(1, eff_max_attempts + 1):
         try:
             # 1. Pure async scalar SELECT — never expires `job` on DB timeout.
             db_row = (
@@ -1288,20 +1348,9 @@ async def _complete_synthesized_voice_job(
             if not meta.get("cloud_sync_done"):
                 await _end_clean_readonly_txn(session)
                 synced = await sync_output_to_cloud(job_id, staged_wav)
-                if (
-                    not synced
-                    and not getattr(settings, "instance_primary", True)
-                    and (getattr(settings, "worker_token", "") or "").strip()
-                ):
-                    raise RuntimeError("Failed to upload rendered output to cloud server")
-                meta["cloud_sync_done"] = True
-                meta["cloud_synced"] = bool(synced)
-                try:
-                    _save_staged_clone_completion(job_id, meta)
-                except Exception:
-                    pass
 
-                # Batch AJ (H5): re-check cancel after cloud sync before billing.
+                # Batch AJ (H5): re-check cancel after cloud sync BEFORE raising on sync failure
+                # or billing, so a job cancelled during upload exits immediately without retries.
                 post_sync_status = (
                     await session.execute(select(Job.status).where(Job.id == job_id))
                 ).scalar_one_or_none()
@@ -1325,6 +1374,19 @@ async def _complete_synthesized_voice_job(
                     _sync_job_scalars(job, {"status": JobStatus.CANCELLED.value})
                     _cleanup_staged_clone_completion(job_id)
                     return False, False
+
+                if (
+                    not synced
+                    and not getattr(settings, "instance_primary", True)
+                    and (getattr(settings, "worker_token", "") or "").strip()
+                ):
+                    raise RuntimeError("Failed to upload rendered output to cloud server")
+                meta["cloud_sync_done"] = True
+                meta["cloud_synced"] = bool(synced)
+                try:
+                    _save_staged_clone_completion(job_id, meta)
+                except Exception:
+                    pass
 
             # 3. Single atomic DB transaction: custom voice label -> debit (idempotent) ->
             #    telemetry -> outputs/ copy -> conditional status=SUCCESS commit.
@@ -1560,20 +1622,20 @@ async def _complete_synthesized_voice_job(
                 _cleanup_staged_clone_completion(job_id)
                 raise
             await _rollback_preserving_scalars_worker(session)
-            if attempt < max_attempts:
+            if attempt < eff_max_attempts:
                 delay_s = float(backoffs[min(attempt - 1, len(backoffs) - 1)]) if backoffs else 0.0
                 logger.warning(
                     "clone_completion_retry job=%s user=%s attempt=%d/%d delay_s=%.1f err=%s: %s",
                     job_id,
                     user_id,
                     attempt,
-                    max_attempts,
+                    eff_max_attempts,
                     delay_s,
                     type(comp_exc).__name__,
                     comp_exc,
                 )
                 if delay_s > 0:
-                    await asyncio.sleep(delay_s)
+                    await _sleep(delay_s)
                 continue
             await _park_completion_pending_job(
                 session=session,
@@ -1609,6 +1671,7 @@ async def _complete_synthesized_voice_job(
         target_msg_id=target_msg_id,
         audio_source_path=audio_source_path,
         meta=meta,
+        sleep_fn=sleep_fn,
     )
 
     # Batch DP: a resumed congestion-parked job that has now completed — retire its choice buttons.

@@ -1,7 +1,22 @@
+import asyncio
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy import event
+
+# Isolate the test suite from any gitignored `.env` present in the checkout root
+# (e.g. VPS `/opt/vcp/.env` mounted at `/src/.env` in Gate 1 containers run
+# without `--env-file`). `pydantic-settings` reads `ROOT / ".env"` by default,
+# which otherwise leaks production `INSTANCE_PRIMARY=0`, `WORKER_TOKEN`,
+# `MINI_APP_URL`, `HF_TOKENS`, `RECAP_GPU_*`, etc. into unit tests while leaving
+# `os.environ` empty. Explicit `os.environ` / `monkeypatch.setenv(...)` still apply.
+from app.config import settings as _app_settings
+from app.config.settings import Settings as _AppSettings
+
+_AppSettings.model_config["env_file"] = None
+_clean_test_settings = _AppSettings(_env_file=None)
+for _field_name in _AppSettings.model_fields:
+    object.__setattr__(_app_settings, _field_name, getattr(_clean_test_settings, _field_name))
 
 from app.db.base import Base
 from app.services.i18n import load_locales
@@ -68,6 +83,14 @@ def restore_settings():
     orig_webhook_secret = getattr(settings, "telegram_webhook_secret", "")
     orig_webhook_path = getattr(settings, "bot_webhook_path", "/telegram/webhook")
     orig_public_base_url = getattr(settings, "public_base_url", "")
+    orig_instance_primary = getattr(settings, "instance_primary", True)
+    orig_worker_token = getattr(settings, "worker_token", "")
+    orig_mini_app_url = getattr(settings, "mini_app_url", "https://voice-clone-studio-c1er.onrender.com")
+    orig_cf_origin_secret = getattr(settings, "cf_origin_secret", "")
+    orig_recap_gpu_full_mode = getattr(settings, "recap_gpu_full_mode", "off")
+    orig_recap_gpu_escalation = getattr(settings, "recap_gpu_escalation_enabled", False)
+    orig_recap_gpu_daily_cap_s = getattr(settings, "recap_gpu_daily_cap_s", 7200)
+    orig_gpu_tier_mode = getattr(settings, "gpu_tier_mode", "off")
     # Gate IDs too: several gate tests assign them directly on the
     # settings object, and without a restore the "configured" state
     # leaks into later test files (order-dependent failures once entry
@@ -131,6 +154,14 @@ def restore_settings():
     settings.telegram_webhook_secret = orig_webhook_secret
     settings.bot_webhook_path = orig_webhook_path
     settings.public_base_url = orig_public_base_url
+    settings.instance_primary = orig_instance_primary
+    settings.worker_token = orig_worker_token
+    settings.mini_app_url = orig_mini_app_url
+    settings.cf_origin_secret = orig_cf_origin_secret
+    settings.recap_gpu_full_mode = orig_recap_gpu_full_mode
+    settings.recap_gpu_escalation_enabled = orig_recap_gpu_escalation
+    settings.recap_gpu_daily_cap_s = orig_recap_gpu_daily_cap_s
+    settings.gpu_tier_mode = orig_gpu_tier_mode
     try:
         from app.services.hf_pool_ledger import reset_ledger_for_tests
         from app.services.queue import reset_fairness_for_tests
@@ -149,3 +180,25 @@ def restore_settings():
         recent_update_ids.clear()
     except Exception:
         pass
+
+
+@pytest.fixture(autouse=True)
+def fast_completion_retry_sleep():
+    """Keep production retry backoff constants intact while avoiding real wall-clock
+    sleeps inside worker completion/delivery retry loops during tests.
+
+    Individual tests that want to inspect exact sleep durations can pass
+    `sleep_fn=` or override `app.worker._completion_sleep_fn`.
+    """
+    import app.worker as _worker_mod
+
+    orig_sleep = _worker_mod._completion_sleep_fn
+
+    async def _noop_sleep(_delay: float) -> None:
+        await asyncio.sleep(0)
+
+    _worker_mod._completion_sleep_fn = _noop_sleep
+    try:
+        yield
+    finally:
+        _worker_mod._completion_sleep_fn = orig_sleep
