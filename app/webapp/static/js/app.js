@@ -4370,10 +4370,6 @@ if (typeof window !== "undefined") window.openClientVoxcpmLockNotice = openClien
 
 function formatPersonaOptionLabel(v) {
     const shortNm = personaShortName(v && v.name) || (v && v.name) || "";
-    const g = String((v && v.gender) || "").toLowerCase();
-    const suffix = g === "female"
-        ? ` (${t("persona_gender_female")})`
-        : (g === "male" ? ` (${t("persona_gender_male")})` : "");
     const u = state.user;
     const lk = (state && state.voicePoolLock) || (u && u.voice_pool_lock) || null;
     const isFreeUser = !(u && (u.is_vip || u.is_admin));
@@ -4383,7 +4379,7 @@ function formatPersonaOptionLabel(v) {
             : !["kobanyar", "htetmyat", "shoon", "thazin"].includes(String(v.id || "")))
         : false;
     const lockPrefix = (isFreeUser && lk && lk.locked && poolDep) ? "🔒 " : "";
-    return `${lockPrefix}${shortNm}${suffix}`;
+    return `${lockPrefix}${shortNm}`;
 }
 
 function renderCuratedVoices() {

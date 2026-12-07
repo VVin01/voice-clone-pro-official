@@ -14,7 +14,7 @@ admin-DM machinery. What is private-specific lives here:
 
 * the kill switch + tunable limits (own BotSetting keys, default ON
   per the owner's order — the group switch defaults OFF);
-* the prefilter (private chat only; admins/bots/commands skipped);
+* the prefilter (private chat only; bots/commands skipped);
 * the prompt (same protocol, private 1:1 framing, no group context);
 * a SEPARATE ``GroupReplyRateLimiter`` instance — never the group
   singleton, never its persisted state key. The private limiter is
@@ -140,13 +140,6 @@ def prefilter_private_reason(
     if from_user_id is None or from_user_is_bot:
         # Any bot (including this bot itself) is never answered.
         return "bot_or_anonymous_author"
-    try:
-        from app.config import settings
-
-        if settings.is_admin(int(from_user_id)):
-            return "admin_author"
-    except Exception:
-        pass
     if text is None:
         return "no_text"
     stripped = text.strip()

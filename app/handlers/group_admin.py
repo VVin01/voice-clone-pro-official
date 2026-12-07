@@ -1240,6 +1240,7 @@ async def handle_private_message(
             sender_chat_id=message.sender_chat.id if message.sender_chat else None,
         )
         if reason is not None:
+            _log_private_decision(message, user.id if user else None, "prefiltered", reason)
             return
 
         async with _session_or_new(session) as s:

@@ -652,7 +652,7 @@ console.log(JSON.stringify({{
     assert out["freeSwappedPersona"] == "kobanyar"
     assert out["freeSwappedRecap"] == "kobanyar"
     assert out["freeSubMode"] == "curated"
-    assert "👑 VIP" not in out["vipLabel"] and out["vipLabel"] == "ကိုမင်း (ကျား)"
+    assert "👑 VIP" not in out["vipLabel"] and out["vipLabel"] == "ကိုမင်း"
     assert out["lockedVipLabel"].startswith("🔒 ") and "👑 VIP" not in out["lockedVipLabel"]
     assert not out["unlockedLocalLabel"].startswith("🔒 ")
     assert "🔒" not in out["cleanVipLabel"] and "👑" not in out["cleanVipLabel"] and "VIP" not in out["cleanVipLabel"]
