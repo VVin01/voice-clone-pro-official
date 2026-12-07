@@ -8590,6 +8590,7 @@ class EdgeSmartSync:
         needed_gpu_s: float | None = None,
         deferred_stream_park: BaseException | None = None,
         stream_vox_context: dict[str, Any] | None = None,
+        use_full_gpu_recap: bool = False,
     ) -> None:
         self.job_dir = Path(job_dir).resolve()
         self.source_path = Path(source_path).resolve() if source_path else (self.job_dir / "source.mp4")
@@ -8656,6 +8657,7 @@ class EdgeSmartSync:
         self._job_gpu_s_used = 0.0
         self.deferred_stream_park = deferred_stream_park
         self.stream_vox_context = dict(stream_vox_context) if isinstance(stream_vox_context, dict) else None
+        self._use_full_gpu_recap = bool(use_full_gpu_recap)
         # Short pauses: see trim_edge_silence. Trims excessive TTS dead air while keeping natural breath.
         self.short_pauses = True
         self.overlays = dict(overlays or {})
@@ -12478,6 +12480,7 @@ class StreamingNarrationSession:
             needed_gpu_s=self.needed_gpu_s,
             should_stop=self.should_stop,
             log=self.log,
+            use_full_gpu_recap=True,
         )
         self.checkpoint = self._sync_helper._checkpoint_load(self.paths)
         self.checkpoint.setdefault("audio", {})

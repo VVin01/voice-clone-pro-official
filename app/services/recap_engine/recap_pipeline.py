@@ -456,9 +456,16 @@ def run_recap_pipeline(
     # Step 1: PLANNER (Whisper -> Gemini Context -> Translation -> Smart Sync Plan)
     _is_plan_only_phase = str(phase or "full").strip().lower() in ("plan", "script", "script_review")
     _stream_session: Optional[StreamingNarrationSession] = None
+    _use_full_gpu_recap = False
     if str(tts_engine or "").strip().lower() == "voxcpm" and bool(paid_tier) and voice_choice_mode is None:
         try:
             from app.services import gpu_runpod as _gpu_mod
+
+            _use_full_gpu_recap = bool(
+                _gpu_mod.recap_full_gpu_mode_covers_user(
+                    is_paid=bool(paid_tier), is_admin=bool(is_admin), user_id=user_id
+                )
+            )
 
             _warm_ref: str | Path | None = (
                 voxcpm_ref_audio if (voxcpm_ref_audio and Path(voxcpm_ref_audio).is_file()) else None
@@ -960,6 +967,7 @@ def run_recap_pipeline(
         user_id=user_id,
         is_admin=is_admin,
         needed_gpu_s=needed_gpu_s,
+        use_full_gpu_recap=_use_full_gpu_recap,
     )
     runner.voice_volume_percent = 100
     runner.short_pauses = True
