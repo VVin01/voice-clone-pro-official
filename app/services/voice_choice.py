@@ -677,13 +677,44 @@ async def _rollback_preserving_scalars(session) -> None:
                     snapshots.append((obj, cols))
         except Exception:
             snapshots = []
-    await session.rollback()
-    for obj, cols in snapshots:
-        try:
-            for key, val in cols.items():
-                set_committed_value(obj, key, val)
-        except Exception:
-            pass
+    try:
+        await session.rollback()
+    finally:
+        for obj, cols in snapshots:
+            try:
+                for key, val in cols.items():
+                    set_committed_value(obj, key, val)
+            except Exception:
+                pass
+
+
+async def _end_readonly_txn_preserving_scalars(session) -> None:
+    """Release an open read-only transaction before blocking/slow work.
+
+    Pool Hygiene (2026-12-07): ``sweep_parked_jobs`` and ``_sweep_one`` must
+    never hold a DB transaction open across ``asyncio.to_thread(...)`` calls
+    such as ``_hf_ledger.load_pool_state`` or capacity probes. Preserves
+    committed scalar columns on identity-map ORM instances (e.g., ``rows``
+    loaded at the start of ``sweep_parked_jobs``).
+    """
+    if getattr(session, "new", None) or getattr(session, "dirty", None) or getattr(session, "deleted", None):
+        return
+    in_tx_fn = getattr(session, "in_transaction", None)
+    if callable(in_tx_fn) and not in_tx_fn():
+        return
+    sync_sess = getattr(session, "sync_session", None)
+    if sync_sess is not None:
+        tx = sync_sess.get_transaction()
+        if tx is not None and (
+            getattr(tx, "_new", None)
+            or getattr(tx, "_dirty", None)
+            or getattr(tx, "_deleted", None)
+        ):
+            return
+    try:
+        await _rollback_preserving_scalars(session)
+    except Exception:
+        pass
 
 
 async def _cancel_and_refund_parked_job(session, job: Job, state: dict) -> bool:
@@ -1192,6 +1223,7 @@ async def _sweep_one(
                 sweep_ctx["expired_paid"] += 1
             return
 
+        await _end_readonly_txn_preserving_scalars(session)
         if await asyncio.to_thread(planner_quota_capacity_available):
             if await _flip_to_queued(session, job, state):
                 counts["resumed"] += 1
@@ -1222,12 +1254,19 @@ async def _sweep_one(
             if sweep_ctx is not None:
                 sweep_ctx["resumed_free" if is_free else "resumed_paid"] += 1
             logger.info(
-                "clone_completion_resume job=%s user=%s tier=%s wait_s=%.1f",
+                "completion_pending_resume kind=%s job=%s user=%s tier=%s wait_s=%.1f",
+                kind_lbl,
                 job.id,
                 job.user_id,
                 tier_lbl,
                 wait_s,
             )
+            if kind_lbl == "tts" or getattr(job, "job_type", None) == "TTS":
+                try:
+                    from app.services.tts_service import execute_tts_job
+                    asyncio.create_task(execute_tts_job(str(job.id)))
+                except Exception:
+                    logger.warning("Failed to dispatch resumed TTS completion %s", job.id, exc_info=True)
         return
 
     if not is_free:
@@ -1283,6 +1322,7 @@ async def _sweep_one(
                 if sweep_ctx is not None:
                     sweep_ctx["still_parked_paid"] += 1
                 return
+        await _end_readonly_txn_preserving_scalars(session)
         if await asyncio.to_thread(_probe_capacity_compat, needed_gpu_s):
             if await _flip_to_queued(session, job, state):
                 counts["resumed"] += 1
@@ -1426,7 +1466,8 @@ async def _sweep_one(
     ctx = sweep_ctx or {}
     pool_st = ctx.get("pool_state")
     if pool_st is None:
-        pool_st = _hf_ledger.load_pool_state(force=True, now_ts=now)
+        await _end_readonly_txn_preserving_scalars(session)
+        pool_st = await asyncio.to_thread(_hf_ledger.load_pool_state, force=True, now_ts=now)
     metrics = ctx.get("metrics")
     if metrics is None:
         metrics = _hf_ledger.compute_pool_metrics(state=pool_st, now_ts=now)
@@ -1461,33 +1502,28 @@ async def _sweep_one(
         all_cooling = not _hf_ledger.has_any_non_cooling_space(state=pool_st, now_ts=now)
     space_ok = not pinned_cooling and not all_cooling
 
-    if (
-        cap_ok
-        and backoff_ok
-        and virt_ok
-        and space_ok
-        and token_ok
-        and await asyncio.to_thread(_probe_capacity_compat, needed_gpu_s)
-    ):
-        if not fg_enabled:
-            state.pop("gpu_overflow", None)
-        if await _flip_to_queued(session, job, state):
-            counts["resumed"] += 1
-            if sweep_ctx is not None:
-                sweep_ctx["resumed_free"] += 1
-                sweep_ctx["free_resumed"] = free_resumed_so_far + 1
-                sweep_ctx["virtual_committed_gpu_s"] = virt_committed + eff_req
-            logger.info(
-                "dp_park_event action=resumed tier=free kind=%s job=%s user=%s wait_s=%.1f needed_gpu_s=%.1f avail_gpu_s=%.1f resume_count=%d",
-                kind_lbl,
-                job.id,
-                job.user_id,
-                wait_s,
-                needed_gpu_s,
-                max(0.0, float(metrics.available_gpu_s) - virt_committed),
-                resume_count + 1,
-            )
-        return
+    if cap_ok and backoff_ok and virt_ok and space_ok and token_ok:
+        await _end_readonly_txn_preserving_scalars(session)
+        if await asyncio.to_thread(_probe_capacity_compat, needed_gpu_s):
+            if not fg_enabled:
+                state.pop("gpu_overflow", None)
+            if await _flip_to_queued(session, job, state):
+                counts["resumed"] += 1
+                if sweep_ctx is not None:
+                    sweep_ctx["resumed_free"] += 1
+                    sweep_ctx["free_resumed"] = free_resumed_so_far + 1
+                    sweep_ctx["virtual_committed_gpu_s"] = virt_committed + eff_req
+                logger.info(
+                    "dp_park_event action=resumed tier=free kind=%s job=%s user=%s wait_s=%.1f needed_gpu_s=%.1f avail_gpu_s=%.1f resume_count=%d",
+                    kind_lbl,
+                    job.id,
+                    job.user_id,
+                    wait_s,
+                    needed_gpu_s,
+                    max(0.0, float(metrics.available_gpu_s) - virt_committed),
+                    resume_count + 1,
+                )
+            return
 
     counts["still_parked"] += 1
     if sweep_ctx is not None:
@@ -1523,6 +1559,7 @@ async def sweep_parked_jobs(bot=None) -> dict:
 
         rows.sort(key=_sort_key)
 
+        await _end_readonly_txn_preserving_scalars(session)
         now_snap = time.time()
         pool_st = await asyncio.to_thread(_hf_ledger.load_pool_state, force=True, now_ts=now_snap)
         metrics = _hf_ledger.compute_pool_metrics(state=pool_st, now_ts=now_snap)

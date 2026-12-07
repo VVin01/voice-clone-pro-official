@@ -993,145 +993,431 @@ async def _deliver_tts_to_chat(job: Job, out_path: Path) -> None:
         logger.warning("TTS job %s chat delivery failed", job.id, exc_info=True)
 
 
+# TTS Completion Resilience (2026-12-07): mirror clone/recap parameters.
+# 5 attempts total (0s + 5s + 15s + 30s + 60s = 110s, ~2 min).
+TTS_COMPLETION_RETRY_MAX_ATTEMPTS = 5
+TTS_COMPLETION_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
+
+
+def _tts_completion_meta_path(job_id: str) -> Path:
+    return Path(settings.storage_root) / "dp_refs" / str(job_id) / "tts_completion_meta.json"
+
+
+def _save_staged_tts_completion(job_id: str, meta: dict) -> None:
+    import json as _json
+    import os as _os
+
+    payload = dict(meta)
+    payload.setdefault("job_id", str(job_id))
+    meta_path = _tts_completion_meta_path(job_id)
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = meta_path.parent / "tts_completion_meta.json.tmp"
+    tmp_path.write_text(_json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    _os.replace(tmp_path, meta_path)
+
+
+def _load_staged_tts_completion(job_id: str) -> dict | None:
+    """Return durable TTS completion payload iff valid metadata and non-empty output WAV exist."""
+    import json as _json
+
+    meta_path = _tts_completion_meta_path(job_id)
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(meta, dict) or str(meta.get("job_id") or "") != str(job_id):
+        return None
+    out_raw = meta.get("out_path")
+    if not out_raw:
+        return None
+    out_p = Path(str(out_raw))
+    if not (out_p.is_file() and out_p.stat().st_size > 0):
+        return None
+    return meta
+
+
+def has_staged_tts_completion(job_id: str) -> bool:
+    """True when `job_id` has validated synthesized TTS audio staged on disk awaiting completion."""
+    return _load_staged_tts_completion(job_id) is not None
+
+
+def _cleanup_staged_tts_completion(job_id: str) -> None:
+    meta_path = _tts_completion_meta_path(job_id)
+    for p in (meta_path, meta_path.parent / "tts_completion_meta.json.tmp"):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        if meta_path.parent.is_dir() and not any(meta_path.parent.iterdir()):
+            meta_path.parent.rmdir()
+    except OSError:
+        pass
+
+
+async def _park_tts_completion_pending(
+    *,
+    job_id: str,
+    meta: dict,
+    attempts: int,
+    last_error: Exception,
+) -> bool:
+    """Park a synthesized TTS job in non-terminal `WAITING_CHOICE` (`completion_pending`)
+    when DB completion retries are exhausted. NEVER marks FAILED, NEVER refunds,
+    and preserves the synthesized WAV + staged metadata for sweep/recovery resume."""
+    import json as _json
+    import time as _time
+    from app.db.session import AsyncSessionLocal
+    from app.models.schema import AuditLog
+    from app.services import voice_choice as _vc
+
+    now_ts = _time.time()
+    err_txt = f"{type(last_error).__name__}: {last_error}"[:240]
+    meta["last_error"] = err_txt
+    meta["parked_at"] = now_ts
+    try:
+        _save_staged_tts_completion(job_id, meta)
+    except Exception:
+        pass
+
+    park_state = {
+        "v": 1,
+        "kind": "tts",
+        "park_reason": _vc.PARK_REASON_COMPLETION_PENDING,
+        "completion_pending": True,
+        "first_parked_at": now_ts,
+        "parked_at": now_ts,
+        "worker_host": _vc.current_worker_host(),
+        "out_path": str(meta.get("out_path") or ""),
+        "completion_meta_path": str(_tts_completion_meta_path(job_id)),
+        "completion_attempts": int(attempts),
+        "last_error": err_txt,
+        "tier": _vc.TIER_FREE,
+    }
+    db_parked = False
+    try:
+        async with AsyncSessionLocal() as session:
+            park_json = _vc.dump_choice_state(park_state)
+            res = await session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.status.in_(
+                        [
+                            JobStatus.RUNNING.value,
+                            JobStatus.QUEUED.value,
+                            JobStatus.WAITING_CHOICE.value,
+                            JobStatus.PENDING.value,
+                        ]
+                    ),
+                )
+                .values(
+                    status=JobStatus.WAITING_CHOICE.value,
+                    voice_choice_state=park_json,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if res.rowcount:
+                session.add(
+                    AuditLog(
+                        admin_id=0,
+                        action="job.completion_parked",
+                        target_type="job",
+                        target_id=job_id,
+                        details_json=_json.dumps(
+                            {
+                                "kind": "tts",
+                                "attempts": int(attempts),
+                                "out_path": str(meta.get("out_path") or ""),
+                                "last_error": err_txt,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                )
+                await session.commit()
+                db_parked = True
+            else:
+                await session.rollback()
+    except Exception as park_err:
+        logger.error(
+            "tts_completion_park_db_write_failed job=%s park_err=%s: %s",
+            job_id,
+            type(park_err).__name__,
+            park_err,
+        )
+
+    logger.error(
+        "tts_completion_parked job=%s db_parked=%s status=%s attempts=%d out_path=%s last_error=%s",
+        job_id,
+        db_parked,
+        JobStatus.WAITING_CHOICE.value if db_parked else "UNCHANGED_NON_TERMINAL",
+        attempts,
+        meta.get("out_path"),
+        err_txt,
+    )
+    return db_parked
+
+
 async def execute_tts_job(job_id: str) -> None:
     """Run one TTS job in-process (spawned as a background task by the
     /tts/generate endpoint, mirroring the recap runner): claim
     QUEUED → RUNNING, synthesize session-free, settle the referral draw
-    against the measured duration in a fresh session, and deliver to the
-    bot chat. Any failure marks the job FAILED and refunds the referral
-    draw in full."""
+    against the measured duration in a fresh session with bounded retries,
+    and deliver to the bot chat. Any SYNTHESIS failure marks the job FAILED
+    and refunds the referral draw in full; once synthesized audio exists and
+    is valid, post-synthesis DB failures retry and park non-terminal instead
+    of failing the job."""
+    import time as _time
+    from types import SimpleNamespace
     from app.db.session import AsyncSessionLocal
+    from app.services import voice_choice as _vc
 
     route_ctx = None
-    async with AsyncSessionLocal() as session:
-        claim_res = await session.execute(
-            update(Job)
-            .where(Job.id == job_id, Job.status == JobStatus.QUEUED.value)
-            .values(
-                status=JobStatus.RUNNING.value,
-                started_at=datetime.now(timezone.utc),
-            )
-            .execution_options(synchronize_session=False)
-        )
-        if not claim_res.rowcount:
-            await session.rollback()
-            return
-        job = (
-            await session.execute(select(Job).where(Job.id == job_id))
-        ).scalar_one()
-        # Batch CG: resolve the Gemini route (own key → pool →
-        # Edge) for Gemini-picked jobs BEFORE synthesis; the
-        # context rides the job object as a transient attribute
-        # (memory only — the key value is never persisted).
-        if job.engine == "gemini":
-            try:
-                from app.services.gemini_key_service import (
-                    resolve_gemini_route,
-                )
+    _tts_synth_completed = False
+    _staged_meta: dict | None = _load_staged_tts_completion(job_id)
 
-                _owner, _ = await get_or_create_user(session, job.user_id)
-                route_ctx = await resolve_gemini_route(
-                    session,
-                    _owner,
-                    is_admin=settings.is_admin(job.user_id),
-                    estimated_seconds=float(job.seconds_estimated or 0.0),
-                )
-                job._cg_route_ctx = route_ctx
-            except Exception:
-                logger.warning(
-                    "TTS job %s: CG route resolution failed; legacy pool path",
-                    job_id, exc_info=True,
-                )
-                route_ctx = None
-        await session.commit()
-        session.expunge(job)
-
-    try:
-        out_path, duration = await asyncio.to_thread(_synthesize_tts_audio_sync, job)
-        _synth_fallback_used = bool(getattr(job, "tts_fallback_used", False))
-        _synth_edge_voice = getattr(job, "edge_voice", None)
-        _synth_tts_route = getattr(job, "tts_route", None)
-        _synth_key_broken = bool(getattr(job, "gemini_key_broken", False))
-        _cg_outcome = getattr(job, "_cg_outcome", None)
-
+    if _staged_meta is None:
         async with AsyncSessionLocal() as session:
+            claim_res = await session.execute(
+                update(Job)
+                .where(Job.id == job_id, Job.status == JobStatus.QUEUED.value)
+                .values(
+                    status=JobStatus.RUNNING.value,
+                    started_at=datetime.now(timezone.utc),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if not claim_res.rowcount:
+                await session.rollback()
+                return
             job = (
                 await session.execute(select(Job).where(Job.id == job_id))
-            ).scalar_one_or_none()
-            if job is None:
-                try:
-                    out_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                return
-            if job.status == JobStatus.CANCELLED.value:
-                logger.info("TTS job %s was cancelled during synthesis; keeping CANCELLED.", job_id)
-                net_cancelled = await tts_referral_net_draw(session, job.user_id, job.id)
-                if net_cancelled > 0:
-                    await refund_tts_referral_seconds(
-                        session,
-                        job.user_id,
-                        job.id,
-                        keep_seconds=0,
-                        note=f"TTS job {job_id} cancelled mid-synthesis (Referral refund)",
-                    )
-                    await session.commit()
-                try:
-                    out_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                return
-            if _synth_fallback_used:
-                job.tts_fallback_used = True
-            if _synth_edge_voice is not None:
-                job.edge_voice = _synth_edge_voice
-            if _synth_tts_route is not None:
-                job.tts_route = _synth_tts_route
-            if _synth_key_broken:
-                job.gemini_key_broken = True
-            job.result_path = str(out_path)
-            job.seconds_consumed = int(round(duration))
-            job.status = JobStatus.SUCCESS.value
-            job.finished_at = datetime.now(timezone.utc)
-            # Batch CG settle: debit the SUCCESSFUL pool draws
-            # (taste/budget — FREE only, enforced inside the helper)
-            # and flag a key Google rejected mid-job so the user is
-            # told (caption note) and routing skips it from now on.
-            if _cg_outcome is not None:
+            ).scalar_one()
+            # Batch CG: resolve the Gemini route (own key → pool →
+            # Edge) for Gemini-picked jobs BEFORE synthesis; the
+            # context rides the job object as a transient attribute
+            # (memory only — the key value is never persisted).
+            if job.engine == "gemini":
                 try:
                     from app.services.gemini_key_service import (
-                        debit_pool_usage,
-                        mark_user_key_invalid,
+                        resolve_gemini_route,
                     )
 
-                    if _cg_outcome.get("own_key_invalid"):
-                        await mark_user_key_invalid(session, job.user_id)
-                    if route_ctx is not None and _cg_outcome.get("pool_requests"):
-                        await debit_pool_usage(
-                            session,
-                            job.user_id,
-                            tier=route_ctx.tier,
-                            seconds=float(_cg_outcome.get("pool_seconds") or 0.0),
-                            requests=int(_cg_outcome.get("pool_requests") or 0),
-                        )
+                    _owner, _ = await get_or_create_user(session, job.user_id)
+                    route_ctx = await resolve_gemini_route(
+                        session,
+                        _owner,
+                        is_admin=settings.is_admin(job.user_id),
+                        estimated_seconds=float(job.seconds_estimated or 0.0),
+                    )
+                    job._cg_route_ctx = route_ctx
                 except Exception:
                     logger.warning(
-                        "TTS job %s: CG settle failed", job_id, exc_info=True
+                        "TTS job %s: CG route resolution failed; legacy pool path",
+                        job_id, exc_info=True,
                     )
-            # Settle: keep only the referral seconds the audio actually
-            # cost; hand any over-draw back (idempotent reconcile).
-            net = await tts_referral_net_draw(session, job.user_id, job.id)
-            if net > 0:
-                await refund_tts_referral_seconds(
-                    session, job.user_id, job.id,
-                    keep_seconds=min(net, int(job.seconds_consumed)),
-                    note=f"TTS job {job_id} settled (Referral)",
-                )
+                    route_ctx = None
             await session.commit()
             session.expunge(job)
-        logger.info("TTS job %s SUCCESS (%.1fs)", job_id, duration)
-        await _deliver_tts_to_chat(job, out_path)
+
+    try:
+        if _staged_meta is not None:
+            logger.info("Resuming staged completion for TTS job %s without re-synthesis.", job_id)
+            out_path = Path(str(_staged_meta["out_path"]))
+            duration = float(_staged_meta.get("duration") or 0.0)
+            _synth_fallback_used = bool(_staged_meta.get("tts_fallback_used"))
+            _synth_edge_voice = _staged_meta.get("edge_voice")
+            _synth_tts_route = _staged_meta.get("tts_route")
+            _synth_key_broken = bool(_staged_meta.get("gemini_key_broken"))
+            _cg_outcome = _staged_meta.get("cg_outcome")
+            if _staged_meta.get("route_tier"):
+                route_ctx = SimpleNamespace(tier=_staged_meta["route_tier"])
+            _tts_synth_completed = True
+        else:
+            out_path, duration = await asyncio.to_thread(_synthesize_tts_audio_sync, job)
+            _synth_fallback_used = bool(getattr(job, "tts_fallback_used", False))
+            _synth_edge_voice = getattr(job, "edge_voice", None)
+            _synth_tts_route = getattr(job, "tts_route", None)
+            _synth_key_broken = bool(getattr(job, "gemini_key_broken", False))
+            _cg_outcome = getattr(job, "_cg_outcome", None)
+            if not (Path(out_path).is_file() and Path(out_path).stat().st_size > 0):
+                raise RuntimeError("Synthesized TTS output file is missing or empty")
+            _staged_meta = {
+                "v": 1,
+                "job_id": str(job_id),
+                "out_path": str(out_path),
+                "duration": float(duration or 0.0),
+                "tts_fallback_used": _synth_fallback_used,
+                "edge_voice": _synth_edge_voice,
+                "tts_route": _synth_tts_route,
+                "gemini_key_broken": _synth_key_broken,
+                "cg_outcome": _cg_outcome,
+                "route_tier": getattr(route_ctx, "tier", None) if route_ctx is not None else None,
+                "cg_settled": False,
+                "success_committed": False,
+                "delivered": False,
+                "created_at": _time.time(),
+            }
+            try:
+                _save_staged_tts_completion(job_id, _staged_meta)
+            except Exception as _st_err:
+                logger.warning("TTS job %s: could not write staged completion meta: %s", job_id, _st_err)
+            _tts_synth_completed = True
+
+        # Bounded retry loop for post-synthesis completion (status re-check ->
+        # SUCCESS + settlement -> commit as one unit).
+        _max_attempts = max(1, int(TTS_COMPLETION_RETRY_MAX_ATTEMPTS))
+        _backoffs = tuple(TTS_COMPLETION_RETRY_BACKOFF_SECONDS)
+        _completed_job: Job | None = None
+
+        for _attempt in range(1, _max_attempts + 1):
+            try:
+                async with AsyncSessionLocal() as session:
+                    job = (
+                        await session.execute(select(Job).where(Job.id == job_id))
+                    ).scalar_one_or_none()
+                    if job is None:
+                        try:
+                            out_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        _cleanup_staged_tts_completion(job_id)
+                        return
+                    if job.status == JobStatus.CANCELLED.value:
+                        logger.info("TTS job %s was cancelled during synthesis; keeping CANCELLED.", job_id)
+                        net_cancelled = await tts_referral_net_draw(session, job.user_id, job.id)
+                        if net_cancelled > 0:
+                            await refund_tts_referral_seconds(
+                                session,
+                                job.user_id,
+                                job.id,
+                                keep_seconds=0,
+                                note=f"TTS job {job_id} cancelled mid-synthesis (Referral refund)",
+                            )
+                            await session.commit()
+                        try:
+                            out_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        _cleanup_staged_tts_completion(job_id)
+                        return
+                    if job.status == JobStatus.SUCCESS.value:
+                        # Commit-ack-drop idempotency: already committed SUCCESS on a prior attempt.
+                        session.expunge(job)
+                        _completed_job = job
+                        _staged_meta["success_committed"] = True
+                        try:
+                            _save_staged_tts_completion(job_id, _staged_meta)
+                        except Exception:
+                            pass
+                        break
+                    if job.status == JobStatus.FAILED.value:
+                        # Genuine external terminal failure before our completion attempt.
+                        _cleanup_staged_tts_completion(job_id)
+                        return
+
+                    if _synth_fallback_used:
+                        job.tts_fallback_used = True
+                    if _synth_edge_voice is not None:
+                        job.edge_voice = _synth_edge_voice
+                    if _synth_tts_route is not None:
+                        job.tts_route = _synth_tts_route
+                    if _synth_key_broken:
+                        job.gemini_key_broken = True
+                    job.result_path = str(out_path)
+                    job.seconds_consumed = int(round(duration))
+                    job.status = JobStatus.SUCCESS.value
+                    job.finished_at = datetime.now(timezone.utc)
+                    job.error_message = None
+                    if _vc.is_completion_pending_state(
+                        _vc.parse_choice_state(getattr(job, "voice_choice_state", None))
+                    ):
+                        job.voice_choice_state = None
+                    # Batch CG settle: debit the SUCCESSFUL pool draws
+                    # (taste/budget — FREE only, enforced inside the helper)
+                    # and flag a key Google rejected mid-job so the user is
+                    # told (caption note) and routing skips it from now on.
+                    if _cg_outcome is not None and not _staged_meta.get("cg_settled"):
+                        try:
+                            from app.services.gemini_key_service import (
+                                debit_pool_usage,
+                                mark_user_key_invalid,
+                            )
+
+                            if _cg_outcome.get("own_key_invalid"):
+                                await mark_user_key_invalid(session, job.user_id)
+                            if route_ctx is not None and _cg_outcome.get("pool_requests"):
+                                await debit_pool_usage(
+                                    session,
+                                    job.user_id,
+                                    tier=route_ctx.tier,
+                                    seconds=float(_cg_outcome.get("pool_seconds") or 0.0),
+                                    requests=int(_cg_outcome.get("pool_requests") or 0),
+                                )
+                        except Exception:
+                            logger.warning(
+                                "TTS job %s: CG settle failed", job_id, exc_info=True
+                            )
+                    # Settle: keep only the referral seconds the audio actually
+                    # cost; hand any over-draw back (idempotent reconcile).
+                    net = await tts_referral_net_draw(session, job.user_id, job.id)
+                    if net > 0:
+                        await refund_tts_referral_seconds(
+                            session, job.user_id, job.id,
+                            keep_seconds=min(net, int(job.seconds_consumed)),
+                            note=f"TTS job {job_id} settled (Referral)",
+                        )
+                    await session.commit()
+                    session.expunge(job)
+                    _completed_job = job
+                    _staged_meta["cg_settled"] = True
+                    _staged_meta["success_committed"] = True
+                    try:
+                        _save_staged_tts_completion(job_id, _staged_meta)
+                    except Exception:
+                        pass
+                    break
+            except Exception as comp_err:
+                if _attempt < _max_attempts:
+                    _delay_s = float(_backoffs[min(_attempt - 1, len(_backoffs) - 1)]) if _backoffs else 0.0
+                    logger.warning(
+                        "tts_completion_retry job=%s attempt=%d/%d delay_s=%.1f err=%s: %s",
+                        job_id,
+                        _attempt,
+                        _max_attempts,
+                        _delay_s,
+                        type(comp_err).__name__,
+                        comp_err,
+                    )
+                    if _delay_s > 0:
+                        await asyncio.sleep(_delay_s)
+                    continue
+                await _park_tts_completion_pending(
+                    job_id=job_id,
+                    meta=_staged_meta,
+                    attempts=_attempt,
+                    last_error=comp_err,
+                )
+                return
+
+        if _completed_job is not None:
+            logger.info("TTS job %s SUCCESS (%.1fs)", job_id, duration)
+            if not _staged_meta.get("delivered"):
+                await _deliver_tts_to_chat(_completed_job, out_path)
+                _staged_meta["delivered"] = True
+            _cleanup_staged_tts_completion(job_id)
     except Exception as exc:  # noqa: BLE001 — job failure path
+        if _tts_synth_completed and _staged_meta is not None:
+            await _park_tts_completion_pending(
+                job_id=job_id,
+                meta=_staged_meta,
+                attempts=1,
+                last_error=exc,
+            )
+            return
         logger.exception("TTS job %s failed", job_id)
         try:
             async with AsyncSessionLocal() as session:
@@ -1141,6 +1427,7 @@ async def execute_tts_job(job_id: str) -> None:
                 if job is not None and job.status not in (
                     JobStatus.SUCCESS.value,
                     JobStatus.CANCELLED.value,
+                    JobStatus.WAITING_CHOICE.value,
                 ):
                     job.status = JobStatus.FAILED.value
                     job.error_message = str(exc)[:500]

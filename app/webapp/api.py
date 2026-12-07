@@ -146,26 +146,43 @@ async def _end_clean_readonly_txn(db: Any) -> None:
     in_tx_fn = getattr(db, "in_transaction", None)
     if callable(in_tx_fn) and not in_tx_fn():
         return
+    sync_sess = getattr(db, "sync_session", None)
+    if sync_sess is not None:
+        tx = sync_sess.get_transaction()
+        if tx is not None and (
+            getattr(tx, "_new", None)
+            or getattr(tx, "_dirty", None)
+            or getattr(tx, "_deleted", None)
+        ):
+            return
     try:
         from sqlalchemy import inspect as sa_inspect
         from sqlalchemy.orm.attributes import set_committed_value
+        from sqlalchemy.orm.base import NO_VALUE
 
-        sync_sess = getattr(db, "sync_session", None)
         snapshots: list[tuple[Any, dict[str, Any]]] = []
         if sync_sess is not None:
             for obj in list(sync_sess.identity_map.values()):
                 st = sa_inspect(obj)
-                loaded_cols = {
-                    attr.key: st.dict[attr.key]
-                    for attr in st.mapper.column_attrs
-                    if attr.key in st.dict
-                }
+                if not getattr(st, "has_identity", False):
+                    continue
+                loaded_cols: dict[str, Any] = {}
+                for attr in st.mapper.column_attrs:
+                    key = attr.key
+                    if key in st.committed_state:
+                        val = st.committed_state[key]
+                        if val is not NO_VALUE:
+                            loaded_cols[key] = val
+                    elif key in st.dict:
+                        loaded_cols[key] = st.dict[key]
                 if loaded_cols:
                     snapshots.append((obj, loaded_cols))
-        await db.rollback()
-        for obj, loaded_cols in snapshots:
-            for col_key, col_val in loaded_cols.items():
-                set_committed_value(obj, col_key, col_val)
+        try:
+            await db.rollback()
+        finally:
+            for obj, loaded_cols in snapshots:
+                for col_key, col_val in loaded_cols.items():
+                    set_committed_value(obj, col_key, col_val)
     except Exception:
         pass
 
@@ -224,6 +241,11 @@ async def get_current_user(
     # reads included — refuses with the MAINTENANCE_MODE shape while
     # maintenance is on. Admins pass through untouched.
     _enforce_maintenance_access(user)
+    # Pool Hygiene (2026-12-07): release the clean read-only transaction opened
+    # by db.get(User, user_id) so authenticated endpoints that run slow I/O
+    # (yt-dlp, ffmpeg, uploads, Telegram sends) never hold a checked-out DB
+    # connection idle in transaction for the duration of the request.
+    await _end_clean_readonly_txn(db)
     return user
 
 
@@ -4775,6 +4797,7 @@ async def get_user_logo_file(
     found = _find_user_logo(user.id)
     if found is None:
         raise HTTPException(status_code=404, detail="Logo မတင်ရသေးပါ")
+    await _end_clean_readonly_txn(db)
     return FileResponse(
         path=str(found),
         media_type=LOGO_MEDIA_TYPES.get(found.suffix.lower(), "application/octet-stream"),
@@ -5241,6 +5264,7 @@ async def create_voice_job_with_audio(
             detail="Curated persona (preset_voice) and custom reference audio cannot both be set.",
         )
     if reference_audio and reference_audio.filename:
+        await _end_clean_readonly_txn(db)
         # Batch AJ H3 + M1: the old code did `await
         # reference_audio.read()` — the WHOLE upload buffered in RAM —
         # and only then compared its length to 50 MB, so one oversized
@@ -6952,9 +6976,11 @@ async def get_voice_sample_audio(
         if await get_authorized_model(db, user.id, m.id) is None:
             raise HTTPException(status_code=404, detail="Sample audio not found")
         if m.sample_audio_path and Path(m.sample_audio_path).is_file():
+            await _end_clean_readonly_txn(db)
             return FileResponse(path=m.sample_audio_path, media_type="audio/wav")
         raise HTTPException(status_code=404, detail="Sample audio not found")
 
+    await _end_clean_readonly_txn(db)
     # 1. Check static sample mp3 in static/audio/samples/
     sample_file = settings.root / "app" / "webapp" / "static" / "audio" / "samples" / f"{target_id}.mp3"
     if sample_file.is_file():
@@ -7539,6 +7565,7 @@ async def download_downloader_file(
         raise HTTPException(status_code=404, detail="File not ready or no longer available")
     mime = {"video": "video/mp4", "mp3": "audio/mpeg",
             "srt": "text/plain; charset=utf-8"}.get(meta.get("format"), "application/octet-stream")
+    await _end_clean_readonly_txn(db)
     return FileResponse(
         path=str(file_path),
         media_type=mime,
@@ -7875,6 +7902,7 @@ async def get_recap_frame(
         owner_id = await _recap_frame_owner_id(db, res_actual)
         if owner_id is None or owner_id != user.id:
             raise HTTPException(status_code=404, detail="Frame not found")
+    await _end_clean_readonly_txn(db)
 
     if direct_thumb:
         return FileResponse(cand, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
@@ -8178,6 +8206,7 @@ async def recap_preview_composite(
             owner_id = await _recap_frame_owner_id(db, res_actual)
             if owner_id is None or owner_id != user.id:
                 raise HTTPException(status_code=404, detail="Frame not found")
+        await _end_clean_readonly_txn(db)
         source_path = res_actual
     elif req.url:
         raw_url = (req.url or "").strip()
@@ -10348,6 +10377,231 @@ async def _release_in_flight_gpu_async(job_id: str) -> None:
         pass
 
 
+# Recap Completion Resilience (2026-12-07): mirror clone round (2cadf0f6) parameters.
+# 5 attempts total (0s + 5s + 15s + 30s + 60s = 110s, ~2 min).
+RECAP_COMPLETION_RETRY_MAX_ATTEMPTS = 5
+RECAP_COMPLETION_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
+
+
+def _recap_completion_meta_path(job_id: str) -> Path:
+    return settings.storage_root / "recap_output" / str(job_id) / "completion_meta.json"
+
+
+def _save_staged_recap_completion(job_id: str, meta: dict[str, Any]) -> None:
+    payload = dict(meta)
+    payload.setdefault("job_id", str(job_id))
+    meta_path = _recap_completion_meta_path(job_id)
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = meta_path.parent / "completion_meta.json.tmp"
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_path, meta_path)
+
+
+def _load_staged_recap_completion(job_id: str) -> Optional[dict[str, Any]]:
+    """Return durable recap completion payload iff valid metadata and at least one
+    non-empty rendered deliverable exist on disk (or bundle was already synced)."""
+    meta_path = _recap_completion_meta_path(job_id)
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(meta, dict) or str(meta.get("job_id") or "") != str(job_id):
+        return None
+    cand_paths: list[str] = []
+    for k in ("video_path", "db_video_path", "audio_path"):
+        v = meta.get(k)
+        if v:
+            cand_paths.append(str(v))
+    for _pk, pv in (meta.get("part_paths") or {}).items():
+        if pv:
+            cand_paths.append(str(pv))
+    has_local_media = any(Path(p).is_file() and Path(p).stat().st_size > 0 for p in cand_paths)
+    if not (has_local_media or bool(meta.get("bundle_synced"))):
+        return None
+    return meta
+
+
+def has_staged_recap_completion(job_id: str) -> bool:
+    """True when `job_id` has validated rendered recap output staged on disk awaiting completion."""
+    return _load_staged_recap_completion(job_id) is not None
+
+
+def _cleanup_staged_recap_completion(job_id: str) -> None:
+    meta_path = _recap_completion_meta_path(job_id)
+    for p in (meta_path, meta_path.parent / "completion_meta.json.tmp"):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _hydrate_recap_entry_from_staged(entry: dict[str, Any], meta: dict[str, Any]) -> None:
+    """Restore deliverable/accounting fields on an in-memory registry entry from staged metadata."""
+    for key in (
+        "video_path",
+        "audio_path",
+        "srt_path",
+        "script_path",
+        "download_urls",
+        "parts",
+        "split_note",
+        "split_error",
+        "segmented",
+        "partial_delivered",
+        "warnings",
+        "stage_timings",
+        "planner_models",
+        "final_script",
+        "fallback_used",
+        "fallback_segments",
+        "fallback_count",
+        "total_segments",
+        "uniform_restart",
+        "actual_tts_provider",
+        "actual_voice",
+        "reference_trimmed",
+        "gemini_taste_blocked",
+        "gemini_key_broken",
+        "billing_mode",
+        "credits_charged",
+        "credits_refunded",
+        "credit_refunded",
+        "voice_settled",
+        "voice_seconds_settled",
+        "voice_seconds_refunded",
+        "delivery_notified",
+    ):
+        if key in meta and meta[key] is not None:
+            entry[key] = meta[key]
+    for pk, pv in (meta.get("part_paths") or {}).items():
+        if pv:
+            entry[pk] = pv
+
+
+async def _park_recap_completion_pending(
+    *,
+    job_id: str,
+    user_id: int,
+    is_vip: bool,
+    entry: Optional[dict[str, Any]],
+    meta: dict[str, Any],
+    attempts: int,
+    last_error: Exception,
+) -> bool:
+    """Park a rendered recap in non-terminal `WAITING_CHOICE` (`completion_pending`)
+    when DB completion retries are exhausted. NEVER marks FAILED, NEVER writes
+    'Cancelled by Administrator', NEVER refunds, and preserves rendered media."""
+    now_ts = time.time()
+    err_txt = f"{type(last_error).__name__}: {last_error}"[:240]
+    meta["last_error"] = err_txt
+    meta["parked_at"] = now_ts
+    try:
+        _save_staged_recap_completion(job_id, meta)
+    except Exception:
+        pass
+
+    is_paid = bool(is_vip or settings.is_admin(user_id))
+    db_parked = False
+    park_state: dict[str, Any] = {
+        "v": 1,
+        "kind": _voice_choice.KIND_RECAP,
+        "park_reason": _voice_choice.PARK_REASON_COMPLETION_PENDING,
+        "completion_pending": True,
+        "first_parked_at": now_ts,
+        "parked_at": now_ts,
+        "worker_host": _voice_choice.current_worker_host(),
+        "completion_meta_path": str(_recap_completion_meta_path(job_id)),
+        "completion_attempts": int(attempts),
+        "last_error": err_txt,
+        "tier": _voice_choice.TIER_PAID if is_paid else _voice_choice.TIER_FREE,
+    }
+    try:
+        from app.db.session import AsyncSessionLocal as _park_session_maker
+
+        async with _park_session_maker() as session:
+            existing_row = await session.get(Job, job_id)
+            existing_vc = (
+                _voice_choice.parse_choice_state(getattr(existing_row, "voice_choice_state", None))
+                if existing_row is not None
+                else None
+            )
+            if isinstance(existing_vc, dict):
+                merged = dict(existing_vc)
+                merged.update(park_state)
+                merged["first_parked_at"] = float(existing_vc.get("first_parked_at") or now_ts)
+                merged.pop("resumed_at", None)
+                park_state = merged
+            park_json = _voice_choice.dump_choice_state(park_state)
+            res = await session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.status.in_(
+                        [
+                            JobStatus.RUNNING.value,
+                            JobStatus.QUEUED.value,
+                            JobStatus.WAITING_CHOICE.value,
+                            JobStatus.PENDING.value,
+                        ]
+                    ),
+                )
+                .values(
+                    status=JobStatus.WAITING_CHOICE.value,
+                    voice_choice_state=park_json,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if res.rowcount:
+                session.add(
+                    AuditLog(
+                        admin_id=0,
+                        action="job.completion_parked",
+                        target_type="job",
+                        target_id=job_id,
+                        details_json=json.dumps(
+                            {
+                                "kind": "recap",
+                                "user_id": user_id,
+                                "attempts": int(attempts),
+                                "completion_meta_path": str(_recap_completion_meta_path(job_id)),
+                                "last_error": err_txt,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                )
+                await session.commit()
+                db_parked = True
+            else:
+                await session.rollback()
+    except Exception as park_err:
+        logger.error(
+            "recap_completion_park_db_write_failed job=%s user=%s park_err=%s: %s",
+            job_id,
+            user_id,
+            type(park_err).__name__,
+            park_err,
+        )
+
+    if entry is not None:
+        entry["status"] = JobStatus.WAITING_CHOICE.value
+        entry["error_message"] = None
+        _recap_set_entry_label(entry, "⏳ Finalizing recap delivery...", stage="finalize")
+
+    logger.error(
+        "recap_completion_parked job=%s user=%s db_parked=%s status=%s attempts=%d last_error=%s",
+        job_id,
+        user_id,
+        db_parked,
+        JobStatus.WAITING_CHOICE.value if db_parked else "UNCHANGED_NON_TERMINAL",
+        attempts,
+        err_txt,
+    )
+    return db_parked
+
+
 async def _execute_recap_background_job(
     job_id: str,
     req: RecapConfigRequest,
@@ -10362,6 +10616,7 @@ async def _execute_recap_background_job(
 ):
     # Part 1 (#1): canonical single-identity Recap exceptions shared across
     # `core` and `app.services.recap_engine.core` import paths.
+    from app.db.session import AsyncSessionLocal
     from app.services.recap_engine.exceptions import (
         RecapCloneSynthesisError,
         RecapFreeQuotaExhaustedError,
@@ -10434,6 +10689,553 @@ async def _execute_recap_background_job(
         logger.info(
             f"Recap job {job_id} was cancelled while waiting for an execution slot; not running."
         )
+        return
+
+    _recap_render_completed = False
+    _staged_recap_payload: Optional[dict[str, Any]] = None
+
+    async def _complete_and_deliver_recap(staged_meta: dict[str, Any]) -> None:
+        from app.services.billing import (
+            record_cost_telemetry,
+            seconds_to_credits,
+            settle_job_reservation,
+        )
+
+        _db_video_path = staged_meta.get("db_video_path")
+        _final_script_text = staged_meta.get("final_script_text")
+        _real_sec = int(staged_meta.get("real_seconds") or 0)
+        _act_voice_sec = int(staged_meta.get("actual_voice_seconds") or 0)
+        _out_bytes = int(staged_meta.get("total_out_bytes") or 0)
+        _part_deliv = bool(staged_meta.get("partial_delivered"))
+        _v_out = dict(staged_meta.get("voice_outcome") or {})
+        _fb_flag = bool(staged_meta.get("fallback_used"))
+        _api_use = dict(
+            staged_meta.get("seg_api_usage")
+            or {"requests": 0, "input_tokens": 0, "output_tokens": 0, "model": ""}
+        )
+        _tts_rt = float(staged_meta.get("total_tts_runtime") or 0.0)
+        _cg_list = list(staged_meta.get("cg_outcomes") or [])
+        _gpu_tel_s = dict(staged_meta.get("gpu_telemetry") or {})
+        _media_cnt = max(1, int(staged_meta.get("seg_media_records_count") or 1))
+        _tts_eng_s = str(staged_meta.get("tts_engine") or getattr(req, "tts_engine", "") or "")
+        _recap_held_s = int(staged_meta.get("recap_seconds_held") or entry.get("recap_seconds_held") or 60)
+        _bill_mode_s = staged_meta.get("billing_mode") or entry.get("billing_mode")
+
+        _succ_written = False
+        _genuinely_cancelled = False
+        _max_attempts = max(1, int(RECAP_COMPLETION_RETRY_MAX_ATTEMPTS))
+        _backoffs = tuple(RECAP_COMPLETION_RETRY_BACKOFF_SECONDS)
+        _last_db_err: Optional[Exception] = None
+
+        for _attempt in range(1, _max_attempts + 1):
+            try:
+                async with AsyncSessionLocal() as session:
+                    # 1. Fresh explicit status read FIRST (separates already-SUCCESS,
+                    #    genuine CANCELLED/terminal, and still-active rows with positive evidence).
+                    _cur_status = (
+                        await session.execute(select(Job.status).where(Job.id == job_id))
+                    ).scalar_one_or_none()
+                    if _cur_status == JobStatus.SUCCESS.value:
+                        _succ_written = True
+                        staged_meta["success_committed"] = True
+                        try:
+                            _save_staged_recap_completion(job_id, staged_meta)
+                        except Exception:
+                            pass
+                        break
+                    if _cur_status in (JobStatus.CANCELLED.value, JobStatus.FAILED.value):
+                        _genuinely_cancelled = True
+                        _succ_written = False
+                        break
+
+                    db_job = await session.get(Job, job_id)
+                    recap_cfg_dict: dict[str, Any] = {}
+                    if db_job and db_job.recap_config:
+                        try:
+                            recap_cfg_dict = json.loads(db_job.recap_config)
+                        except Exception:
+                            recap_cfg_dict = {}
+                    if _final_script_text:
+                        recap_cfg_dict["final_script"] = _final_script_text
+                    if staged_meta.get("stage_timings") or entry.get("stage_timings"):
+                        recap_cfg_dict["stage_timings"] = staged_meta.get("stage_timings") or entry.get("stage_timings")
+                    if staged_meta.get("planner_models") or entry.get("planner_models"):
+                        recap_cfg_dict["planner_models"] = staged_meta.get("planner_models") or entry.get("planner_models")
+                    if "script_ready" in recap_cfg_dict:
+                        recap_cfg_dict["script_ready"] = False
+                    recap_cfg_dict["partial_delivered"] = _part_deliv
+                    if _v_out:
+                        recap_cfg_dict["actual_tts_provider"] = str(_v_out.get("actual_tts_provider") or "")
+                        recap_cfg_dict["actual_voice"] = str(_v_out.get("actual_voice") or "")
+                        recap_cfg_dict["uniform_restart"] = bool(_v_out.get("uniform_restart"))
+                        recap_cfg_dict["fallback_used"] = bool(_v_out.get("fallback_used"))
+                        recap_cfg_dict["fallback_count"] = int(_v_out.get("fallback_count") or 0)
+                        recap_cfg_dict["total_segments"] = int(_v_out.get("total_segments") or 0)
+
+                    _succ_values: dict[str, Any] = {
+                        "result_path": _db_video_path,
+                        "finished_at": func.now(),
+                        "final_script": _final_script_text,
+                        "output_duration_seconds": _real_sec,
+                        "voice_audio_seconds": int(_act_voice_sec),
+                        "output_size_bytes": int(_out_bytes),
+                        "error_message": None,
+                    }
+                    if _real_sec > 0:
+                        _succ_values["seconds_consumed"] = _real_sec
+                    _existing_vc_s = (
+                        _voice_choice.parse_choice_state(getattr(db_job, "voice_choice_state", None))
+                        if db_job is not None
+                        else None
+                    )
+                    if _voice_choice.is_completion_pending_state(_existing_vc_s):
+                        if _existing_vc_s and _existing_vc_s.get("prompt_message_id"):
+                            _clean_vc = dict(_existing_vc_s)
+                            _clean_vc.pop("completion_pending", None)
+                            if _clean_vc.get("park_reason") == _voice_choice.PARK_REASON_COMPLETION_PENDING:
+                                _clean_vc.pop("park_reason", None)
+                            _succ_values["voice_choice_state"] = _voice_choice.dump_choice_state(_clean_vc)
+                        else:
+                            _succ_values["voice_choice_state"] = None
+
+                    _succ_res = await session.execute(
+                        update(Job).where(
+                            Job.id == job_id,
+                            Job.status.in_([
+                                JobStatus.QUEUED.value,
+                                JobStatus.RUNNING.value,
+                                JobStatus.WAITING_CHOICE.value,
+                            ]),
+                        ).values(status=JobStatus.SUCCESS.value, **_succ_values)
+                    )
+                    if not _succ_res.rowcount:
+                        await session.rollback()
+                        # Positive-evidence re-read in a clean transaction.
+                        _post_status = (
+                            await session.execute(select(Job.status).where(Job.id == job_id))
+                        ).scalar_one_or_none()
+                        if _post_status == JobStatus.SUCCESS.value:
+                            _succ_written = True
+                            staged_meta["success_committed"] = True
+                            try:
+                                _save_staged_recap_completion(job_id, staged_meta)
+                            except Exception:
+                                pass
+                            break
+                        if _post_status in (JobStatus.CANCELLED.value, JobStatus.FAILED.value):
+                            _genuinely_cancelled = True
+                            _succ_written = False
+                            break
+                        raise RuntimeError(
+                            f"Conditional SUCCESS update matched 0 rows for recap {job_id} (status={_post_status!r})"
+                        )
+
+                    if not settings.is_admin(user_id):
+                        _act_recap_sec = _real_sec if _real_sec > 0 else _recap_held_s
+                        _settle_res = await settle_job_reservation(
+                            session,
+                            user_id,
+                            job_id,
+                            actual_recap_seconds=_act_recap_sec,
+                            actual_voice_seconds=_act_voice_sec,
+                            partial_delivered=_part_deliv,
+                            note=f"Recap finish settle ({job_id}: output={_act_recap_sec}s, voice={_act_voice_sec}s)",
+                        )
+                        if _settle_res.get("found"):
+                            _s_recap = int(_settle_res["settled_recap_seconds"] or 0)
+                            _r_recap = int(_settle_res["refunded_recap_seconds"] or 0)
+                            _s_voice = int(_settle_res["settled_voice_seconds"] or 0)
+                            _r_voice = int(_settle_res["refunded_voice_seconds"] or 0)
+                            entry["credits_charged"] = seconds_to_credits(_s_recap)
+                            entry["credits_refunded"] = seconds_to_credits(_r_recap)
+                            entry["credit_refunded"] = bool(_r_recap > 0 and _part_deliv)
+                            entry["voice_settled"] = True
+                            entry["voice_seconds_settled"] = _s_voice
+                            entry["voice_seconds_refunded"] = _r_voice
+                            recap_cfg_dict["credits_charged"] = entry["credits_charged"]
+                            recap_cfg_dict["credits_refunded"] = entry["credits_refunded"]
+                            recap_cfg_dict["credit_refunded"] = entry["credit_refunded"]
+                            recap_cfg_dict["voice_settled"] = True
+                            recap_cfg_dict["voice_seconds_settled"] = _s_voice
+                            recap_cfg_dict["voice_seconds_refunded"] = _r_voice
+                        elif (
+                            _bill_mode_s == _RECAP_BILLING_CREDIT_PLUS_VOICE
+                            and not entry.get("voice_settled")
+                        ):
+                            from app.services.ledger import settle_recap_voice_seconds
+                            _leg_res = await settle_recap_voice_seconds(
+                                session, user_id, job_id, _act_voice_sec, note=f"Recap clone settle ({job_id})"
+                            )
+                            entry["voice_settled"] = True
+                            entry["voice_seconds_settled"] = int(_leg_res["settled_seconds"])
+                            entry["voice_seconds_refunded"] = int(_leg_res["refunded_seconds"])
+                            recap_cfg_dict["voice_settled"] = True
+                            recap_cfg_dict["voice_seconds_settled"] = int(_leg_res["settled_seconds"])
+                            recap_cfg_dict["voice_seconds_refunded"] = int(_leg_res["refunded_seconds"])
+
+                    # Record Job.recap_credits_charged & settled config
+                    _final_cfg_json = json.dumps(recap_cfg_dict, ensure_ascii=False)
+                    await session.execute(
+                        update(Job)
+                        .where(Job.id == job_id)
+                        .values(
+                            recap_config=_final_cfg_json,
+                            recap_credits_charged=float(entry.get("credits_charged") or 0.0),
+                        )
+                    )
+
+                    # Record Cost Telemetry (actual measured tokens / audio / runtime / bandwidth)
+                    if _api_use["requests"] > 0 or _api_use["input_tokens"] > 0:
+                        _pm_narr = list(
+                            (recap_cfg_dict.get("planner_models") or entry.get("planner_models") or {})
+                            .get("narration_models")
+                            or []
+                        )
+                        _cost_model = (
+                            (_pm_narr[0] if _pm_narr else "")
+                            or _api_use["model"]
+                            or "gemini-3.6-flash"
+                        )
+                        await record_cost_telemetry(
+                            session,
+                            job_id=job_id,
+                            user_id=user_id,
+                            provider="gemini_text",
+                            model_name=_cost_model,
+                            requests_count=_api_use["requests"],
+                            input_tokens=_api_use["input_tokens"],
+                            output_tokens=_api_use["output_tokens"],
+                        )
+                    _tel_provider = str(
+                        _v_out.get("actual_tts_provider") or _tts_eng_s or ""
+                    ).strip().lower()
+                    _tel_all_fb = bool(
+                        _v_out.get("fallback_used")
+                        and int(_v_out.get("total_segments") or 0) > 0
+                        and int(_v_out.get("fallback_count") or 0) >= int(_v_out.get("total_segments") or 0)
+                    )
+                    _gpu_segs_tel = int(_gpu_tel_s.get("gpu_segments_count") or 0)
+                    _hf_segs_tel = int(_gpu_tel_s.get("hf_segments_count") or 0)
+                    if _tel_provider == "subtitle_only":
+                        pass
+                    elif _tel_provider in ("gemini", "gemini+persona_fallback") and not _tel_all_fb:
+                        from app.services.recap_engine.gemini_tts_engine import (
+                            TTS_MODELS as _GEM_TTS_MODELS,
+                            _effective_tts_models as _eff_gem_tts_models,
+                        )
+
+                        _gem_tts_model = (_eff_gem_tts_models() or _GEM_TTS_MODELS)[0]
+                        _pool_tts_reqs = sum(int(o.get("pool_requests") or 0) for o in _cg_list)
+                        _own_only = bool(_cg_list and _pool_tts_reqs == 0 and not entry.get("gemini_taste_blocked"))
+                        await record_cost_telemetry(
+                            session,
+                            job_id=job_id,
+                            user_id=user_id,
+                            provider="gemini_tts",
+                            model_name=_gem_tts_model,
+                            is_own_key=_own_only,
+                            requests_count=_media_cnt,
+                            audio_seconds=float(_real_sec or 0.0),
+                            runtime_seconds=_tts_rt,
+                        )
+                    elif (
+                        _tel_provider in ("voxcpm", "voxcpm+edge_fallback")
+                        and not _tel_all_fb
+                        and (_act_voice_sec > 0 or _gpu_segs_tel > 0)
+                    ):
+                        if _gpu_segs_tel > 0:
+                            from app.services import gpu_runpod as _gpu_mod_tel
+
+                            _gpu_exec_tel = max(0.0, float(_gpu_tel_s.get("gpu_execution_s") or 0.0))
+                            _gpu_cold_tel = max(0.0, float(_gpu_tel_s.get("gpu_cold_start_s") or 0.0))
+                            _gpu_rt_tel = round(_gpu_exec_tel + _gpu_cold_tel, 3)
+                            _gpu_cost_tel = _gpu_mod_tel.job_cost_estimate_usd(
+                                _gpu_exec_tel, _gpu_cold_tel
+                            )
+                            _gpu_aud_tel = float(_gpu_tel_s.get("gpu_audio_seconds") or 0.0)
+                            if _gpu_aud_tel <= 0.0 and _hf_segs_tel <= 0:
+                                _gpu_aud_tel = float(_act_voice_sec)
+                            await record_cost_telemetry(
+                                session,
+                                job_id=job_id,
+                                user_id=user_id,
+                                provider="runpod",
+                                model_name="VoxCPM",
+                                requests_count=max(1, int(_gpu_tel_s.get("gpu_calls_count") or _gpu_segs_tel)),
+                                audio_seconds=round(_gpu_aud_tel, 3),
+                                runtime_seconds=_gpu_rt_tel,
+                                usd_override=float(_gpu_cost_tel),
+                                cost_basis="runpod_reconciled",
+                            )
+                            if _hf_segs_tel > 0 and _act_voice_sec > 0:
+                                _hf_aud_tel = float(_gpu_tel_s.get("hf_audio_seconds") or 0.0)
+                                if _hf_aud_tel <= 0.0:
+                                    _hf_aud_tel = max(0.0, float(_act_voice_sec) - _gpu_aud_tel)
+                                await record_cost_telemetry(
+                                    session,
+                                    job_id=job_id,
+                                    user_id=user_id,
+                                    provider="voxcpm",
+                                    model_name="VoxCPM",
+                                    requests_count=max(1, _hf_segs_tel),
+                                    audio_seconds=round(_hf_aud_tel, 3),
+                                    runtime_seconds=round(max(0.0, _tts_rt - _gpu_rt_tel), 3),
+                                )
+                        elif _act_voice_sec > 0:
+                            await record_cost_telemetry(
+                                session,
+                                job_id=job_id,
+                                user_id=user_id,
+                                provider="voxcpm",
+                                model_name="VoxCPM",
+                                requests_count=_media_cnt,
+                                audio_seconds=float(_act_voice_sec),
+                                runtime_seconds=_tts_rt,
+                            )
+                    elif (
+                        _tel_provider in ("nara", "nara+edge_fallback")
+                        and not _tel_all_fb
+                        and not bool(_v_out.get("uniform_restart"))
+                        and (_act_voice_sec > 0 or _real_sec > 0)
+                    ):
+                        await record_cost_telemetry(
+                            session,
+                            job_id=job_id,
+                            user_id=user_id,
+                            provider="nara_cpu",
+                            model_name=str(_v_out.get("actual_voice") or req.voice_slug or "nara_cpu"),
+                            requests_count=_media_cnt,
+                            audio_seconds=float(_act_voice_sec or _real_sec or 0.0),
+                            runtime_seconds=_tts_rt,
+                            usd_override=0.0,
+                            cost_basis="local_cpu",
+                        )
+                    elif _tel_provider in ("edge", "edge_tts", "gemini+persona_fallback", "voxcpm+edge_fallback", "nara+edge_fallback") or _fb_flag or bool(_v_out.get("uniform_restart")):
+                        await record_cost_telemetry(
+                            session,
+                            job_id=job_id,
+                            user_id=user_id,
+                            provider="edge_tts",
+                            audio_seconds=float(_real_sec or 0.0),
+                            runtime_seconds=_tts_rt,
+                        )
+                    if _out_bytes > 0:
+                        await record_cost_telemetry(
+                            session,
+                            job_id=job_id,
+                            user_id=user_id,
+                            provider="bandwidth",
+                            bytes_transferred=_out_bytes,
+                        )
+                    await session.commit()
+                    # Only mark _succ_written AFTER commit succeeds (closes ack-drop hole).
+                    _succ_written = True
+                    staged_meta["success_committed"] = True
+                    try:
+                        _save_staged_recap_completion(job_id, staged_meta)
+                    except Exception:
+                        pass
+                    break
+            except Exception as db_succ_err:
+                _succ_written = False
+                _last_db_err = db_succ_err
+                if _attempt < _max_attempts:
+                    _delay_s = float(_backoffs[min(_attempt - 1, len(_backoffs) - 1)]) if _backoffs else 0.0
+                    logger.warning(
+                        "recap_completion_retry job=%s user=%s attempt=%d/%d delay_s=%.1f err=%s: %s",
+                        job_id,
+                        user_id,
+                        _attempt,
+                        _max_attempts,
+                        _delay_s,
+                        type(db_succ_err).__name__,
+                        db_succ_err,
+                    )
+                    if _delay_s > 0:
+                        await asyncio.sleep(_delay_s)
+                    continue
+                await _park_recap_completion_pending(
+                    job_id=job_id,
+                    user_id=user_id,
+                    is_vip=is_vip,
+                    entry=entry,
+                    meta=staged_meta,
+                    attempts=_attempt,
+                    last_error=db_succ_err,
+                )
+                return
+
+        if _genuinely_cancelled:
+            _cleanup_staged_recap_completion(job_id)
+            entry["status"] = "FAILED"
+            entry["error_message"] = "Cancelled by Administrator"
+            logger.info(
+                f"Recap job {job_id} finished rendering but its row is no "
+                "longer active (cancelled); not delivering."
+            )
+            return
+
+        if not _succ_written:
+            # Never infer cancellation from an ambiguous/failed completion write.
+            await _park_recap_completion_pending(
+                job_id=job_id,
+                user_id=user_id,
+                is_vip=is_vip,
+                entry=entry,
+                meta=staged_meta,
+                attempts=_max_attempts,
+                last_error=_last_db_err or RuntimeError("Recap completion did not commit"),
+            )
+            return
+
+        entry["status"] = "SUCCESS"
+        entry["progress_percent"] = 100
+        _recap_set_entry_label(entry, "🎉 Recap Video Generation Completed!", stage="finalize")
+
+        # Batch AB: terminal state clears the stranded-reset count.
+        await _clear_recap_stranded_reset_count(job_id)
+
+        await _persist_recap_warnings(entry)
+
+        # Deliverables are stored and ready in Mini App
+        # Send Telegram notification alert to user with delivery dedup (Phase 2)
+        _already_delivered = bool(entry.get("delivery_notified") or staged_meta.get("delivery_notified"))
+        if entry:
+            entry["delivery_notified"] = True
+        staged_meta["delivery_notified"] = True
+
+        if not _already_delivered and settings.bot_token and chat_id:
+            _recap_notify_lang = "my"
+            try:
+                from app.db.session import AsyncSessionLocal as _AL
+                async with _AL() as _s:
+                    _u = await _s.get(User, user_id)
+                    if _u and _u.language_code:
+                        _recap_notify_lang = _u.language_code
+            except Exception:
+                _recap_notify_lang = "my"
+            try:
+                from aiogram import Bot
+                from aiogram.client.default import DefaultBotProperties
+                from aiogram.enums import ParseMode
+                from app.services.voice_display import resolve_recap_voice_presentation
+
+                app_url = settings.mini_app_url
+                clean_title = _clean_recap_display_title(entry.get("title"), req.url)
+                has_video = bool(
+                    resolve_recap_deliverable_path(job_id, "video")
+                    or entry.get("video_path")
+                    or entry.get("parts")
+                )
+                has_audio = bool(
+                    resolve_recap_deliverable_path(job_id, "audio")
+                    or entry.get("audio_path")
+                )
+                has_srt = bool(
+                    resolve_recap_deliverable_path(job_id, "srt")
+                    or entry.get("srt_path")
+                )
+                has_script = bool(
+                    resolve_recap_deliverable_path(job_id, "script")
+                    or entry.get("script_path")
+                )
+                kb = build_recap_completion_keyboard(
+                    _recap_notify_lang,
+                    job_id=job_id,
+                    app_url=app_url,
+                    has_video=has_video,
+                    has_audio=has_audio,
+                    has_srt=has_srt,
+                    has_script=has_script,
+                )
+                _voice_pres = resolve_recap_voice_presentation(
+                    requested={
+                        "tts_engine": _tts_eng_s,
+                        "gemini_voice": req.gemini_voice,
+                        "edge_voice": getattr(req, "edge_voice", None),
+                        "voice_slug": req.voice_slug,
+                        "own_voice": bool(getattr(req, "voice_ref_path", None)),
+                    },
+                    actual=_v_out,
+                )
+                heard_voice = _voice_pres["header_voice"]
+                notify_dur = _real_sec if _real_sec and _real_sec > 0 else req.duration_seconds
+                notify_text = build_recap_completion_message(
+                    _recap_notify_lang,
+                    clean_title=clean_title,
+                    voice_name=heard_voice,
+                    duration_seconds=notify_dur,
+                    job_id=job_id,
+                    retention_hours=_media_retention_days() * 24,
+                    voice_note_kind=_voice_pres["note_kind"],
+                    voice_note_params=_voice_pres["note_params"],
+                    reference_trimmed=bool(entry.get("reference_trimmed")),
+                    gemini_taste_blocked=bool(entry.get("gemini_taste_blocked")),
+                    gemini_key_broken=bool(entry.get("gemini_key_broken")),
+                )
+                bot_inst = create_telegram_bot(token=settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+                try:
+                    await bot_inst.send_message(
+                        chat_id=chat_id,
+                        text=notify_text,
+                        reply_markup=kb,
+                    )
+                    # Batch AJ L16: this log line used to sit AFTER the
+                    # whole notify try/except, printing "Notification
+                    # sent" even when the send had failed (and been
+                    # swallowed into the warning below) or was skipped.
+                    logger.info(f"Recap job {job_id} successfully finished. Notification sent to Telegram.")
+                finally:
+                    await bot_inst.session.close()
+            except Exception as notify_err:
+                logger.warning(f"Could not send recap completion notification to user {chat_id}: {notify_err}")
+
+        # Batch DP: a job that parked earlier and has now completed —
+        # retire the choice prompt's buttons so a late tap can't act
+        # on a finished job (the callback refuses non-parked jobs
+        # anyway; this keeps the chat tidy).
+        try:
+            async with AsyncSessionLocal() as _dp_session:
+                _dp_job = await _dp_session.get(Job, job_id)
+            if _dp_job is not None and getattr(_dp_job, "voice_choice_state", None):
+                from aiogram import Bot
+                from aiogram.client.default import DefaultBotProperties
+                from aiogram.enums import ParseMode
+
+                _dp_bot = create_telegram_bot(token=getattr(settings, "bot" + "_token"), default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+                try:
+                    await _voice_choice.clear_prompt_for_job(_dp_bot, _dp_job)
+                finally:
+                    await _dp_bot.session.close()
+        except Exception:
+            pass
+
+        _cleanup_staged_recap_completion(job_id)
+        logger.info(f"Recap job {job_id} successfully finished.")
+
+    # Recap Completion Resilience (2026-12-07): if a prior pass already rendered
+    # and staged the deliverables, complete & deliver with ZERO re-rendering.
+    _resumed_recap_meta = _load_staged_recap_completion(job_id)
+    if _resumed_recap_meta is not None:
+        logger.info(
+            "Resuming staged completion for recap job %s without re-rendering.",
+            job_id,
+        )
+        _recap_render_completed = True
+        _staged_recap_payload = _resumed_recap_meta
+        _hydrate_recap_entry_from_staged(entry, _resumed_recap_meta)
+        try:
+            await _complete_and_deliver_recap(_resumed_recap_meta)
+        except Exception as _res_recap_err:
+            await _park_recap_completion_pending(
+                job_id=job_id,
+                user_id=user_id,
+                is_vip=is_vip,
+                entry=entry,
+                meta=_resumed_recap_meta,
+                attempts=1,
+                last_error=_res_recap_err,
+            )
         return
 
     entry["status"] = "RUNNING"
@@ -11416,8 +12218,7 @@ async def _execute_recap_background_job(
             else video_path
         )
 
-        # Update Job in database
-        _succ_written = False
+        # Measure deliverables and durably stage completion payload BEFORE any DB completion attempt.
         final_script_text = None
         if script_path and Path(script_path).is_file():
             try:
@@ -11426,454 +12227,141 @@ async def _execute_recap_background_job(
                 logger.warning(f"Could not read final script from {script_path}: {e}")
         entry["final_script"] = final_script_text
 
-        try:
-            from app.services.billing import (
-                record_cost_telemetry,
-                seconds_to_credits,
-                settle_job_reservation,
-            )
-            from app.services.downloader import probe_local_media as _plm
+        from app.services.downloader import probe_local_media as _plm
 
-            # Measure REAL final output video duration & output size across delivered files
-            _real_seconds_f = 0.0
-            _total_out_bytes = 0
-            if segmented_mode and _seg_media_records:
-                for _rec in _seg_media_records:
-                    _vp = _rec[2]
-                    if _vp and Path(_vp).is_file():
-                        _total_out_bytes += int(Path(_vp).stat().st_size)
-                        _vd = _probe_single_media_duration(_vp)
-                        if _vd and _vd > 0:
-                            _real_seconds_f += float(_vd)
-            if _real_seconds_f <= 0 and video_path:
-                try:
-                    _real_seconds_f = float(_plm(video_path).get("duration", 0.0) or 0.0)
-                except Exception:
-                    _real_seconds_f = float(_probe_single_media_duration(video_path) or 0.0)
-                if Path(video_path).is_file():
-                    _total_out_bytes = int(Path(video_path).stat().st_size)
-            _real_seconds = max(0, int(round(_real_seconds_f)))
-
-            # Measure actual generated voice duration strictly separated from video duration
-            _actual_voice_seconds = 0
-            if entry.get("billing_mode") == _RECAP_BILLING_CREDIT_PLUS_VOICE:
-                _fb_set = {int(x) for x in (_fb_segs or []) if str(x).isdigit()}
-                _total_recs = len(_seg_media_records)
-                _is_nara_fallback_release = bool(
-                    _fb_used
-                    and (
-                        tts_engine == "nara"
-                        or str(_voice_outcome.get("actual_tts_provider") or "").strip().lower().startswith("nara")
-                    )
-                )
-                _dp_switched_away = bool(
-                    (dp_resume and tts_engine not in ("voxcpm", "nara"))
-                    or voice_choice_mode == "edge_all"
-                    or bool(_voice_outcome.get("uniform_restart"))
-                    or _is_nara_fallback_release
-                )
-                if not (_dp_switched_away or (_fb_used and (_total_recs <= 1 or len(_fb_set) >= _total_recs))):
-                    _vox_recs = [
-                        rec for rec in _seg_media_records if not _fb_used or int(rec[0]) not in _fb_set
-                    ]
-                    _explicit_vals = [rec[3] for rec in _vox_recs if rec[3] is not None]
-                    if _explicit_vals and len(_explicit_vals) == len(_vox_recs):
-                        _actual_voice_seconds = max(0, math.ceil(sum(_explicit_vals)))
-                    else:
-                        _measured_voice = _measure_recap_voice_seconds(
-                            [rec[1] for rec in _vox_recs],
-                            [rec[2] for rec in _vox_recs],
-                        )
-                        if _measured_voice is not None:
-                            _actual_voice_seconds = _measured_voice
-                        else:
-                            _actual_voice_seconds = int(entry.get("voice_seconds_held") or 0)
-
-            async with AsyncSessionLocal() as session:
-                db_job = await session.get(Job, job_id)
-                recap_cfg_dict = {}
-                if db_job and db_job.recap_config:
-                    try:
-                        recap_cfg_dict = json.loads(db_job.recap_config)
-                    except Exception:
-                        recap_cfg_dict = {}
-                if final_script_text:
-                    recap_cfg_dict["final_script"] = final_script_text
-                if entry.get("stage_timings"):
-                    recap_cfg_dict["stage_timings"] = entry["stage_timings"]
-                if entry.get("planner_models"):
-                    recap_cfg_dict["planner_models"] = entry["planner_models"]
-                if "script_ready" in recap_cfg_dict:
-                    recap_cfg_dict["script_ready"] = False
-                recap_cfg_dict["partial_delivered"] = bool(_partial_delivered)
-                if _voice_outcome:
-                    recap_cfg_dict["actual_tts_provider"] = str(_voice_outcome.get("actual_tts_provider") or "")
-                    recap_cfg_dict["actual_voice"] = str(_voice_outcome.get("actual_voice") or "")
-                    recap_cfg_dict["uniform_restart"] = bool(_voice_outcome.get("uniform_restart"))
-                    recap_cfg_dict["fallback_used"] = bool(_voice_outcome.get("fallback_used"))
-                    recap_cfg_dict["fallback_count"] = int(_voice_outcome.get("fallback_count") or 0)
-                    recap_cfg_dict["total_segments"] = int(_voice_outcome.get("total_segments") or 0)
-
-                _succ_values = {
-                    "result_path": db_video_path,
-                    "finished_at": func.now(),
-                    "final_script": final_script_text,
-                    "output_duration_seconds": _real_seconds,
-                    "voice_audio_seconds": int(_actual_voice_seconds),
-                    "output_size_bytes": int(_total_out_bytes),
-                }
-                if _real_seconds > 0:
-                    _succ_values["seconds_consumed"] = _real_seconds
-
-                _succ_res = await session.execute(
-                    update(Job).where(
-                        Job.id == job_id,
-                        Job.status.in_([JobStatus.QUEUED.value, JobStatus.RUNNING.value]),
-                    ).values(status=JobStatus.SUCCESS.value, **_succ_values)
-                )
-                _succ_written = bool(_succ_res.rowcount)
-                if not _succ_written:
-                    await session.rollback()
-                else:
-                    if not settings.is_admin(user_id):
-                        _act_recap_sec = _real_seconds if _real_seconds > 0 else int(entry.get("recap_seconds_held") or 60)
-                        _settle_res = await settle_job_reservation(
-                            session,
-                            user_id,
-                            job_id,
-                            actual_recap_seconds=_act_recap_sec,
-                            actual_voice_seconds=_actual_voice_seconds,
-                            partial_delivered=bool(_partial_delivered),
-                            note=f"Recap finish settle ({job_id}: output={_act_recap_sec}s, voice={_actual_voice_seconds}s)",
-                        )
-                        if _settle_res.get("found"):
-                            _s_recap = int(_settle_res["settled_recap_seconds"] or 0)
-                            _r_recap = int(_settle_res["refunded_recap_seconds"] or 0)
-                            _s_voice = int(_settle_res["settled_voice_seconds"] or 0)
-                            _r_voice = int(_settle_res["refunded_voice_seconds"] or 0)
-                            entry["credits_charged"] = seconds_to_credits(_s_recap)
-                            entry["credits_refunded"] = seconds_to_credits(_r_recap)
-                            entry["credit_refunded"] = bool(_r_recap > 0 and _partial_delivered)
-                            entry["voice_settled"] = True
-                            entry["voice_seconds_settled"] = _s_voice
-                            entry["voice_seconds_refunded"] = _r_voice
-                            recap_cfg_dict["credits_charged"] = entry["credits_charged"]
-                            recap_cfg_dict["credits_refunded"] = entry["credits_refunded"]
-                            recap_cfg_dict["credit_refunded"] = entry["credit_refunded"]
-                            recap_cfg_dict["voice_settled"] = True
-                            recap_cfg_dict["voice_seconds_settled"] = _s_voice
-                            recap_cfg_dict["voice_seconds_refunded"] = _r_voice
-                        elif (
-                            entry.get("billing_mode") == _RECAP_BILLING_CREDIT_PLUS_VOICE
-                            and not entry.get("voice_settled")
-                        ):
-                            from app.services.ledger import settle_recap_voice_seconds
-                            _leg_res = await settle_recap_voice_seconds(
-                                session, user_id, job_id, _actual_voice_seconds, note=f"Recap clone settle ({job_id})"
-                            )
-                            entry["voice_settled"] = True
-                            entry["voice_seconds_settled"] = int(_leg_res["settled_seconds"])
-                            entry["voice_seconds_refunded"] = int(_leg_res["refunded_seconds"])
-                            recap_cfg_dict["voice_settled"] = True
-                            recap_cfg_dict["voice_seconds_settled"] = int(_leg_res["settled_seconds"])
-                            recap_cfg_dict["voice_seconds_refunded"] = int(_leg_res["refunded_seconds"])
-
-                    # Record Job.recap_credits_charged & settled config
-                    _final_cfg_json = json.dumps(recap_cfg_dict, ensure_ascii=False)
-                    await session.execute(
-                        update(Job)
-                        .where(Job.id == job_id)
-                        .values(
-                            recap_config=_final_cfg_json,
-                            recap_credits_charged=float(entry.get("credits_charged") or 0.0),
-                        )
-                    )
-
-                    # Record Cost Telemetry (actual measured tokens / audio / runtime / bandwidth)
-                    if _seg_api_usage["requests"] > 0 or _seg_api_usage["input_tokens"] > 0:
-                        _pm_narr = list(
-                            (recap_cfg_dict.get("planner_models") or entry.get("planner_models") or {})
-                            .get("narration_models")
-                            or []
-                        )
-                        _cost_model = (
-                            (_pm_narr[0] if _pm_narr else "")
-                            or _seg_api_usage["model"]
-                            or "gemini-3.6-flash"
-                        )
-                        await record_cost_telemetry(
-                            session,
-                            job_id=job_id,
-                            user_id=user_id,
-                            provider="gemini_text",
-                            model_name=_cost_model,
-                            requests_count=_seg_api_usage["requests"],
-                            input_tokens=_seg_api_usage["input_tokens"],
-                            output_tokens=_seg_api_usage["output_tokens"],
-                        )
-                    _tel_provider = str(
-                        _voice_outcome.get("actual_tts_provider") or tts_engine or ""
-                    ).strip().lower()
-                    _tel_all_fb = bool(
-                        _voice_outcome.get("fallback_used")
-                        and int(_voice_outcome.get("total_segments") or 0) > 0
-                        and int(_voice_outcome.get("fallback_count") or 0) >= int(_voice_outcome.get("total_segments") or 0)
-                    )
-                    _gpu_tel = (
-                        _read_recap_gpu_telemetry(
-                            job_dir, fallback_telemetries=_seg_gpu_telemetries
-                        )
-                        if (_tel_provider in ("voxcpm", "voxcpm+edge_fallback") and not _tel_all_fb)
-                        else {}
-                    )
-                    _gpu_segs_tel = int(_gpu_tel.get("gpu_segments_count") or 0)
-                    _hf_segs_tel = int(_gpu_tel.get("hf_segments_count") or 0)
-                    if _tel_provider == "subtitle_only":
-                        pass
-                    elif _tel_provider in ("gemini", "gemini+persona_fallback") and not _tel_all_fb:
-                        from app.services.recap_engine.gemini_tts_engine import (
-                            TTS_MODELS as _GEM_TTS_MODELS,
-                            _effective_tts_models as _eff_gem_tts_models,
-                        )
-
-                        _gem_tts_model = (_eff_gem_tts_models() or _GEM_TTS_MODELS)[0]
-                        _pool_tts_reqs = sum(int(o.get("pool_requests") or 0) for o in _cg_outcomes)
-                        _own_only = bool(_cg_outcomes and _pool_tts_reqs == 0 and not entry.get("gemini_taste_blocked"))
-                        await record_cost_telemetry(
-                            session,
-                            job_id=job_id,
-                            user_id=user_id,
-                            provider="gemini_tts",
-                            model_name=_gem_tts_model,
-                            is_own_key=_own_only,
-                            requests_count=max(1, len(_seg_media_records)),
-                            audio_seconds=float(_real_seconds or 0.0),
-                            runtime_seconds=float(_total_tts_runtime),
-                        )
-                    elif (
-                        _tel_provider in ("voxcpm", "voxcpm+edge_fallback")
-                        and not _tel_all_fb
-                        and (_actual_voice_seconds > 0 or _gpu_segs_tel > 0)
-                    ):
-                        if _gpu_segs_tel > 0:
-                            from app.services import gpu_runpod as _gpu_mod_tel
-
-                            _gpu_exec_tel = max(0.0, float(_gpu_tel.get("gpu_execution_s") or 0.0))
-                            _gpu_cold_tel = max(0.0, float(_gpu_tel.get("gpu_cold_start_s") or 0.0))
-                            _gpu_rt_tel = round(_gpu_exec_tel + _gpu_cold_tel, 3)
-                            _gpu_cost_tel = _gpu_mod_tel.job_cost_estimate_usd(
-                                _gpu_exec_tel, _gpu_cold_tel
-                            )
-                            _gpu_aud_tel = float(_gpu_tel.get("gpu_audio_seconds") or 0.0)
-                            if _gpu_aud_tel <= 0.0 and _hf_segs_tel <= 0:
-                                _gpu_aud_tel = float(_actual_voice_seconds)
-                            await record_cost_telemetry(
-                                session,
-                                job_id=job_id,
-                                user_id=user_id,
-                                provider="runpod",
-                                model_name="VoxCPM",
-                                requests_count=max(1, int(_gpu_tel.get("gpu_calls_count") or _gpu_segs_tel)),
-                                audio_seconds=round(_gpu_aud_tel, 3),
-                                runtime_seconds=_gpu_rt_tel,
-                                usd_override=float(_gpu_cost_tel),
-                                cost_basis="runpod_reconciled",
-                            )
-                            if _hf_segs_tel > 0 and _actual_voice_seconds > 0:
-                                _hf_aud_tel = float(_gpu_tel.get("hf_audio_seconds") or 0.0)
-                                if _hf_aud_tel <= 0.0:
-                                    _hf_aud_tel = max(0.0, float(_actual_voice_seconds) - _gpu_aud_tel)
-                                await record_cost_telemetry(
-                                    session,
-                                    job_id=job_id,
-                                    user_id=user_id,
-                                    provider="voxcpm",
-                                    model_name="VoxCPM",
-                                    requests_count=max(1, _hf_segs_tel),
-                                    audio_seconds=round(_hf_aud_tel, 3),
-                                    runtime_seconds=round(max(0.0, float(_total_tts_runtime) - _gpu_rt_tel), 3),
-                                )
-                        elif _actual_voice_seconds > 0:
-                            await record_cost_telemetry(
-                                session,
-                                job_id=job_id,
-                                user_id=user_id,
-                                provider="voxcpm",
-                                model_name="VoxCPM",
-                                requests_count=max(1, len(_seg_media_records)),
-                                audio_seconds=float(_actual_voice_seconds),
-                                runtime_seconds=float(_total_tts_runtime),
-                            )
-                    elif (
-                        _tel_provider in ("nara", "nara+edge_fallback")
-                        and not _tel_all_fb
-                        and not bool(_voice_outcome.get("uniform_restart"))
-                        and (_actual_voice_seconds > 0 or _real_seconds > 0)
-                    ):
-                        await record_cost_telemetry(
-                            session,
-                            job_id=job_id,
-                            user_id=user_id,
-                            provider="nara_cpu",
-                            model_name=str(_voice_outcome.get("actual_voice") or req.voice_slug or "nara_cpu"),
-                            requests_count=max(1, len(_seg_media_records)),
-                            audio_seconds=float(_actual_voice_seconds or _real_seconds or 0.0),
-                            runtime_seconds=float(_total_tts_runtime),
-                            usd_override=0.0,
-                            cost_basis="local_cpu",
-                        )
-                    elif _tel_provider in ("edge", "edge_tts", "gemini+persona_fallback", "voxcpm+edge_fallback", "nara+edge_fallback") or _fb_used or bool(_voice_outcome.get("uniform_restart")):
-                        await record_cost_telemetry(
-                            session,
-                            job_id=job_id,
-                            user_id=user_id,
-                            provider="edge_tts",
-                            audio_seconds=float(_real_seconds or 0.0),
-                            runtime_seconds=float(_total_tts_runtime),
-                        )
-                    if _total_out_bytes > 0:
-                        await record_cost_telemetry(
-                            session,
-                            job_id=job_id,
-                            user_id=user_id,
-                            provider="bandwidth",
-                            bytes_transferred=_total_out_bytes,
-                        )
-                    await session.commit()
-        except Exception as db_succ_err:
-            logger.warning(f"Failed to update Job {job_id} to SUCCESS in DB: {db_succ_err}")
-
-        if not _succ_written:
-            entry["status"] = "FAILED"
-            entry["error_message"] = "Cancelled by Administrator"
-            logger.info(
-                f"Recap job {job_id} finished rendering but its row is no "
-                "longer active (cancelled); not delivering."
-            )
-            return
-
-        entry["status"] = "SUCCESS"
-        entry["progress_percent"] = 100
-        _recap_set_entry_label(entry, "🎉 Recap Video Generation Completed!", stage="finalize")
-
-        # Batch AB: terminal state clears the stranded-reset count.
-        await _clear_recap_stranded_reset_count(job_id)
-
-        await _persist_recap_warnings(entry)
-
-        # Deliverables are stored and ready in Mini App
-        # Send Telegram notification alert to user with delivery dedup (Phase 2)
-        _already_delivered = bool(entry.get("delivery_notified"))
-        if entry:
-            entry["delivery_notified"] = True
-
-        if not _already_delivered and settings.bot_token and chat_id:
-            _recap_notify_lang = "my"
+        # Measure REAL final output video duration & output size across delivered files
+        _real_seconds_f = 0.0
+        _total_out_bytes = 0
+        if segmented_mode and _seg_media_records:
+            for _rec in _seg_media_records:
+                _vp = _rec[2]
+                if _vp and Path(_vp).is_file():
+                    _total_out_bytes += int(Path(_vp).stat().st_size)
+                    _vd = _probe_single_media_duration(_vp)
+                    if _vd and _vd > 0:
+                        _real_seconds_f += float(_vd)
+        if _real_seconds_f <= 0 and video_path:
             try:
-                from app.db.session import AsyncSessionLocal as _AL
-                async with _AL() as _s:
-                    _u = await _s.get(User, user_id)
-                    if _u and _u.language_code:
-                        _recap_notify_lang = _u.language_code
+                _real_seconds_f = float(_plm(video_path).get("duration", 0.0) or 0.0)
             except Exception:
-                _recap_notify_lang = "my"
-            try:
-                from aiogram import Bot
-                from aiogram.client.default import DefaultBotProperties
-                from aiogram.enums import ParseMode
-                from app.services.voice_display import resolve_recap_voice_presentation
+                _real_seconds_f = float(_probe_single_media_duration(video_path) or 0.0)
+            if Path(video_path).is_file():
+                _total_out_bytes = int(Path(video_path).stat().st_size)
+        _real_seconds = max(0, int(round(_real_seconds_f)))
 
-                app_url = settings.mini_app_url
-                clean_title = _clean_recap_display_title(entry.get("title"), req.url)
-                has_video = bool(
-                    resolve_recap_deliverable_path(job_id, "video")
-                    or entry.get("video_path")
-                    or entry.get("parts")
+        # Measure actual generated voice duration strictly separated from video duration
+        _actual_voice_seconds = 0
+        if entry.get("billing_mode") == _RECAP_BILLING_CREDIT_PLUS_VOICE:
+            _fb_set = {int(x) for x in (_fb_segs or []) if str(x).isdigit()}
+            _total_recs = len(_seg_media_records)
+            _is_nara_fallback_release = bool(
+                _fb_used
+                and (
+                    tts_engine == "nara"
+                    or str(_voice_outcome.get("actual_tts_provider") or "").strip().lower().startswith("nara")
                 )
-                has_audio = bool(
-                    resolve_recap_deliverable_path(job_id, "audio")
-                    or entry.get("audio_path")
-                )
-                has_srt = bool(
-                    resolve_recap_deliverable_path(job_id, "srt")
-                    or entry.get("srt_path")
-                )
-                has_script = bool(
-                    resolve_recap_deliverable_path(job_id, "script")
-                    or entry.get("script_path")
-                )
-                kb = build_recap_completion_keyboard(
-                    _recap_notify_lang,
-                    job_id=job_id,
-                    app_url=app_url,
-                    has_video=has_video,
-                    has_audio=has_audio,
-                    has_srt=has_srt,
-                    has_script=has_script,
-                )
-                _voice_pres = resolve_recap_voice_presentation(
-                    requested={
-                        "tts_engine": tts_engine,
-                        "gemini_voice": req.gemini_voice,
-                        "edge_voice": getattr(req, "edge_voice", None),
-                        "voice_slug": req.voice_slug,
-                        "own_voice": bool(getattr(req, "voice_ref_path", None)),
-                    },
-                    actual=_voice_outcome,
-                )
-                heard_voice = _voice_pres["header_voice"]
-                notify_dur = _real_seconds if _real_seconds and _real_seconds > 0 else req.duration_seconds
-                notify_text = build_recap_completion_message(
-                    _recap_notify_lang,
-                    clean_title=clean_title,
-                    voice_name=heard_voice,
-                    duration_seconds=notify_dur,
-                    job_id=job_id,
-                    retention_hours=_media_retention_days() * 24,
-                    voice_note_kind=_voice_pres["note_kind"],
-                    voice_note_params=_voice_pres["note_params"],
-                    reference_trimmed=bool(entry.get("reference_trimmed")),
-                    gemini_taste_blocked=bool(entry.get("gemini_taste_blocked")),
-                    gemini_key_broken=bool(entry.get("gemini_key_broken")),
-                )
-                bot_inst = create_telegram_bot(token=settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-                try:
-                    await bot_inst.send_message(
-                        chat_id=chat_id,
-                        text=notify_text,
-                        reply_markup=kb,
+            )
+            _dp_switched_away = bool(
+                (dp_resume and tts_engine not in ("voxcpm", "nara"))
+                or voice_choice_mode == "edge_all"
+                or bool(_voice_outcome.get("uniform_restart"))
+                or _is_nara_fallback_release
+            )
+            if not (_dp_switched_away or (_fb_used and (_total_recs <= 1 or len(_fb_set) >= _total_recs))):
+                _vox_recs = [
+                    rec for rec in _seg_media_records if not _fb_used or int(rec[0]) not in _fb_set
+                ]
+                _explicit_vals = [rec[3] for rec in _vox_recs if rec[3] is not None]
+                if _explicit_vals and len(_explicit_vals) == len(_vox_recs):
+                    _actual_voice_seconds = max(0, math.ceil(sum(_explicit_vals)))
+                else:
+                    _measured_voice = _measure_recap_voice_seconds(
+                        [rec[1] for rec in _vox_recs],
+                        [rec[2] for rec in _vox_recs],
                     )
-                    # Batch AJ L16: this log line used to sit AFTER the
-                    # whole notify try/except, printing "Notification
-                    # sent" even when the send had failed (and been
-                    # swallowed into the warning below) or was skipped.
-                    logger.info(f"Recap job {job_id} successfully finished. Notification sent to Telegram.")
-                finally:
-                    await bot_inst.session.close()
-            except Exception as notify_err:
-                logger.warning(f"Could not send recap completion notification to user {chat_id}: {notify_err}")
+                    if _measured_voice is not None:
+                        _actual_voice_seconds = _measured_voice
+                    else:
+                        _actual_voice_seconds = int(entry.get("voice_seconds_held") or 0)
 
-        # Batch DP: a job that parked earlier and has now completed —
-        # retire the choice prompt's buttons so a late tap can't act
-        # on a finished job (the callback refuses non-parked jobs
-        # anyway; this keeps the chat tidy).
+        _tel_provider_pre = str(
+            _voice_outcome.get("actual_tts_provider") or tts_engine or ""
+        ).strip().lower()
+        _tel_all_fb_pre = bool(
+            _voice_outcome.get("fallback_used")
+            and int(_voice_outcome.get("total_segments") or 0) > 0
+            and int(_voice_outcome.get("fallback_count") or 0) >= int(_voice_outcome.get("total_segments") or 0)
+        )
+        _gpu_tel_snap = (
+            _read_recap_gpu_telemetry(job_dir, fallback_telemetries=_seg_gpu_telemetries)
+            if (_tel_provider_pre in ("voxcpm", "voxcpm+edge_fallback") and not _tel_all_fb_pre)
+            else {}
+        )
+        _part_paths_dict = {
+            k: str(entry[k])
+            for k in sorted(entry.keys())
+            if re.fullmatch(r"part[1-9][0-9]*_path", str(k)) and entry.get(k)
+        }
+        _staged_recap_payload = {
+            "v": 1,
+            "job_id": str(job_id),
+            "user_id": int(user_id),
+            "chat_id": int(chat_id or user_id),
+            "is_vip": bool(is_vip),
+            "credit_deducted": bool(credit_deducted),
+            "billing_mode": entry.get("billing_mode"),
+            "recap_seconds_held": int(entry.get("recap_seconds_held") or 60),
+            "voice_seconds_held": int(entry.get("voice_seconds_held") or 0),
+            "tts_engine": str(tts_engine or ""),
+            "video_path": str(video_path) if video_path else None,
+            "db_video_path": str(db_video_path) if db_video_path else None,
+            "audio_path": str(audio_path) if audio_path else None,
+            "srt_path": str(srt_path) if srt_path else None,
+            "ass_path": str(ass_path) if ass_path else None,
+            "script_path": str(script_path) if script_path else None,
+            "segmented": bool(segmented_mode),
+            "parts": list(entry.get("parts") or []),
+            "part_paths": _part_paths_dict,
+            "download_urls": dict(entry.get("download_urls") or {}),
+            "split_note": entry.get("split_note"),
+            "split_error": entry.get("split_error"),
+            "partial_delivered": bool(_partial_delivered),
+            "real_seconds": int(_real_seconds),
+            "actual_voice_seconds": int(_actual_voice_seconds),
+            "total_out_bytes": int(_total_out_bytes),
+            "final_script_text": final_script_text,
+            "final_script": final_script_text,
+            "stage_timings": dict(entry.get("stage_timings") or {}),
+            "planner_models": dict(entry.get("planner_models") or {}),
+            "warnings": list(entry.get("warnings") or []),
+            "voice_outcome": dict(_voice_outcome or {}),
+            "fallback_used": bool(_fb_used),
+            "fallback_segments": list(_fb_segs or []),
+            "fallback_count": int(entry.get("fallback_count") or 0),
+            "total_segments": int(entry.get("total_segments") or 0),
+            "uniform_restart": bool(entry.get("uniform_restart")),
+            "actual_tts_provider": str(entry.get("actual_tts_provider") or ""),
+            "actual_voice": str(entry.get("actual_voice") or ""),
+            "reference_trimmed": bool(entry.get("reference_trimmed")),
+            "gemini_taste_blocked": bool(entry.get("gemini_taste_blocked")),
+            "gemini_key_broken": bool(entry.get("gemini_key_broken")),
+            "cg_outcomes": list(_cg_outcomes or []),
+            "seg_media_records_count": max(1, len(_seg_media_records)),
+            "seg_api_usage": dict(_seg_api_usage or {}),
+            "total_tts_runtime": float(_total_tts_runtime or 0.0),
+            "gpu_telemetry": dict(_gpu_tel_snap or {}),
+            "bundle_synced": bool(_sync_res.get("synced") and not _sync_res.get("skipped")),
+            "success_committed": False,
+            "delivery_notified": bool(entry.get("delivery_notified")),
+            "created_at": time.time(),
+        }
         try:
-            async with AsyncSessionLocal() as _dp_session:
-                _dp_job = await _dp_session.get(Job, job_id)
-            if _dp_job is not None and getattr(_dp_job, "voice_choice_state", None):
-                from aiogram import Bot
-                from aiogram.client.default import DefaultBotProperties
-                from aiogram.enums import ParseMode
+            _save_staged_recap_completion(job_id, _staged_recap_payload)
+        except Exception as _stage_err:
+            logger.warning("Recap job %s: could not write completion_meta.json: %s", job_id, _stage_err)
+        _recap_render_completed = True
 
-                _dp_bot = create_telegram_bot(token=getattr(settings, "bot" + "_token"), default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-                try:
-                    await _voice_choice.clear_prompt_for_job(_dp_bot, _dp_job)
-                finally:
-                    await _dp_bot.session.close()
-        except Exception:
-            pass
-
-        logger.info(f"Recap job {job_id} successfully finished.")
+        await _complete_and_deliver_recap(_staged_recap_payload)
 
     except RecapParkRequested as park_req:
         # Part 1 & Part 3 + Recap-Healthy-No-Fail (§3.2):
@@ -12227,6 +12715,20 @@ async def _execute_recap_background_job(
         if _acquired_hf_in_flight:
             await _release_in_flight_gpu_async(job_id)
             _acquired_hf_in_flight = False
+        # Owner rule hard guard (2026-12-07): once recap rendering produced valid
+        # output, a post-render exception must NEVER mark the job FAILED, refund,
+        # or strip rendered media — park non-terminal for completion resume.
+        if _recap_render_completed and _staged_recap_payload is not None:
+            await _park_recap_completion_pending(
+                job_id=job_id,
+                user_id=user_id,
+                is_vip=is_vip,
+                entry=entry,
+                meta=_staged_recap_payload,
+                attempts=1,
+                last_error=e,
+            )
+            return
         logger.error(f"Background recap job {job_id} error: {e}", exc_info=True)
         entry["status"] = "FAILED"
 
@@ -14405,6 +14907,7 @@ async def send_recap_demo(
         )
         or ""
     ).strip()
+    await _end_clean_readonly_txn(db)
     if not asset:
         raise HTTPException(
             status_code=400,
@@ -16188,6 +16691,7 @@ async def submit_payment_slip(
             PaymentRequest.slip_url.is_not(None),
         )
     )).scalars().all()
+    await _end_clean_readonly_txn(db)
     for pending in pending_slips:
         prior_path = receipts_dir / Path(pending.slip_url or "").name
         if prior_path.is_file() and await asyncio.to_thread(_sha256_of, prior_path) == new_slip_hash:
@@ -16377,6 +16881,7 @@ async def get_receipt_image(
     )
     if res.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Receipt image not found")
+    await _end_clean_readonly_txn(db)
     return FileResponse(str(p), headers={"Cache-Control": "private, max-age=300"})
 
 
@@ -18129,6 +18634,7 @@ async def send_admin_user_message(
         # Same honesty rule as the broadcast path (Batch AJ M2):
         # nothing can be sent without a token — say so, never fake it.
         raise HTTPException(status_code=503, detail="Bot token is not configured")
+    await _end_clean_readonly_txn(db)
 
     from aiogram import Bot
     from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -20162,6 +20668,7 @@ async def approve_payment_slip(
     if getattr(p_req, "edited_recap_credits", None) is not None:
         recap_added = p_req.edited_recap_credits
     target_user = await db.get(User, p_req.user_id)
+    await _end_clean_readonly_txn(db)
 
     # Instant Telegram notification to the approved user
     if settings.bot_token and p_req.user_id:
@@ -20808,6 +21315,7 @@ async def export_admin_orders_csv_to_dm(
     data = await get_admin_orders(
         status_filter=req.status, search=req.search, days=req.days, limit=500, admin=admin, db=db
     )
+    await _end_clean_readonly_txn(db)
     orders = data["orders"]
     fname, csv_bytes = _build_admin_orders_csv_bytes(orders)
     period_label = f"ပြီးခဲ့သော {int(req.days)} ရက်အတွင်း" if int(req.days or 0) > 0 else "ကာလအားလုံး"
@@ -21390,6 +21898,7 @@ async def send_admin_broadcast(
     # 2. Targeted active users filtered by audience segment
     user_ids = await _resolve_broadcast_target_ids(db, req.audience)
     db_blocked_count = max(0, total_db_users - len(user_ids))
+    await _end_clean_readonly_txn(db)
 
     # Deliver via Telegram Bot. Batch AJ M2: with no bot token the
     # endpoint previously fell through to a {"success": True,

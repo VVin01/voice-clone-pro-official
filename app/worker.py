@@ -2919,12 +2919,15 @@ async def process_recap_job(
         _recap_redispatch_plan,
         _reconcile_recap_registry_with_db_job,
         _restore_script_ready_from_db,
+        has_staged_recap_completion,
     )
 
-    jid = str(job.id)
+    jid = str(_safe_orm_attr(job, "id", "") or job.id)
+    user_id = int(_safe_orm_attr(job, "user_id", 0) or job.user_id)
+    job_chat_id = _safe_orm_attr(job, "chat_id", None) or user_id
     logger.info("Starting worker recap pipeline for job %s...", jid)
 
-    user = await session.get(User, job.user_id)
+    user = await session.get(User, user_id)
     persisted_state = _load_persisted_recap_state(job)
     if persisted_state is not None and persisted_state.get("script_ready"):
         restored = _restore_script_ready_from_db(job)
@@ -2938,13 +2941,25 @@ async def process_recap_job(
     except Exception as plan_err:
         logger.error("Could not build recap execution plan for job %s: %s", jid, plan_err, exc_info=True)
         from app.webapp.api import _fail_stranded_recap_job
-        await _fail_stranded_recap_job(jid, job.user_id, persisted_state or {})
-        await session.refresh(job)
-        if job.status != JobStatus.FAILED.value:
-            job.status = JobStatus.FAILED.value
-            job.error_message = f"Failed to build recap execution plan: {plan_err}"
-            job.finished_at = utc_now()
+        await _fail_stranded_recap_job(jid, user_id, persisted_state or {})
+        await _rollback_preserving_scalars_worker(session)
+        cur_status = (
+            await session.execute(select(Job.status).where(Job.id == jid))
+        ).scalar_one_or_none()
+        if cur_status != JobStatus.FAILED.value:
+            fail_ts = utc_now()
+            err_txt = f"Failed to build recap execution plan: {plan_err}"
+            await session.execute(
+                update(Job)
+                .where(Job.id == jid)
+                .values(status=JobStatus.FAILED.value, error_message=err_txt, finished_at=fail_ts)
+                .execution_options(synchronize_session=False)
+            )
             await session.commit()
+            _sync_job_scalars(
+                job,
+                {"status": JobStatus.FAILED.value, "error_message": err_txt, "finished_at": fail_ts},
+            )
         _reconcile_recap_registry_with_db_job(jid, job)
         return False
 
@@ -2957,8 +2972,8 @@ async def process_recap_job(
         await _execute_recap_background_job(
             jid,
             plan["cfg"],
-            job.user_id,
-            job.chat_id or job.user_id,
+            user_id,
+            job_chat_id,
             is_vip=plan["is_vip"],
             credit_deducted=plan["credit_deducted"],
             phase=plan["phase"],
@@ -2967,20 +2982,63 @@ async def process_recap_job(
         )
     except Exception as exec_err:
         logger.error("Recap execution error for job %s: %s", jid, exec_err, exc_info=True)
-        await session.refresh(job)
-        if job.status not in (
+        await _rollback_preserving_scalars_worker(session)
+        # Owner rule (2026-12-07): NEVER overwrite a parked (WAITING_CHOICE) or
+        # staged-completion recap job to FAILED.
+        if has_staged_recap_completion(jid):
+            logger.warning(
+                "Worker recap job %s raised after output was staged; preserving non-terminal state.",
+                jid,
+            )
+            return False
+        cur_status = None
+        try:
+            cur_status = (
+                await session.execute(select(Job.status).where(Job.id == jid))
+            ).scalar_one_or_none()
+        except Exception:
+            cur_status = _safe_orm_attr(job, "status", None)
+        if cur_status not in (
             JobStatus.SUCCESS.value,
             JobStatus.FAILED.value,
             JobStatus.CANCELLED.value,
+            JobStatus.WAITING_CHOICE.value,
         ):
-            job.status = JobStatus.FAILED.value
-            job.error_message = job.error_message or f"Recap execution failed: {exec_err}"[:500]
-            job.finished_at = utc_now()
+            fail_ts = utc_now()
+            err_txt = _safe_orm_attr(job, "error_message", None) or f"Recap execution failed: {exec_err}"[:500]
+            await session.execute(
+                update(Job)
+                .where(
+                    Job.id == jid,
+                    Job.status.notin_(
+                        [
+                            JobStatus.SUCCESS.value,
+                            JobStatus.FAILED.value,
+                            JobStatus.CANCELLED.value,
+                            JobStatus.WAITING_CHOICE.value,
+                        ]
+                    ),
+                )
+                .values(status=JobStatus.FAILED.value, error_message=err_txt, finished_at=fail_ts)
+                .execution_options(synchronize_session=False)
+            )
             await session.commit()
+            _sync_job_scalars(
+                job,
+                {"status": JobStatus.FAILED.value, "error_message": err_txt, "finished_at": fail_ts},
+            )
 
-    await session.refresh(job)
-    _reconcile_recap_registry_with_db_job(jid, job)
-    return job.status == JobStatus.SUCCESS.value
+    try:
+        fresh_row = (
+            await session.execute(select(Job).where(Job.id == jid).execution_options(populate_existing=True))
+        ).scalar_one_or_none()
+        if fresh_row is not None:
+            _reconcile_recap_registry_with_db_job(jid, fresh_row)
+            return fresh_row.status == JobStatus.SUCCESS.value
+    except Exception as rec_err:
+        logger.warning("Post-recap DB reconcile read skipped for %s: %s", jid, rec_err)
+    entry_now = RECAP_JOBS_REGISTRY.get(jid)
+    return bool(entry_now and entry_now.get("status") == JobStatus.SUCCESS.value)
 
 
 async def process_single_job(
@@ -4599,12 +4657,36 @@ async def _fail_timed_out_job(job_id: str) -> None:
 
 
 async def _fail_timed_out_recap_job(job_id: str) -> None:
-    """Fail a recap job that exceeded its worker deadline and issue an auto-refund."""
+    """Fail a recap job that exceeded its worker deadline and issue an auto-refund.
+
+    Recap Completion Resilience (2026-12-07): if rendered recap output is already
+    staged on disk, re-queue for completion instead of failing/refunding.
+    """
     try:
-        from app.webapp.api import _fail_stranded_recap_job, _load_persisted_recap_state
+        from app.webapp.api import (
+            _fail_stranded_recap_job,
+            _load_persisted_recap_state,
+            has_staged_recap_completion,
+        )
         async with AsyncSessionLocal() as session:
             job = await session.get(Job, job_id)
             if job and job.status in (JobStatus.QUEUED.value, JobStatus.RUNNING.value):
+                if has_staged_recap_completion(str(job.id)):
+                    cur_vc = _vc.parse_choice_state(getattr(job, "voice_choice_state", None)) or {}
+                    cur_vc.setdefault("v", 1)
+                    cur_vc["kind"] = _vc.KIND_RECAP
+                    cur_vc["park_reason"] = _vc.PARK_REASON_COMPLETION_PENDING
+                    cur_vc["completion_pending"] = True
+                    cur_vc["worker_host"] = _vc.current_worker_host()
+                    job.status = JobStatus.QUEUED.value
+                    job.voice_choice_state = _vc.dump_choice_state(cur_vc)
+                    await session.commit()
+                    logger.warning(
+                        "Timed-out recap job %s already has staged completion output; "
+                        "re-queued for completion instead of failing.",
+                        job_id,
+                    )
+                    return
                 state = _load_persisted_recap_state(job) or {}
                 await _fail_stranded_recap_job(job_id, job.user_id, state)
     except Exception as exc:

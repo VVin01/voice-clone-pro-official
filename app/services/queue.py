@@ -743,13 +743,13 @@ def _recap_uses_voxcpm(job: Job) -> tuple[bool, bool, dict]:
 
 def is_job_voxcpm_bound(job: Job) -> bool:
     """True when `job` actively consumes VoxCPM ZeroGPU slots if RUNNING."""
-    if _is_recap_row(job):
-        uses_vox, script_ready, _ = _recap_uses_voxcpm(job)
-        return bool(uses_vox and not script_ready)
     if _vc.is_completion_pending_state(
         _vc.parse_choice_state(getattr(job, "voice_choice_state", None))
     ):
         return False
+    if _is_recap_row(job):
+        uses_vox, script_ready, _ = _recap_uses_voxcpm(job)
+        return bool(uses_vox and not script_ready)
     if str(getattr(job, "engine", "") or "").lower() == "nara":
         return False
     return bool(job.engine == "voxcpm" or job.job_type == JobType.VOICE_CLONE.value)

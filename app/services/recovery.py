@@ -79,14 +79,17 @@ async def recover_stale_running_jobs(
     recovered_ids: list[str] = []
 
     from app.services import voice_choice as _vc_rec
+    from app.services.tts_service import has_staged_tts_completion
     from app.worker import has_staged_clone_completion
 
     for job_id in candidate_ids:
-        # Clone Completion Resilience (2026-12-07): if a stale RUNNING voice
-        # job already has validated output audio staged on disk, NEVER fail or
-        # refund it — re-queue it as completion_pending so the worker finishes
-        # billing -> SUCCESS -> delivery without re-synthesizing.
-        if has_staged_clone_completion(job_id):
+        # Clone & TTS Completion Resilience (2026-12-07): if a stale RUNNING
+        # voice or TTS job already has validated output audio staged on disk,
+        # NEVER fail or refund it — re-queue it as completion_pending so
+        # billing -> SUCCESS -> delivery finishes without re-synthesizing.
+        _is_staged_tts = has_staged_tts_completion(job_id)
+        if has_staged_clone_completion(job_id) or _is_staged_tts:
+            _staged_kind = "tts" if _is_staged_tts else _vc_rec.KIND_CLONE
             cur_vc_raw = (
                 await session.execute(
                     select(Job.voice_choice_state).where(Job.id == job_id)
@@ -94,10 +97,16 @@ async def recover_stale_running_jobs(
             ).scalar_one_or_none()
             cur_vc = _vc_rec.parse_choice_state(cur_vc_raw) or {}
             cur_vc.setdefault("v", 1)
-            cur_vc["kind"] = _vc_rec.KIND_CLONE
+            cur_vc["kind"] = _staged_kind
             cur_vc["park_reason"] = _vc_rec.PARK_REASON_COMPLETION_PENDING
             cur_vc["completion_pending"] = True
             cur_vc["worker_host"] = _vc_rec.current_worker_host()
+            requeue_vals: dict[str, Any] = {
+                "status": JobStatus.QUEUED.value,
+                "voice_choice_state": _vc_rec.dump_choice_state(cur_vc),
+            }
+            if _is_staged_tts:
+                requeue_vals["started_at"] = None
             requeue_res = await session.execute(
                 update(Job)
                 .where(
@@ -105,10 +114,7 @@ async def recover_stale_running_jobs(
                     Job.status == JobStatus.RUNNING.value,
                     Job.started_at <= cutoff,
                 )
-                .values(
-                    status=JobStatus.QUEUED.value,
-                    voice_choice_state=_vc_rec.dump_choice_state(cur_vc),
-                )
+                .values(**requeue_vals)
                 .execution_options(synchronize_session=False)
             )
             if requeue_res.rowcount == 1:
@@ -277,7 +283,53 @@ async def recover_stale_running_jobs(
     r_candidate_ids: Sequence[str] = r_res.scalars().all()
 
     for r_job_id in r_candidate_ids:
-        from app.webapp.api import _load_persisted_recap_state, _fail_stranded_recap_job
+        from app.webapp.api import (
+            _fail_stranded_recap_job,
+            _load_persisted_recap_state,
+            has_staged_recap_completion,
+        )
+        from app.webapp.server import _is_recap_executor_alive
+        # Recap Completion Resilience (2026-12-07): a stale RUNNING recap with
+        # staged rendered output must NEVER be failed or refunded — re-queue it
+        # as completion_pending so the worker/web loop completes & delivers it.
+        if has_staged_recap_completion(str(r_job_id)):
+            cur_vc_raw = (
+                await session.execute(
+                    select(Job.voice_choice_state).where(Job.id == r_job_id)
+                )
+            ).scalar_one_or_none()
+            cur_vc = _vc_rec.parse_choice_state(cur_vc_raw) or {}
+            cur_vc.setdefault("v", 1)
+            cur_vc["kind"] = _vc_rec.KIND_RECAP
+            cur_vc["park_reason"] = _vc_rec.PARK_REASON_COMPLETION_PENDING
+            cur_vc["completion_pending"] = True
+            cur_vc["worker_host"] = _vc_rec.current_worker_host()
+            requeue_r = await session.execute(
+                update(Job)
+                .where(
+                    Job.id == r_job_id,
+                    Job.status == JobStatus.RUNNING.value,
+                    Job.started_at <= r_cutoff,
+                )
+                .values(
+                    status=JobStatus.QUEUED.value,
+                    voice_choice_state=_vc_rec.dump_choice_state(cur_vc),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if requeue_r.rowcount == 1:
+                await session.commit()
+                logger.warning(
+                    "Stale RUNNING recap job %s has staged completion output; "
+                    "re-queued for completion instead of failing.",
+                    r_job_id,
+                )
+            continue
+        # §3.9 Orphaned RUNNING Recap Rule (2026-12-07): never fail a RUNNING
+        # recap whose executor is genuinely alive (active in-process registry
+        # entry OR fresh checkpoint/progress activity within r_timeout).
+        if _is_recap_executor_alive(str(r_job_id), inactivity_seconds=r_timeout):
+            continue
         raw_cfg = (
             await session.execute(select(Job.recap_config).where(Job.id == r_job_id))
         ).scalar_one_or_none()

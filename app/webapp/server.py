@@ -49,11 +49,311 @@ _SHUTTING_DOWN = False
 # previous rescue restarts the count at 1 for the new stage.
 RECAP_STRANDED_RESET_LIMIT = 3
 
+# §3.9 Orphaned RUNNING Recap Inactivity Threshold (2026-12-07):
+# A RUNNING recap with no active in-process registry entry AND no checkpoint /
+# progress activity for 45 minutes (2700 s, aligned with
+# settings.recap_stale_job_timeout_seconds) has lost its executor (e.g., remote
+# worker container restart or vanished task after web boot) and must be resolved
+# automatically by the existing periodic orphan sweep.
+RECAP_ORPHAN_INACTIVITY_SECONDS = 2700
+
+
+def _recap_latest_checkpoint_mtime(job_id: str) -> float | None:
+    """Return the newest file mtime (epoch seconds) inside `recap_output/<job_id>`
+    (scanning root + immediate subdirectories up to depth 2), or None if absent."""
+    from app.config import settings
+
+    job_dir = Path(settings.storage_root) / "recap_output" / str(job_id)
+    if not job_dir.is_dir():
+        return None
+    newest: float | None = None
+    try:
+        for child in job_dir.iterdir():
+            try:
+                if child.is_file():
+                    mt = child.stat().st_mtime
+                    if newest is None or mt > newest:
+                        newest = mt
+                elif child.is_dir():
+                    for sub in child.iterdir():
+                        try:
+                            if sub.is_file():
+                                mt = sub.stat().st_mtime
+                                if newest is None or mt > newest:
+                                    newest = mt
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return newest
+
+
+def _is_recap_executor_alive(
+    job_id: str,
+    *,
+    now_ts: float | None = None,
+    inactivity_seconds: float = RECAP_ORPHAN_INACTIVITY_SECONDS,
+) -> bool:
+    """True when `job_id` has positive liveness evidence: an active entry in
+    `RECAP_JOBS_REGISTRY` OR a checkpoint/progress file modified within
+    `inactivity_seconds`."""
+    import time as _time
+    from app.webapp.api import RECAP_JOBS_REGISTRY
+
+    entry = RECAP_JOBS_REGISTRY.get(str(job_id))
+    if isinstance(entry, dict):
+        st = str(entry.get("status") or "").strip().upper()
+        if st not in ("FAILED", "CANCELLED", "SUCCESS", "COMPLETED"):
+            return True
+
+    latest_mt = _recap_latest_checkpoint_mtime(str(job_id))
+    if latest_mt is not None:
+        now = float(now_ts if now_ts is not None else _time.time())
+        if (now - latest_mt) < float(inactivity_seconds):
+            return True
+    return False
+
+
+def _can_safely_resume_orphaned_recap(job_id: str, job, state: dict | None) -> bool:
+    """True iff an orphaned RUNNING recap has valid persisted config, is under the
+    stranded-reset limit, still has its input source available, AND has at least
+    one valid non-empty resumable pipeline checkpoint on disk."""
+    from app.config import settings
+    from app.services.downloader import is_local_media
+
+    if not isinstance(state, dict) or not isinstance(state.get("config"), dict):
+        return False
+    if state.get("script_ready"):
+        return False
+    try:
+        reset_cnt = int(state.get("stranded_reset_count") or 0)
+    except (TypeError, ValueError):
+        reset_cnt = 0
+    if reset_cnt >= RECAP_STRANDED_RESET_LIMIT:
+        return False
+
+    job_dir = Path(settings.storage_root) / "recap_output" / str(job_id)
+    if not job_dir.is_dir():
+        return False
+
+    # If the job came from a local uploaded video, that source (or a downloaded
+    # copy inside job_dir) must still exist on disk.
+    cfg = state.get("config") or {}
+    src = str(cfg.get("url") or getattr(job, "source_audio_path", None) or "").strip()
+    video_exts = {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".ts"}
+    has_job_dir_video = False
+    has_valid_json_checkpoint = False
+    try:
+        for p in job_dir.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                sz = p.stat().st_size
+            except OSError:
+                continue
+            if sz <= 0:
+                continue
+            name_l = p.name.lower()
+            if p.suffix.lower() in video_exts:
+                has_job_dir_video = True
+            elif (
+                name_l.endswith(".json")
+                and name_l != "progress_stage.json"
+                and ("plan" in name_l or "checkpoint" in name_l)
+            ):
+                try:
+                    parsed = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(parsed, (dict, list)) and len(parsed) > 0:
+                        has_valid_json_checkpoint = True
+                except Exception:
+                    continue
+    except OSError:
+        return False
+
+    if src and is_local_media(src):
+        src_p = Path(src)
+        if not (src_p.is_file() and src_p.stat().st_size > 0) and not has_job_dir_video:
+            return False
+
+    return has_valid_json_checkpoint or has_job_dir_video
+
+
+async def _fail_orphaned_recap_via_settle(
+    job_id: str,
+    user_id: int,
+    state: dict | None,
+    *,
+    reason: str = "no_live_executor",
+    inactivity_seconds: int = RECAP_ORPHAN_INACTIVITY_SECONDS,
+) -> bool:
+    """Terminally fail an unresumable orphaned RUNNING recap and issue a 100%
+    full refund via `settle_job_reservation(actual=0)` (with legacy fallback if
+    no WalletReservation row exists), writing an AuditLog and ERROR log."""
+    from sqlalchemy import update
+    from app.config import settings
+    from app.db.session import AsyncSessionLocal
+    from app.models.enums import JobStatus
+    from app.models.schema import AuditLog, Job, utc_now
+    from app.services import hf_pool_ledger as _hf_ledger
+    from app.services.billing import seconds_to_credits, settle_job_reservation
+    from app.webapp.api import (
+        _STRANDED_RESET_FAILURE_MESSAGE,
+        _claim_persisted_recap_refund,
+        _clean_recap_display_title,
+        _load_persisted_recap_state,
+        _reconcile_recap_registry_with_db_job,
+        _refund_recap_credits,
+        _refund_recap_voice_minutes,
+        _release_persisted_recap_refund_claim,
+        _send_recap_failure_dm,
+        _strip_failed_recap_job_media,
+    )
+
+    refunded_recap_s = 0
+    refunded_voice_s = 0
+    refunded_credits = 0.0
+    settle_found = False
+
+    try:
+        async with AsyncSessionLocal() as s:
+            job = await s.get(Job, job_id)
+            if job is None or job.status != JobStatus.RUNNING.value:
+                return False
+
+            settle_res = await settle_job_reservation(
+                s,
+                user_id,
+                job_id,
+                actual_recap_seconds=0,
+                actual_voice_seconds=0,
+                note=f"Orphaned RUNNING recap resolved ({reason})",
+            )
+            settle_found = bool(settle_res.get("found"))
+            refunded_recap_s = int(settle_res.get("refunded_recap_seconds") or 0)
+            refunded_voice_s = int(settle_res.get("refunded_voice_seconds") or 0)
+            refunded_credits = seconds_to_credits(refunded_recap_s) if refunded_recap_s > 0 else 0.0
+
+            fresh_state = _load_persisted_recap_state(job)
+            new_cfg_json = job.recap_config
+            if fresh_state is not None:
+                if refunded_recap_s > 0:
+                    fresh_state["credit_refunded"] = True
+                    fresh_state["credits_refunded"] = refunded_credits
+                if refunded_voice_s > 0:
+                    fresh_state["voice_refunded"] = True
+                    fresh_state["voice_seconds_refunded"] = (
+                        int(fresh_state.get("voice_seconds_refunded") or 0) + refunded_voice_s
+                    )
+                fresh_state["stranded_reset_count"] = 0
+                fresh_state["stranded_stage"] = None
+                new_cfg_json = json.dumps(fresh_state, ensure_ascii=False)
+
+            upd = await s.execute(
+                update(Job)
+                .where(Job.id == job_id, Job.status == JobStatus.RUNNING.value)
+                .values(
+                    status=JobStatus.FAILED.value,
+                    error_message=_STRANDED_RESET_FAILURE_MESSAGE,
+                    finished_at=utc_now(),
+                    recap_config=new_cfg_json,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if upd.rowcount != 1:
+                await s.rollback()
+                return False
+
+            s.add(
+                AuditLog(
+                    admin_id=0,
+                    action="recap.orphan_failed",
+                    target_type="job",
+                    target_id=str(job_id),
+                    details_json=json.dumps(
+                        {
+                            "user_id": int(user_id),
+                            "reason": reason,
+                            "inactivity_seconds": int(inactivity_seconds),
+                            "settle_found": settle_found,
+                            "refunded_recap_seconds": refunded_recap_s,
+                            "refunded_voice_seconds": refunded_voice_s,
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+            )
+            await s.commit()
+
+        # Legacy fallback when no WalletReservation row existed (pre-Phase-5 rows)
+        if not settle_found and isinstance(state, dict):
+            if not state.get("credit_refunded"):
+                amount = float(state.get("credits_charged") or 0)
+                if amount <= 0 and state.get("credit_deducted"):
+                    amount = 1.0
+                if amount > 0:
+                    _claim, _rec = await _claim_persisted_recap_refund(job_id, amount)
+                    if _claim == "claimed":
+                        if await _refund_recap_credits(user_id, amount, job_id=job_id):
+                            refunded_credits = amount
+                            refunded_recap_s = int(round(amount * 60))
+                        else:
+                            await _release_persisted_recap_refund_claim(job_id)
+                    elif _claim == "already":
+                        refunded_credits = float(_rec or 0)
+            if not state.get("voice_refunded"):
+                refunded_voice_s = await _refund_recap_voice_minutes(
+                    user_id, job_id, billing_mode=state.get("billing_mode")
+                )
+
+        _hf_ledger.release_in_flight_gpu(str(job_id))
+        try:
+            async with AsyncSessionLocal() as s_rec:
+                j_rec = await s_rec.get(Job, job_id)
+                if j_rec is not None:
+                    _reconcile_recap_registry_with_db_job(job_id, j_rec)
+        except Exception:
+            pass
+        try:
+            _strip_failed_recap_job_media(Path(settings.storage_root) / "recap_output" / str(job_id))
+        except Exception:
+            pass
+        try:
+            _cfg = (state or {}).get("config") or {}
+            await _send_recap_failure_dm(
+                job_id=job_id,
+                chat_id=user_id,
+                title=_clean_recap_display_title(_cfg.get("title"), _cfg.get("url")),
+                reason_key="recap_failure_reason_server_interrupted",
+                credits_refunded=refunded_credits if refunded_credits > 0 else 0,
+            )
+        except Exception:
+            pass
+
+        logger.error(
+            "recap_orphan_failed job=%s user=%s reason=%s inactivity_s=%d "
+            "refunded_recap_s=%d refunded_voice_s=%d",
+            job_id,
+            user_id,
+            reason,
+            int(inactivity_seconds),
+            refunded_recap_s,
+            refunded_voice_s,
+        )
+        return True
+    except Exception as exc:
+        logger.warning("Could not fail orphaned recap job %s: %s", job_id, exc)
+        return False
+
 
 async def reset_stale_running_recap_jobs(
     session: AsyncSession | None = None,
     cutoff_minutes: int = 10,
     absolute_cutoff=None,
+    *,
+    liveness_guard: bool = False,
+    inactivity_seconds: int | None = None,
 ) -> int:
     """Reset orphaned RUNNING recap jobs older than cutoff_minutes to QUEUED.
 
@@ -86,17 +386,31 @@ async def reset_stale_running_recap_jobs(
     stranded jobs handled (re-queued + failed).
     """
     from datetime import timedelta
+    import time as _time
     from sqlalchemy import select, update
+    from app.config import settings
     from app.db.session import AsyncSessionLocal
     from app.models.enums import JobStatus, JobType
-    from app.models.schema import Job, utc_now
+    from app.models.schema import AuditLog, Job, utc_now
+    from app.services import voice_choice as _vc_srv
     from app.webapp.api import (
         _fail_stranded_recap_job,
         _load_persisted_recap_state,
         _read_recap_stage_witness,
+        has_staged_recap_completion,
     )
 
-    cutoff = absolute_cutoff if absolute_cutoff is not None else utc_now() - timedelta(minutes=cutoff_minutes)
+    eff_inactivity = int(
+        inactivity_seconds
+        if inactivity_seconds is not None
+        else getattr(settings, "recap_stale_job_timeout_seconds", RECAP_ORPHAN_INACTIVITY_SECONDS)
+    )
+    if absolute_cutoff is not None:
+        cutoff = absolute_cutoff
+    elif liveness_guard:
+        cutoff = utc_now() - timedelta(seconds=eff_inactivity)
+    else:
+        cutoff = utc_now() - timedelta(minutes=cutoff_minutes)
     stranded_predicate = (
         Job.status == JobStatus.RUNNING.value,
         (Job.job_type == JobType.RECAP.value) | (Job.id.startswith("rc_")) | (Job.engine == "recap"),
@@ -120,11 +434,110 @@ async def reset_stale_running_recap_jobs(
             job_id = str(job.id)
             user_id = int(job.user_id)
             try:
+                # Recap Completion Resilience (2026-12-07): if rendered recap
+                # output is already staged on disk, NEVER count against stranded
+                # reset limits or fail/refund — re-queue for completion directly.
+                if has_staged_recap_completion(job_id):
+                    cur_vc = _vc_srv.parse_choice_state(getattr(job, "voice_choice_state", None)) or {}
+                    cur_vc.setdefault("v", 1)
+                    cur_vc["kind"] = _vc_srv.KIND_RECAP
+                    cur_vc["park_reason"] = _vc_srv.PARK_REASON_COMPLETION_PENDING
+                    cur_vc["completion_pending"] = True
+                    cur_vc["worker_host"] = _vc_srv.current_worker_host()
+                    res = await sess.execute(
+                        update(Job)
+                        .where(Job.id == job_id, Job.status == JobStatus.RUNNING.value)
+                        .values(
+                            status=JobStatus.QUEUED.value,
+                            started_at=None,
+                            voice_choice_state=_vc_srv.dump_choice_state(cur_vc),
+                        )
+                        .execution_options(synchronize_session=False)
+                    )
+                    await sess.commit()
+                    if res.rowcount:
+                        handled += 1
+                        logger.warning(
+                            "Orphan sweep: recap job %s has staged completion output; "
+                            "re-queued for completion instead of failing.",
+                            job_id,
+                        )
+                    continue
                 state = _load_persisted_recap_state(job)
                 if state is not None and state.get("script_ready"):
                     # Two-phase parked SCRIPT_READY jobs await user approval
                     # (up to 24h TTL handled by expire_abandoned_script_ready_jobs);
                     # never count deploys against them as stranded resets.
+                    continue
+                if liveness_guard:
+                    # §3.9 Orphaned RUNNING Recap Rule (2026-12-07):
+                    # Never touch a job whose executor is genuinely alive
+                    # (active in-process registry OR fresh checkpoint/progress).
+                    if _is_recap_executor_alive(
+                        job_id, now_ts=_time.time(), inactivity_seconds=eff_inactivity
+                    ):
+                        continue
+                    # Orphan confirmed: resume from checkpoint if inputs + valid
+                    # checkpoints exist and resumption is safe; otherwise fail
+                    # terminally + full refund via settle_job_reservation(actual=0).
+                    if _can_safely_resume_orphaned_recap(job_id, job, state):
+                        try:
+                            new_cnt = int((state or {}).get("stranded_reset_count") or 0) + 1
+                        except (TypeError, ValueError):
+                            new_cnt = 1
+                        state["stranded_reset_count"] = new_cnt
+                        res = await sess.execute(
+                            update(Job)
+                            .where(
+                                Job.id == job_id,
+                                Job.status == JobStatus.RUNNING.value,
+                            )
+                            .values(
+                                status=JobStatus.QUEUED.value,
+                                started_at=None,
+                                recap_config=json.dumps(state, ensure_ascii=False),
+                            )
+                            .execution_options(synchronize_session=False)
+                        )
+                        if res.rowcount:
+                            sess.add(
+                                AuditLog(
+                                    admin_id=0,
+                                    action="recap.orphan_resumed",
+                                    target_type="job",
+                                    target_id=job_id,
+                                    details_json=json.dumps(
+                                        {
+                                            "user_id": user_id,
+                                            "inactivity_seconds": eff_inactivity,
+                                            "stranded_reset_count": new_cnt,
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                )
+                            )
+                            await sess.commit()
+                            handled += 1
+                            logger.warning(
+                                "recap_orphan_resumed job=%s user=%s reset=%d/%d inactivity_s=%d",
+                                job_id,
+                                user_id,
+                                new_cnt,
+                                RECAP_STRANDED_RESET_LIMIT,
+                                eff_inactivity,
+                            )
+                        else:
+                            await sess.rollback()
+                        continue
+                    await sess.rollback()
+                    if await _fail_orphaned_recap_via_settle(
+                        job_id,
+                        user_id,
+                        state,
+                        reason="no_live_executor_unresumable",
+                        inactivity_seconds=eff_inactivity,
+                    ):
+                        handled += 1
                     continue
                 if state is None:
                     # Legacy row (no parseable persisted blob): the
@@ -256,7 +669,11 @@ async def sweep_orphaned_queued_tts_jobs(
     from app.db.session import AsyncSessionLocal
     from app.models.enums import JobStatus, JobType
     from app.models.schema import Job, utc_now
-    from app.services.tts_service import refund_tts_referral_seconds
+    from app.services.tts_service import (
+        execute_tts_job,
+        has_staged_tts_completion,
+        refund_tts_referral_seconds,
+    )
 
     eff_cutoff = cutoff if cutoff is not None else (utc_now() - timedelta(seconds=max(1, int(max_age_seconds))))
     orphaned_predicate = (
@@ -278,6 +695,16 @@ async def sweep_orphaned_queued_tts_jobs(
             job_id = str(job.id)
             user_id = int(job.user_id)
             try:
+                # TTS Completion Resilience (2026-12-07): if synthesized TTS audio
+                # is already staged on disk, NEVER fail/refund — resume completion.
+                if has_staged_tts_completion(job_id):
+                    asyncio.create_task(execute_tts_job(job_id))
+                    logger.warning(
+                        "Orphan sweep: QUEUED TTS job %s has staged completion audio; "
+                        "dispatched completion resume instead of failing.",
+                        job_id,
+                    )
+                    continue
                 res = await sess.execute(
                     update(Job)
                     .where(
@@ -767,6 +1194,17 @@ async def lifespan(app: FastAPI):
                     orphans = await reset_stale_running_recap_jobs(absolute_cutoff=_SERVER_BOOT_AT)
                     if orphans:
                         _log.info("Periodic orphan sweep reset %d stranded RUNNING recap jobs", orphans)
+                    # §3.9 Orphaned RUNNING Recap Rule (2026-12-07): also catch
+                    # RUNNING recaps started AFTER _SERVER_BOOT_AT whose executor
+                    # died (e.g. remote worker restart or vanished task) once
+                    # inactive past RECAP_ORPHAN_INACTIVITY_SECONDS with no live
+                    # registry entry or fresh checkpoint.
+                    live_orphans = await reset_stale_running_recap_jobs(liveness_guard=True)
+                    if live_orphans:
+                        _log.warning(
+                            "Periodic orphan sweep resolved %d orphaned RUNNING recap jobs (no live executor)",
+                            live_orphans,
+                        )
                     await sweep_orphaned_queued_tts_jobs(max_age_seconds=120)
                 if dispatched:
                     _recap_backoff.on_job_claimed()
