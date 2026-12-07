@@ -19,7 +19,17 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from concurrent.futures import ThreadPoolExecutor
-from recap_planner import DEFAULT_MAX_VIDEO_SLOW, DEFAULT_SPEED, RecapPlanBuilder
+from recap_planner import (
+    DEFAULT_MAX_VIDEO_SLOW,
+    DEFAULT_SPEED,
+    GeminiKeyPoolExhaustedError,
+    RecapPlanBuilder,
+    _get_planner_quota_park_enabled,
+)
+try:
+    from app.services.recap_engine.exceptions import RecapParkRequested
+except ImportError:
+    from exceptions import RecapParkRequested
 from core import EdgeSmartSync, StreamingNarrationSession, probe_duration, probe_video_size, frame_layout, source_band_to_canvas_box, user_blur_box_to_canvas_box, extract_preview_with_overlays, detect_source_subtitle_bands, resolve_subtitle_font, subtitle_plate_box, reconcile_source_bands, subtitle_anchor_y, subtitle_anchor_x, ensure_plate_contains_anchor, _layout_content_box
 # Batch DD: manual blur-box list conversion, protection levels and
 # the Strong post-process live in core beside their single-box /
@@ -583,6 +593,17 @@ def run_recap_pipeline(
             reuse=True,
             **_part_kw,
         )
+    except GeminiKeyPoolExhaustedError as pool_exc:
+        _planner_failed = True
+        if _get_planner_quota_park_enabled() and bool(getattr(pool_exc, "quota_recoverable", True)):
+            raise RecapParkRequested(
+                str(pool_exc),
+                completed_units=int(getattr(pool_exc, "completed_units", 0) or 0),
+                total_units=max(1, int(getattr(pool_exc, "total_units", 0) or 1)),
+                reason_tag="planner_quota",
+                source_path=str(source),
+            ) from pool_exc
+        raise
     except BaseException:
         _planner_failed = True
         raise
@@ -1076,13 +1097,24 @@ def build_recap_script_plan(
         if int(total_parts or 1) > 1 or str(prev_part_summary or "").strip()
         else {}
     )
-    plan_path, plan = planner.build(
-        source=source,
-        job_dir=target_job_dir,
-        source_title=_clean_planner_source_title(source_title, source.stem),
-        reuse=True,
-        **_plan_part_kw,
-    )
+    try:
+        plan_path, plan = planner.build(
+            source=source,
+            job_dir=target_job_dir,
+            source_title=_clean_planner_source_title(source_title, source.stem),
+            reuse=True,
+            **_plan_part_kw,
+        )
+    except GeminiKeyPoolExhaustedError as pool_exc:
+        if _get_planner_quota_park_enabled() and bool(getattr(pool_exc, "quota_recoverable", True)):
+            raise RecapParkRequested(
+                str(pool_exc),
+                completed_units=int(getattr(pool_exc, "completed_units", 0) or 0),
+                total_units=max(1, int(getattr(pool_exc, "total_units", 0) or 1)),
+                reason_tag="planner_quota",
+                source_path=str(source),
+            ) from pool_exc
+        raise
     return {
         "plan_path": str(plan_path),
         "job_dir": str(target_job_dir),

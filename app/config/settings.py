@@ -362,6 +362,16 @@ class Settings(BaseSettings):
     recap_critical_timeout_key_retries: int = Field(default=1, alias="RECAP_CRITICAL_TIMEOUT_KEY_RETRIES")
     recap_context_allow_groq_fallback: bool = Field(default=True, alias="RECAP_CONTEXT_ALLOW_GROQ_FALLBACK")
 
+    # Recap Planner Translation-Stage Resilience (2026-12-07; gated for long sources & >12-key pools)
+    recap_long_unit_threshold: int = Field(default=180, alias="RECAP_LONG_UNIT_THRESHOLD")
+    recap_long_batch_max_items: int = Field(default=36, alias="RECAP_LONG_BATCH_MAX_ITEMS")
+    recap_long_translate_workers: int = Field(default=3, alias="RECAP_LONG_TRANSLATE_WORKERS")
+    recap_long_translate_timeout_seconds: int = Field(default=35, alias="RECAP_LONG_TRANSLATE_TIMEOUT_SECONDS")
+    recap_planner_commit_wave_size: int = Field(default=6, alias="RECAP_PLANNER_COMMIT_WAVE_SIZE")
+    recap_gemini_max_key_probes_per_model: int = Field(default=8, alias="RECAP_GEMINI_MAX_KEY_PROBES_PER_MODEL")
+    recap_gemini_rpm_wait_max_seconds: int = Field(default=70, alias="RECAP_GEMINI_RPM_WAIT_MAX_SECONDS")
+    recap_planner_quota_park_enabled: bool = Field(default=True, alias="RECAP_PLANNER_QUOTA_PARK_ENABLED")
+
     # Gemini TTS Dynamic Model Chain (GA models only; Nov 17 retired previews removed)
     gemini_tts_primary_model: str = Field(default="gemini-3.8-flash-tts", alias="GEMINI_TTS_PRIMARY_MODEL")
     gemini_tts_fallback_1: str = Field(default="", alias="GEMINI_TTS_FALLBACK_1")

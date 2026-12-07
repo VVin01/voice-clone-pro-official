@@ -535,6 +535,8 @@
     "dp_choice_cancel_answer_free": "Job cancelled (0 free minutes deducted)",
     "dp_park_expired_error_free": "The voice servers stayed busy for over 2 hours, so this job was stopped. Zero free minutes were deducted. Please try again shortly.",
     "dp_parked_label": "Waiting for your voice choice",
+    "dp_parked_label_planner": "Waiting for AI translation capacity",
+    "dp_prompt_recap_planner_quota": "⏸️ AI translation servers are temporarily at capacity, so your recap is paused at unit {done}/{total}. Zero Credits or Voice minutes have been charged. It will resume automatically from your saved progress as soon as capacity recovers.",
     "live_job_status_waiting_choice": "⏸️ Waiting for your voice choice in Bot",
     "live_job_status_waiting_capacity": "⏳ Queued to auto-resume as soon as capacity opens",
     "clone_toast_send_in_progress": "⏳ File is already being sent... please wait.",

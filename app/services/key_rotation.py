@@ -50,7 +50,8 @@ import re
 import threading
 import time
 import traceback
-from datetime import datetime
+from collections import deque
+from datetime import datetime, timedelta
 from typing import Callable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
@@ -58,12 +59,82 @@ logger = logging.getLogger(__name__)
 
 # Same 30 minutes the VoxCPM token pool uses for quota-class failures.
 DEFAULT_COOLDOWN_SECONDS = 1800.0
-# Part 2 (§2C Item 1): per-(model, key) cooldowns use short initial backoff
-# (25-65 s for RPM / transient 429s) instead of immediately cooling the key
-# across ALL models for 30 minutes.
+# Part 2 (§2C Item 1) + Translation Resilience (2026-12-07): per-(model, key)
+# RPM cooldowns escalate 25 s (+0–5 s jitter) -> 65 s -> 300 s -> 1800 s by strike.
 MODEL_INITIAL_COOLDOWN_MIN = 25.0
-MODEL_INITIAL_COOLDOWN_MAX = 65.0
-MODEL_COOLDOWN_BACKOFF_STEPS = (120.0, 300.0, 900.0, DEFAULT_COOLDOWN_SECONDS)
+MODEL_INITIAL_COOLDOWN_MAX = 30.0
+MODEL_COOLDOWN_BACKOFF_STEPS = (65.0, 300.0, DEFAULT_COOLDOWN_SECONDS)
+
+# Per-project RPM caps with 20% headroom under observed free-tier limits
+# (full models = 5 RPM observed -> 4 RPM cap; lite = 15 RPM -> 12 RPM cap).
+MODEL_RPM_CAPS: dict[str, int] = {
+    "gemini-3.6-flash": 4,
+    "gemini-3.5-flash": 4,
+    "gemini-3.8-flash": 4,
+    "gemini-3.5-flash-lite": 12,
+    "gemini-flash-lite-latest": 12,
+}
+DEFAULT_MODEL_RPM_CAP = 4
+RPM_WINDOW_SECONDS = 60.0
+
+_RETRY_DELAY_RE = re.compile(
+    r"""(?i)(?:retry[-_ ]?delay["']?\s*[:={]\s*["']?(?:seconds\s*:\s*)?|retry[-_ ]?(?:in|after)\s+)(\d+(?:\.\d+)?)\s*s?\b"""
+)
+
+
+def rpm_cap_for_model(model: str) -> int:
+    """Proactive per-(model, key) RPM cap (defaults to 4 RPM for unlisted models)."""
+    return int(MODEL_RPM_CAPS.get(str(model or "").strip(), DEFAULT_MODEL_RPM_CAP))
+
+
+def extract_retry_delay_seconds(error: BaseException | str | None) -> float | None:
+    """Parse Google's ``retryDelay`` / ``retry in Xs`` hint from an error message."""
+    if error is None:
+        return None
+    text = str(error)
+    if not text:
+        return None
+    m = _RETRY_DELAY_RE.search(text)
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+        if val > 0.0:
+            return val
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def classify_gemini_failure(error: BaseException | str | None) -> str:
+    """Classify a Gemini rejection as ``auth``, ``rpd``, or ``rpm``.
+
+    * ``auth`` — 401/403, invalid API key, permission denied, or monthly spending cap.
+    * ``rpd`` — daily quota exhaustion (``PerDay`` / ``RequestsPerDay`` / daily limit).
+    * ``rpm`` — per-minute / transient 429 rate limit.
+    """
+    text = str(error or "").lower()
+    if (
+        "monthly spending cap" in text
+        or "project-spend-caps" in text
+        or "api_key_invalid" in text
+        or "api key not valid" in text
+        or "unauthenticated" in text
+        or "permission_denied" in text
+        or "permission denied" in text
+        or bool(re.search(r"\b(?:401|403)\b", text))
+    ):
+        return "auth"
+    if (
+        "perday" in text
+        or "requestsperday" in text
+        or "per_day" in text
+        or "requests per day" in text
+        or "daily limit" in text
+        or "daily quota" in text
+    ):
+        return "rpd"
+    return "rpm"
 
 # Batch DN: per-model DAILY request caps (requests per day per key /
 # project), measured firsthand from the AI Studio rate-limit table
@@ -555,6 +626,12 @@ class KeyHealth:
         self._cooldowns: dict[str, float] = {}  # kid or "model:kid" -> expiry
         self._strikes: dict[str, int] = {}  # kid or "model:kid" -> strike count
         self._cursor = 0
+        # Translation Resilience (2026-12-07): strictly in-memory RPM sliding window
+        # & classified death markers — NEVER persisted to bot_settings.
+        self._rpm_timestamps: dict[str, deque[float]] = {}
+        self._last_dispatch: dict[str, float] = {}
+        self._auth_dead: dict[str, float] = {}
+        self._rpd_dead: dict[str, float] = {}
         # Batch DN usage ledger: model -> key_id -> [pacific_day, count]
         # of SUCCESSFUL calls. Digests only, like the cooldowns.
         self._usage: dict[str, dict[str, list]] = {}
@@ -751,6 +828,36 @@ class KeyHealth:
             for k, until in self._cooldowns.items()
         )
 
+    def _seconds_until_pacific_midnight_locked(self, now: float) -> float:
+        """Seconds until the next Pacific midnight (minimum 1800 s). Caller holds `_lock`."""
+        dt_pac = datetime.fromtimestamp(now, tz=_PACIFIC_TZ)
+        next_mid = (dt_pac + timedelta(days=1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return max(DEFAULT_COOLDOWN_SECONDS, float((next_mid - dt_pac).total_seconds()))
+
+    def _cooldown_expiry_locked(self, kid: str, model: str, now: float) -> float:
+        """Return latest active cooldown expiry for `(model, kid)` (0.0 if not cooling)."""
+        exp = self._cooldowns.get(kid, 0.0)
+        if model:
+            exp = max(exp, self._cooldowns.get(f"{model}:{kid}", 0.0))
+        else:
+            suffix = f":{kid}"
+            for k, until in self._cooldowns.items():
+                if k.endswith(suffix) and until > exp:
+                    exp = until
+        return exp if exp > now else 0.0
+
+    def _is_rpd_exhausted_locked(self, kid: str, model: str, now: float) -> bool:
+        if not model:
+            return False
+        scope = f"{model}:{kid}"
+        if self._rpd_dead.get(scope, 0.0) > now:
+            return True
+        if model in MODEL_DAILY_CAPS and self._usage_count_today(kid, model) >= MODEL_DAILY_CAPS[model]:
+            return True
+        return False
+
     def in_cooldown(self, key: str, model: str = "") -> bool:
         self._maybe_load()
         kid = key_id(key)
@@ -758,32 +865,190 @@ class KeyHealth:
         with self._lock:
             return self._is_cooling_locked(kid, model_norm, self._clock())
 
-    def mark_failure(
-        self,
-        key: str,
-        cooldown_seconds: float | None = None,
-        *,
-        model: str = "",
-    ) -> None:
-        """Sideline `key` (per `(model, key)` when `model` is given, else key-wide).
+    def cooldown_remaining(self, key: str, model: str = "") -> float:
+        """Seconds left in active cooldown for `(model, key)` (0.0 when ready)."""
+        self._maybe_load()
+        kid = key_id(key)
+        model_norm = str(model or "").strip()
+        with self._lock:
+            now = self._clock()
+            exp = self._cooldown_expiry_locked(kid, model_norm, now)
+            return max(0.0, exp - now) if exp > now else 0.0
 
-        Part 2 (§2C Item 1): when `model` is supplied and no explicit
-        `cooldown_seconds` is forced, strike 1 cools 25–65 s (short RPM/429
-        window) with exponential backoff on subsequent consecutive strikes
-        for that `(model, key)` instead of locking the key across all
-        models for 30 minutes.
+    def is_auth_dead(self, key: str) -> bool:
+        self._maybe_load()
+        kid = key_id(key)
+        with self._lock:
+            return self._auth_dead.get(kid, 0.0) > self._clock()
+
+    def is_rpd_dead(self, key: str, model: str) -> bool:
+        self._maybe_load()
+        kid = key_id(key)
+        model_norm = str(model or "").strip()
+        with self._lock:
+            return self._is_rpd_exhausted_locked(kid, model_norm, self._clock())
+
+    def is_rpd_or_auth_dead(self, key: str, model: str = "") -> bool:
+        self._maybe_load()
+        kid = key_id(key)
+        model_norm = str(model or "").strip()
+        with self._lock:
+            now = self._clock()
+            if self._auth_dead.get(kid, 0.0) > now:
+                return True
+            if model_norm and self._is_rpd_exhausted_locked(kid, model_norm, now):
+                return True
+            return False
+
+    def record_dispatch(self, model: str, key: str) -> None:
+        """Record an outgoing request timestamp for the 60 s in-memory RPM window."""
+        model_norm = str(model or "").strip()
+        if not model_norm or not key:
+            return
+        kid = key_id(key)
+        scope = f"{model_norm}:{kid}"
+        with self._lock:
+            now = self._clock()
+            dq = self._rpm_timestamps.setdefault(scope, deque())
+            cutoff = now - RPM_WINDOW_SECONDS
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            dq.append(now)
+            self._last_dispatch[scope] = now
+
+    def last_dispatch_time(self, model: str, key: str) -> float:
+        """Last recorded dispatch epoch for `(model, key)` (0.0 if never dispatched)."""
+        model_norm = str(model or "").strip()
+        if not model_norm or not key:
+            return 0.0
+        scope = f"{model_norm}:{key_id(key)}"
+        with self._lock:
+            return float(self._last_dispatch.get(scope, 0.0))
+
+    def acquire_or_wait_seconds(self, model: str, key: str) -> float:
+        """Return 0.0 if `(model, key)` can dispatch now, else seconds until ready.
+
+        Checks key-wide/model cooldowns, daily RPD cap, and the 60 s in-memory
+        sliding-window RPM cap (`MODEL_RPM_CAPS`). Never persists to DB.
         """
         self._maybe_load()
         kid = key_id(key)
         model_norm = str(model or "").strip()
         scope = f"{model_norm}:{kid}" if model_norm else kid
         with self._lock:
-            strike = self._strikes.get(scope, 0) + 1
-            self._strikes[scope] = strike
+            now = self._clock()
+            exp = self._cooldown_expiry_locked(kid, model_norm, now)
+            if exp > now:
+                return max(0.0, exp - now)
+            if model_norm and self._is_rpd_exhausted_locked(kid, model_norm, now):
+                return self._seconds_until_pacific_midnight_locked(now)
+            if not model_norm:
+                return 0.0
+            dq = self._rpm_timestamps.get(scope)
+            if dq:
+                cutoff = now - RPM_WINDOW_SECONDS
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+                cap = rpm_cap_for_model(model_norm)
+                if len(dq) >= cap:
+                    return max(0.0, (dq[0] + RPM_WINDOW_SECONDS) - now)
+            return 0.0
+
+    def has_ready_capacity(
+        self,
+        models: Sequence[str],
+        keys: Sequence[str] | None = None,
+    ) -> bool:
+        """True when at least one `(model, key)` pair is non-cooling and below daily RPD."""
+        self._maybe_load()
+        model_list = [str(m or "").strip() for m in (models or ()) if str(m or "").strip()]
+        if not model_list:
+            return False
+        key_list = (
+            [str(k) for k in keys if str(k)]
+            if keys is not None
+            else [k for _lbl, k in collect_gemini_key_pool()]
+        )
+        if not key_list:
+            return False
+        with self._lock:
+            now = self._clock()
+            for model_norm in model_list:
+                for key in key_list:
+                    kid = key_id(key)
+                    if self._auth_dead.get(kid, 0.0) > now:
+                        continue
+                    if self._is_cooling_locked(kid, model_norm, now):
+                        continue
+                    if self._is_rpd_exhausted_locked(kid, model_norm, now):
+                        continue
+                    return True
+        return False
+
+    def mark_failure(
+        self,
+        key: str,
+        cooldown_seconds: float | None = None,
+        *,
+        model: str = "",
+        error: BaseException | str | None = None,
+        failure_kind: str | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> float:
+        """Sideline `key` with classified auth / RPD / RPM cooldowns and return TTL.
+
+        * Explicit ``cooldown_seconds`` always wins.
+        * ``auth`` (401/403, invalid key, spending cap) -> key-wide 1800 s cooldown.
+        * ``rpd`` (PerDay / RequestsPerDay, or daily usage >= MODEL_DAILY_CAPS[model])
+          -> `(model, key)` cooldown until next Pacific midnight (min 1800 s).
+        * ``rpm`` -> honors Google's ``retryDelay`` when present; else escalates
+          25 s (+0–5 s jitter) -> 65 s -> 300 s -> 1800 s by strike count.
+        """
+        self._maybe_load()
+        kid = key_id(key)
+        model_norm = str(model or "").strip()
+        kind = (
+            str(failure_kind).strip().lower()
+            if failure_kind
+            else (classify_gemini_failure(error) if error is not None else None)
+        )
+        with self._lock:
+            now = self._clock()
             if cooldown_seconds is not None:
+                scope = f"{model_norm}:{kid}" if model_norm else kid
+                strike = self._strikes.get(scope, 0) + 1
+                self._strikes[scope] = strike
                 ttl = max(0.0, float(cooldown_seconds))
+            elif kind == "auth":
+                scope = kid
+                strike = self._strikes.get(scope, 0) + 1
+                self._strikes[scope] = strike
+                ttl = DEFAULT_COOLDOWN_SECONDS
+                self._auth_dead[kid] = now + ttl
+            elif model_norm and (
+                kind == "rpd"
+                or (
+                    model_norm in MODEL_DAILY_CAPS
+                    and self._usage_count_today(kid, model_norm) >= MODEL_DAILY_CAPS[model_norm]
+                )
+            ):
+                scope = f"{model_norm}:{kid}"
+                strike = self._strikes.get(scope, 0) + 1
+                self._strikes[scope] = strike
+                ttl = self._seconds_until_pacific_midnight_locked(now)
+                self._rpd_dead[scope] = now + ttl
             elif model_norm:
-                if strike <= 1:
+                scope = f"{model_norm}:{kid}"
+                strike = self._strikes.get(scope, 0) + 1
+                self._strikes[scope] = strike
+                retry_s = (
+                    retry_after_seconds
+                    if retry_after_seconds is not None
+                    else extract_retry_delay_seconds(error)
+                )
+                if retry_s is not None and retry_s > 0.0:
+                    ttl = min(DEFAULT_COOLDOWN_SECONDS, max(1.0, float(retry_s)))
+                elif strike <= 1:
                     ttl = random.uniform(
                         MODEL_INITIAL_COOLDOWN_MIN,
                         MODEL_INITIAL_COOLDOWN_MAX,
@@ -792,9 +1057,13 @@ class KeyHealth:
                     idx = min(strike - 2, len(MODEL_COOLDOWN_BACKOFF_STEPS) - 1)
                     ttl = MODEL_COOLDOWN_BACKOFF_STEPS[idx]
             else:
+                scope = kid
+                strike = self._strikes.get(scope, 0) + 1
+                self._strikes[scope] = strike
                 ttl = DEFAULT_COOLDOWN_SECONDS
-            self._cooldowns[scope] = self._clock() + ttl
+            self._cooldowns[scope] = now + ttl
         self._schedule_persist()
+        return ttl
 
     def mark_success(self, key: str, *, model: str = "") -> None:
         """A key that just worked is healthy again: clear its cooldown/strikes."""
@@ -802,10 +1071,12 @@ class KeyHealth:
         kid = key_id(key)
         model_norm = str(model or "").strip()
         with self._lock:
+            self._auth_dead.pop(kid, None)
             if model_norm:
                 scope = f"{model_norm}:{kid}"
                 self._cooldowns.pop(scope, None)
                 self._strikes.pop(scope, None)
+                self._rpd_dead.pop(scope, None)
             else:
                 self._cooldowns.pop(kid, None)
                 self._strikes.pop(kid, None)
@@ -814,6 +1085,8 @@ class KeyHealth:
                     self._cooldowns.pop(k, None)
                 for k in [k for k in self._strikes if k.endswith(suffix)]:
                     self._strikes.pop(k, None)
+                for k in [k for k in self._rpd_dead if k.endswith(suffix)]:
+                    self._rpd_dead.pop(k, None)
         self._schedule_persist()
 
     def record_tts_outcome(self, model: str, *, accepted: bool) -> None:
@@ -1054,6 +1327,10 @@ class KeyHealth:
             self._usage.clear()
             self._tts_stats.clear()
             self._tts_asr_stats.clear()
+            self._rpm_timestamps.clear()
+            self._last_dispatch.clear()
+            self._auth_dead.clear()
+            self._rpd_dead.clear()
             self._cursor = 0
         if timer is not None:
             timer.cancel()
@@ -1398,11 +1675,17 @@ def ask_groq_text_sync(
 __all__ = [
     "DEFAULT_COOLDOWN_SECONDS",
     "DEFAULT_MODEL_DAILY_CAP",
+    "DEFAULT_MODEL_RPM_CAP",
     "GROQ_FREE_TPM_CAP",
     "GROQ_TEXT_ENDPOINT",
     "GROQ_TEXT_MODEL",
     "GROQ_TEXT_PROVIDER",
     "MODEL_DAILY_CAPS",
+    "MODEL_RPM_CAPS",
+    "RPM_WINDOW_SECONDS",
+    "classify_gemini_failure",
+    "extract_retry_delay_seconds",
+    "rpm_cap_for_model",
     "GroqPromptTooLargeError",
     "KeyHealth",
     "ask_groq_text_sync",

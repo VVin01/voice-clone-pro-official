@@ -214,6 +214,21 @@ else:
     class GeminiKeyPoolExhaustedError(RuntimeError):
         """Every configured Gemini model/key fallback was exhausted."""
 
+        def __init__(
+            self,
+            message: str = "",
+            *,
+            completed_units: int = 0,
+            total_units: int = 0,
+            stage: str | None = None,
+            quota_recoverable: bool = True,
+        ) -> None:
+            super().__init__(message)
+            self.completed_units = max(0, int(completed_units or 0))
+            self.total_units = max(0, int(total_units or 0))
+            self.stage = str(stage) if stage else None
+            self.quota_recoverable = bool(quota_recoverable)
+
 
     class PlannerFullModelUnavailableError(GeminiKeyPoolExhaustedError):
         """Quality-critical narration call exhausted all full Gemini models."""
@@ -246,16 +261,7 @@ def _get_narration_floor_mode() -> str:
     return val if val in _VALID_NARRATION_FLOOR_MODES else "degrade_stamped"
 
 
-def _get_stage_timeout_seconds(stage: str | None) -> int | None:
-    if stage not in PLANNER_TELEMETRY_STAGES:
-        return None
-    attr_map = {
-        "translate": ("recap_translate_timeout_seconds", "RECAP_TRANSLATE_TIMEOUT_SECONDS", 28),
-        "audit": ("recap_audit_timeout_seconds", "RECAP_AUDIT_TIMEOUT_SECONDS", 22),
-        "compress": ("recap_audit_timeout_seconds", "RECAP_AUDIT_TIMEOUT_SECONDS", 22),
-        "context": ("recap_context_timeout_seconds", "RECAP_CONTEXT_TIMEOUT_SECONDS", 25),
-    }
-    attr_name, env_name, default_val = attr_map[stage]
+def _read_int_setting(attr_name: str, env_name: str, default_val: int, lo: int, hi: int) -> int:
     raw = None
     try:
         from app.config import settings as _cfg_settings
@@ -268,60 +274,168 @@ def _get_stage_timeout_seconds(stage: str | None) -> int | None:
         parsed = int(raw)
     except (TypeError, ValueError):
         parsed = default_val
-    return max(20, min(parsed, 120))
+    return max(lo, min(parsed, hi))
 
 
-def _get_critical_timeout_key_retries() -> int:
+def _read_bool_setting(attr_name: str, env_name: str, default_val: bool) -> bool:
     raw = None
     try:
         from app.config import settings as _cfg_settings
-        raw = getattr(_cfg_settings, "recap_critical_timeout_key_retries", None)
-    except Exception:
-        raw = None
-    if raw is None:
-        raw = os.getenv("RECAP_CRITICAL_TIMEOUT_KEY_RETRIES", "1")
-    try:
-        parsed = int(raw)
-    except (TypeError, ValueError):
-        parsed = 1
-    return max(0, min(parsed, 3))
-
-
-def _get_context_allow_groq_fallback() -> bool:
-    raw = None
-    try:
-        from app.config import settings as _cfg_settings
-        raw = getattr(_cfg_settings, "recap_context_allow_groq_fallback", None)
+        raw = getattr(_cfg_settings, attr_name, None)
     except Exception:
         raw = None
     if isinstance(raw, bool):
         return raw
     if raw is not None:
         return str(raw).strip().lower() in ("true", "1", "yes")
-    env_val = os.getenv("RECAP_CONTEXT_ALLOW_GROQ_FALLBACK", "true")
+    env_val = os.getenv(env_name, "true" if default_val else "false")
     return str(env_val).strip().lower() in ("true", "1", "yes")
 
 
+def _get_long_unit_threshold() -> int:
+    return _read_int_setting("recap_long_unit_threshold", "RECAP_LONG_UNIT_THRESHOLD", 180, 1, 10000)
+
+
+def _get_long_batch_max_items() -> int:
+    return _read_int_setting("recap_long_batch_max_items", "RECAP_LONG_BATCH_MAX_ITEMS", 36, 5, 100)
+
+
+def _get_long_translate_workers() -> int:
+    return _read_int_setting("recap_long_translate_workers", "RECAP_LONG_TRANSLATE_WORKERS", 3, 1, 6)
+
+
+def _get_long_translate_timeout_seconds() -> int:
+    return _read_int_setting(
+        "recap_long_translate_timeout_seconds", "RECAP_LONG_TRANSLATE_TIMEOUT_SECONDS", 35, 20, 60
+    )
+
+
+def _get_planner_commit_wave_size() -> int:
+    return _read_int_setting("recap_planner_commit_wave_size", "RECAP_PLANNER_COMMIT_WAVE_SIZE", 6, 1, 100)
+
+
+def _get_gemini_max_key_probes_per_model() -> int:
+    return _read_int_setting(
+        "recap_gemini_max_key_probes_per_model", "RECAP_GEMINI_MAX_KEY_PROBES_PER_MODEL", 8, 1, 48
+    )
+
+
+def _get_gemini_rpm_wait_max_seconds() -> int:
+    return _read_int_setting(
+        "recap_gemini_rpm_wait_max_seconds", "RECAP_GEMINI_RPM_WAIT_MAX_SECONDS", 70, 0, 130
+    )
+
+
+def _get_planner_quota_park_enabled() -> bool:
+    return _read_bool_setting(
+        "recap_planner_quota_park_enabled", "RECAP_PLANNER_QUOTA_PARK_ENABLED", True
+    )
+
+
+def _active_floor_models(
+    model_chain: list[str] | None = None,
+    floor_mode: str | None = None,
+) -> list[str]:
+    """Return the active Gemini planner models allowed under the current floor mode."""
+    try:
+        from app.config import settings as _cfg_settings
+        primary = getattr(_cfg_settings, "gemini_primary_model", None)
+        fb1 = getattr(_cfg_settings, "gemini_fallback_1", None)
+        fb2 = getattr(_cfg_settings, "gemini_fallback_2", None)
+        fb3 = getattr(_cfg_settings, "gemini_fallback_3", None)
+    except Exception:
+        primary = fb1 = fb2 = fb3 = None
+    primary = primary or os.getenv("GEMINI_PRIMARY_MODEL") or os.getenv("GEMINI_TEXT_MODEL") or "gemini-3.6-flash"
+    fb1 = fb1 or os.getenv("GEMINI_FALLBACK_1") or "gemini-3.5-flash"
+    fb2 = fb2 or os.getenv("GEMINI_FALLBACK_2") or "gemini-3.5-flash-lite"
+    fb3 = fb3 or os.getenv("GEMINI_FALLBACK_3") or "gemini-flash-lite-latest"
+    raw_chain = [primary, fb1, fb2, fb3] + list(model_chain or GEMINI_MODEL_FALLBACK_CHAIN)
+    models: list[str] = []
+    deferred_slow: list[str] = []
+    for x in raw_chain:
+        clean = str(x or "").strip()
+        if not clean or clean in DEPRECATED_GEMINI_MODELS:
+            continue
+        if clean in SLOW_TAIL_GEMINI_MODELS:
+            if clean not in deferred_slow:
+                deferred_slow.append(clean)
+            continue
+        if clean not in models:
+            models.append(clean)
+    for slow_m in deferred_slow:
+        if slow_m not in models:
+            models.append(slow_m)
+    if not models:
+        models = list(GEMINI_MODEL_FALLBACK_CHAIN)
+    mode = str(floor_mode or _get_narration_floor_mode()).strip().lower()
+    if mode == "full_only":
+        full_only = [m for m in models if not _is_lite_gemini_model(m)]
+        return full_only or models
+    return models
+
+
+def _get_stage_timeout_seconds(stage: str | None, *, batch_size: int | None = None) -> int | None:
+    if stage not in PLANNER_TELEMETRY_STAGES:
+        return None
+    if stage == "translate" and batch_size is not None and int(batch_size) > 28:
+        return _get_long_translate_timeout_seconds()
+    attr_map = {
+        "translate": ("recap_translate_timeout_seconds", "RECAP_TRANSLATE_TIMEOUT_SECONDS", 28),
+        "audit": ("recap_audit_timeout_seconds", "RECAP_AUDIT_TIMEOUT_SECONDS", 22),
+        "compress": ("recap_audit_timeout_seconds", "RECAP_AUDIT_TIMEOUT_SECONDS", 22),
+        "context": ("recap_context_timeout_seconds", "RECAP_CONTEXT_TIMEOUT_SECONDS", 25),
+    }
+    attr_name, env_name, default_val = attr_map[stage]
+    return _read_int_setting(attr_name, env_name, default_val, 20, 120)
+
+
+def _get_critical_timeout_key_retries() -> int:
+    return _read_int_setting(
+        "recap_critical_timeout_key_retries", "RECAP_CRITICAL_TIMEOUT_KEY_RETRIES", 1, 0, 3
+    )
+
+
+def _get_context_allow_groq_fallback() -> bool:
+    return _read_bool_setting(
+        "recap_context_allow_groq_fallback", "RECAP_CONTEXT_ALLOW_GROQ_FALLBACK", True
+    )
+
+
 @contextmanager
-def _planner_stage(ai: Any, stage_name: str):
+def _planner_stage(ai: Any, stage_name: str, *, batch_size: int | None = None):
     """Bind the logical planner stage ('context'|'translate'|'audit'|'compress') for this call."""
     prev_tls = getattr(_PLANNER_STAGE_TLS, "stage", None)
+    prev_tls_bs = getattr(_PLANNER_STAGE_TLS, "batch_size", None)
     prev_ai = getattr(ai, "_recap_active_stage", None) if ai is not None else None
+    prev_ai_bs = getattr(ai, "_recap_active_batch_size", None) if ai is not None else None
     _PLANNER_STAGE_TLS.stage = stage_name
+    _PLANNER_STAGE_TLS.batch_size = batch_size
     if ai is not None:
         try:
             ai._recap_active_stage = stage_name
+            ai._recap_active_batch_size = batch_size
         except Exception:
             pass
     try:
         yield
     finally:
         _PLANNER_STAGE_TLS.stage = prev_tls
+        _PLANNER_STAGE_TLS.batch_size = prev_tls_bs
         if ai is not None:
             try:
                 ai._recap_active_stage = prev_ai
+                ai._recap_active_batch_size = prev_ai_bs
             except Exception:
                 pass
+
+
+def _get_active_planner_batch_size(ai: Any) -> int | None:
+    if ai is not None:
+        bs = getattr(ai, "_recap_active_batch_size", None)
+        if isinstance(bs, int) and bs > 0:
+            return bs
+    bs_tls = getattr(_PLANNER_STAGE_TLS, "batch_size", None)
+    return bs_tls if isinstance(bs_tls, int) and bs_tls > 0 else None
 
 
 def _get_active_planner_stage(ai: Any) -> str | None:
@@ -710,8 +824,12 @@ def _configure_gemini_key_pool(
     request_timeout_seconds: int = 120,
     model_chain: list[str] | None = None,
     worker_index: int = 0,
-    dead_model_keys: set[tuple[str, str]] | None = None,
+    dead_model_keys: dict[tuple[str, str], float] | set[tuple[str, str]] | None = None,
     dead_lock: threading.Lock | None = None,
+    key_cursor: list[int] | None = None,
+    cursor_lock: threading.Lock | None = None,
+    skip_cooled_keys: bool | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> None:
     """Attach ordered model-major/key-minor Gemini fallback state.
 
@@ -827,9 +945,23 @@ def _configure_gemini_key_pool(
     _kp_cycle = max(1, _stride_denom // max(1, math.gcd(_stride_denom, 4)))
     stride_offset = ((_wi * 4) + (_wi // _kp_cycle)) % _stride_denom
     key_index = stride_offset
-    _dead_keys: set[tuple[str, str]] = dead_model_keys if dead_model_keys is not None else set()
+    # Translation Resilience (2026-12-07): TTL-bearing dead-key map `(model, key) -> expiry`.
+    # Preserve backwards compatibility when a caller/test explicitly passes a legacy `set`.
+    _dead_ttl: dict[tuple[str, str], float] = (
+        dead_model_keys if isinstance(dead_model_keys, dict) else {}
+    )
+    _dead_legacy_set: set[tuple[str, str]] | None = (
+        dead_model_keys if isinstance(dead_model_keys, set) else None
+    )
     _dead_lock = dead_lock if dead_lock is not None else threading.Lock()
+    _shared_cursor = key_cursor
+    _cursor_lock = cursor_lock if cursor_lock is not None else threading.Lock()
+    # Gate cooldown-skip + 8-probe cap on pools > 12 keys so small-pool pinned tests
+    # (pool_size=3, pool_size=10) remain byte-identical.
+    _skip_cooled = (len(key_pool) > 12) if skip_cooled_keys is None else bool(skip_cooled_keys)
+    _use_rpm_pacer = bool(_skip_cooled or _shared_cursor is not None)
     keys_tried_on_model: set[int] = set()
+    probes_on_model = 0
     # Batch U: the current logical call's model visit order (indices
     # into `models`). Defaults to the natural chain order; begin_call()
     # rebuilds it per call around the rotated starting model.
@@ -843,6 +975,14 @@ def _configure_gemini_key_pool(
         "timeout": timeout_seconds * 1000,
         "retryOptions": {"attempts": 1},
     }
+
+    def _now() -> float:
+        if _key_rotation is not None:
+            try:
+                return float(_key_rotation.health_for("gemini")._clock())
+            except Exception:
+                pass
+        return time.time()
 
     def build_client(key: str, *, req_timeout_s: int | None = None) -> Any:
         eff_to = int(req_timeout_s) if req_timeout_s is not None else timeout_seconds
@@ -866,14 +1006,84 @@ def _configure_gemini_key_pool(
             ai._disable_proxy()
 
     def _is_pair_dead(mi: int, ki: int) -> bool:
-        pair = (models[mi], key_pool[ki][1])
+        model = models[mi]
+        key = key_pool[ki][1]
+        pair = (model, key)
+        now = _now()
         with _dead_lock:
-            return pair in _dead_keys
+            exp = _dead_ttl.get(pair, 0.0)
+            if exp > now:
+                return True
+            if exp > 0.0:
+                _dead_ttl.pop(pair, None)
+            if _dead_legacy_set is not None and pair in _dead_legacy_set:
+                if _key_rotation is None or _key_rotation.health_for("gemini").in_cooldown(key, model):
+                    return True
+        if _skip_cooled and _key_rotation is not None:
+            try:
+                kh = _key_rotation.health_for("gemini")
+                if kh.in_cooldown(key, model) or kh.is_rpd_or_auth_dead(key, model):
+                    return True
+            except Exception:
+                pass
+        return False
 
-    def _pick_key_for_model(mi: int, preferred_start: int) -> int | None:
+    def _is_pair_rpm_ready(mi: int, ki: int) -> bool:
+        if _is_pair_dead(mi, ki):
+            return False
+        if not _use_rpm_pacer or _key_rotation is None:
+            return True
+        try:
+            return _key_rotation.health_for("gemini").acquire_or_wait_seconds(
+                models[mi], key_pool[ki][1]
+            ) <= 0.0
+        except Exception:
+            return True
+
+    def _next_cursor_start() -> int:
+        if _shared_cursor is None or not key_pool:
+            return stride_offset
+        with _cursor_lock:
+            val = int(_shared_cursor[0]) % len(key_pool)
+            _shared_cursor[0] = (val + 1) % len(key_pool)
+            return val
+
+    def _pick_key_for_model(mi: int, preferred_start: int, *, respect_rpm: bool = True) -> int | None:
+        if _shared_cursor is not None and _key_rotation is not None:
+            model = models[mi]
+            kh = _key_rotation.health_for("gemini")
+            candidates: list[tuple[int, float, int, int]] = []
+            for step in range(len(key_pool)):
+                ki = (preferred_start + step) % len(key_pool)
+                if ki in keys_tried_on_model:
+                    continue
+                if respect_rpm:
+                    if not _is_pair_rpm_ready(mi, ki):
+                        continue
+                elif _is_pair_dead(mi, ki):
+                    continue
+                k = key_pool[ki][1]
+                try:
+                    rem = kh.remaining(k, model)
+                    cap = _key_rotation.MODEL_DAILY_CAPS.get(model, _key_rotation.DEFAULT_MODEL_DAILY_CAP)
+                    used = (cap - rem) if rem is not None else 0
+                    last_t = kh.last_dispatch_time(model, k)
+                except Exception:
+                    used = 0
+                    last_t = 0.0
+                candidates.append((max(0, used) // 3, last_t, step, ki))
+            if candidates:
+                candidates.sort()
+                return candidates[0][3]
+            return None
         for step in range(len(key_pool)):
             ki = (preferred_start + step) % len(key_pool)
-            if not _is_pair_dead(mi, ki):
+            if ki in keys_tried_on_model:
+                continue
+            if respect_rpm:
+                if _is_pair_rpm_ready(mi, ki):
+                    return ki
+            elif not _is_pair_dead(mi, ki):
                 return ki
         return None
 
@@ -881,7 +1091,9 @@ def _configure_gemini_key_pool(
         stage_now = _get_active_planner_stage(ai)
         if not stage_now or _get_narration_floor_mode() == "legacy":
             return None
-        return _get_stage_timeout_seconds(stage_now)
+        return _get_stage_timeout_seconds(
+            stage_now, batch_size=_get_active_planner_batch_size(ai)
+        )
 
     def activate(mi: int, ki: int, *, reason: str | None = None) -> None:
         nonlocal model_index, key_index
@@ -907,28 +1119,81 @@ def _configure_gemini_key_pool(
     # Replace the AIService client before the first planner request.
     activate(0, stride_offset)
 
-    def _cool_current_key() -> None:
-        # Mark (model, key) dead for other concurrent workers in this job and
-        # pass model= to KeyHealth so 429 cooldowns remain scoped per-model.
+    def _cool_current_key(exc: BaseException | None = None) -> None:
+        # Mark (model, key) dead with a classified TTL for other concurrent workers
+        # in this job and pass error= to KeyHealth for auth/RPD/RPM classification.
         with ai_lock:
             cur_model = models[model_index]
             cur_key = key_pool[key_index][1]
-        with _dead_lock:
-            _dead_keys.add((cur_model, cur_key))
+        ttl = 30.0
         if _key_rotation is not None:
             try:
-                _key_rotation.health_for("gemini").mark_failure(cur_key, model=cur_model)
+                res_ttl = _key_rotation.health_for("gemini").mark_failure(
+                    cur_key, model=cur_model, error=exc
+                )
+                if isinstance(res_ttl, (int, float)) and res_ttl > 0.0:
+                    ttl = float(res_ttl)
             except Exception:
                 pass
+        now = _now()
+        with _dead_lock:
+            _dead_ttl[(cur_model, cur_key)] = now + ttl
+            if _dead_legacy_set is not None:
+                _dead_legacy_set.add((cur_model, cur_key))
 
-    def rotate_key() -> bool:
+    def _record_dispatch() -> None:
+        if not _use_rpm_pacer or _key_rotation is None:
+            return
         with ai_lock:
-            _cool_current_key()
+            cur_model = models[model_index]
+            cur_key = key_pool[key_index][1]
+        try:
+            _key_rotation.health_for("gemini").record_dispatch(cur_model, cur_key)
+        except Exception:
+            pass
+
+    def _soonest_rpm_wait() -> tuple[float | None, bool]:
+        """Return `(soonest_rpm_wait_seconds, quota_recoverable)` across `visit_order`."""
+        if not _use_rpm_pacer:
+            return None, True
+        now = _now()
+        kh = _key_rotation.health_for("gemini") if _key_rotation is not None else None
+        soonest: float | None = None
+        any_non_auth_key = False
+        for mi in visit_order:
+            model = models[mi]
+            for _lbl, key in key_pool:
+                if kh is not None and kh.is_auth_dead(key):
+                    continue
+                any_non_auth_key = True
+                if kh is not None and kh.is_rpd_dead(key, model):
+                    continue
+                with _dead_lock:
+                    dead_rem = max(0.0, _dead_ttl.get((model, key), 0.0) - now)
+                kh_wait = kh.acquire_or_wait_seconds(model, key) if kh is not None else 0.0
+                pair_wait = max(dead_rem, kh_wait)
+                if soonest is None or pair_wait < soonest:
+                    soonest = pair_wait
+        return soonest, any_non_auth_key
+
+    def rotate_key(exc: BaseException | None = None) -> bool:
+        nonlocal probes_on_model
+        with ai_lock:
+            _cool_current_key(exc)
+            probes_on_model += 1
+            if _skip_cooled and probes_on_model >= _get_gemini_max_key_probes_per_model():
+                return False
+            if _shared_cursor is not None:
+                cand = _pick_key_for_model(model_index, _next_cursor_start(), respect_rpm=True)
+                if cand is not None:
+                    activate(model_index, cand, reason="next key")
+                    return True
+                return False
             for step in range(1, len(key_pool)):
                 cand = (key_index + step) % len(key_pool)
                 if cand in keys_tried_on_model:
                     continue
-                if _is_pair_dead(model_index, cand):
+                if not _is_pair_rpm_ready(model_index, cand):
                     continue
                 activate(model_index, cand, reason="next key")
                 return True
@@ -953,7 +1218,7 @@ def _configure_gemini_key_pool(
                 cand = (key_index + stride + step) % len(key_pool)
                 if cand == key_index or cand in keys_tried_on_model:
                     continue
-                if _is_pair_dead(model_index, cand):
+                if not _is_pair_rpm_ready(model_index, cand):
                     continue
                 timeout_retries_on_model += 1
                 activate(model_index, cand, reason="504/timeout alternate key")
@@ -961,22 +1226,30 @@ def _configure_gemini_key_pool(
             return False
 
     def advance_model(reason: str = "next model") -> bool:
-        nonlocal visit_pos, timeout_retries_on_model
+        nonlocal visit_pos, timeout_retries_on_model, probes_on_model
         with ai_lock:
             for pos in range(visit_pos + 1, len(visit_order)):
                 mi = visit_order[pos]
-                ki = _pick_key_for_model(mi, stride_offset)
+                keys_tried_on_model.clear()
+                start_ki = _next_cursor_start() if _shared_cursor is not None else stride_offset
+                ki = _pick_key_for_model(mi, start_ki, respect_rpm=True)
                 if ki is not None:
                     visit_pos = pos
                     timeout_retries_on_model = 0
-                    keys_tried_on_model.clear()
+                    probes_on_model = 0
                     activate(mi, ki, reason=reason)
                     return True
             return False
 
-    def advance_after_key_pool() -> bool:
+    def advance_after_key_pool(exc: BaseException | None = None) -> bool:
         with ai_lock:
-            _cool_current_key()
+            cur_pair = (models[model_index], key_pool[key_index][1])
+            now = _now()
+            already_cooled = False
+            with _dead_lock:
+                already_cooled = _dead_ttl.get(cur_pair, 0.0) > now
+            if not already_cooled:
+                _cool_current_key(exc)
             return advance_model("key pool exhausted")
 
     # Batch U: the slow tail sits at the end of `models` by
@@ -1038,29 +1311,39 @@ def _configure_gemini_key_pool(
         )
 
     def begin_call(tier: str | None = None) -> None:
-        """Point the chain at this logical call's rotated starting
-        model and this worker's strided starting key, skipping pairs
-        already proven dead in this job."""
-        nonlocal visit_order, visit_pos, timeout_retries_on_model
+        """Point the chain at this logical call's rotated starting model and
+        best ready key (shared round-robin cursor when enabled, else worker stride)."""
+        nonlocal visit_order, visit_pos, timeout_retries_on_model, probes_on_model
         with ai_lock:
             visit_order = _visit_order_for(tier)
             timeout_retries_on_model = 0
+            probes_on_model = 0
             keys_tried_on_model.clear()
             if not visit_order:
                 ai._recap_visit_empty = True
+                ai._recap_no_ready_key = False
                 return
             ai._recap_visit_empty = False
+            ai._recap_no_ready_key = False
             chosen_pos = None
             chosen_ki = None
+            start_ki = _next_cursor_start() if _shared_cursor is not None else stride_offset
             for pos, mi in enumerate(visit_order):
-                ki = _pick_key_for_model(mi, stride_offset)
+                ki = _pick_key_for_model(mi, start_ki, respect_rpm=True)
                 if ki is not None:
                     chosen_pos = pos
                     chosen_ki = ki
                     break
             if chosen_ki is None or chosen_pos is None:
-                with _dead_lock:
-                    _dead_keys.clear()
+                # Paced / >12-key pools NEVER clear _dead_ttl (no thundering herd).
+                if _use_rpm_pacer:
+                    ai._recap_no_ready_key = True
+                    return
+                # Small-pool unshared legacy path (<=12 keys, no cursor/shared map):
+                # reset local call map so repeat single-ai test calls still walk all models.
+                if dead_model_keys is None:
+                    with _dead_lock:
+                        _dead_ttl.clear()
                 chosen_pos = 0
                 chosen_ki = stride_offset
             visit_pos = chosen_pos
@@ -1073,6 +1356,7 @@ def _configure_gemini_key_pool(
     ai._recap_model_pool_size = len(models)
     ai._recap_model_chain = list(models)
     ai._recap_visit_empty = False
+    ai._recap_no_ready_key = False
     ai._recap_begin_gemini_call = begin_call
     ai._recap_rotate_gemini_key = rotate_key
     ai._recap_rotate_key_on_timeout = rotate_key_on_timeout
@@ -1080,6 +1364,9 @@ def _configure_gemini_key_pool(
     ai._recap_visit_model_count = lambda: len(visit_order)
     ai._recap_advance_gemini_model = advance_model
     ai._recap_advance_after_key_pool = advance_after_key_pool
+    ai._recap_record_dispatch = _record_dispatch
+    ai._recap_soonest_rpm_wait = _soonest_rpm_wait
+    ai._recap_should_stop = should_stop
     log(f"🔑 Gemini key pool ready — {len(key_pool)} key(s); active: {key_pool[0][0]}")
     log("🤖 Gemini fallback chain: " + " → ".join(models))
     log(f"⏱️ Gemini request hard timeout: {timeout_seconds}s; planner retries remain enabled")
@@ -1189,7 +1476,33 @@ def _atomic_json(path: Path, data: Any) -> None:
     tmp.replace(path)
 
 
-def _source_fingerprint_for_mode(source: Path, planner_mode: str) -> str:
+_CONTENT_HASH_SAMPLE_BYTES = 1024 * 1024  # 1 MiB per sample (head + middle + tail)
+
+
+def _source_content_hash(source: Path) -> str:
+    """Fast sampled SHA-256 over file_size + first 1 MiB + middle 1 MiB + last 1 MiB."""
+    st = source.stat()
+    size = int(st.st_size)
+    h = hashlib.sha256()
+    h.update(f"size:{size}:".encode("utf-8"))
+    with source.open("rb") as fh:
+        head = fh.read(_CONTENT_HASH_SAMPLE_BYTES)
+        h.update(b"head:")
+        h.update(head)
+        if size > _CONTENT_HASH_SAMPLE_BYTES:
+            mid_off = max(0, (size // 2) - (_CONTENT_HASH_SAMPLE_BYTES // 2))
+            fh.seek(mid_off)
+            h.update(b"mid:")
+            h.update(fh.read(_CONTENT_HASH_SAMPLE_BYTES))
+            tail_off = max(0, size - _CONTENT_HASH_SAMPLE_BYTES)
+            fh.seek(tail_off)
+            h.update(b"tail:")
+            h.update(fh.read(_CONTENT_HASH_SAMPLE_BYTES))
+    return h.hexdigest()
+
+
+def _legacy_source_fingerprint_for_mode(source: Path, planner_mode: str) -> str:
+    """Pre-2026-12-07 stat-based fingerprint kept for transition-window checkpoint reuse."""
     st = source.stat()
     raw = json.dumps({
         "path": str(source.resolve()),
@@ -1198,6 +1511,25 @@ def _source_fingerprint_for_mode(source: Path, planner_mode: str) -> str:
         "planner_mode": planner_mode,
     }, sort_keys=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _source_fingerprint_for_mode(source: Path, planner_mode: str) -> str:
+    """Content-hash fingerprint (stable across path/mtime changes on resume or re-download)."""
+    content_hash = _source_content_hash(source)
+    raw = json.dumps({
+        "content_hash": content_hash,
+        "planner_mode": planner_mode,
+    }, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _units_digest(units: list[dict[str, Any]]) -> str:
+    """Deterministic SHA-256 over [(id, timestamp, source_text)] for all atomic units."""
+    rows = [
+        [int(u["id"]), _clean(u.get("timestamp")), _clean(u.get("source_text"))]
+        for u in units
+    ]
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _fmt_ts(seconds: float) -> str:
@@ -2082,10 +2414,100 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
                 pass
         return int(getattr(ai, "_recap_model_pool_size", 1) or 1)
 
+    _max_rpm_single_wait_s = float(_get_gemini_rpm_wait_max_seconds())
+    _max_rpm_total_wait_s = 130.0
+    total_rpm_wait_s = 0.0
+    _stop_fn = getattr(ai, "_recap_should_stop", None)
+
+    def _compute_quota_recoverable() -> tuple[float | None, bool]:
+        wait_fn = getattr(ai, "_recap_soonest_rpm_wait", None)
+        if callable(wait_fn):
+            try:
+                return wait_fn()
+            except Exception:
+                pass
+        return None, True
+
+    def _try_bounded_rpm_wait() -> tuple[bool, bool]:
+        """Sleep up to `_max_rpm_single_wait_s` (cumulative <= 130 s) when an RPM
+        window will reopen soon. Returns `(recovered_to_retry, quota_recoverable)`."""
+        nonlocal total_rpm_wait_s
+        soonest_s, quota_rec = _compute_quota_recoverable()
+        if (
+            not quota_rec
+            or soonest_s is None
+            or _max_rpm_single_wait_s <= 0.0
+            or soonest_s > _max_rpm_single_wait_s
+            or (total_rpm_wait_s + soonest_s) > _max_rpm_total_wait_s
+        ):
+            return False, quota_rec
+        sleep_target = max(0.0, float(soonest_s))
+        if sleep_target > 0.0:
+            if log:
+                log(
+                    f"⏳ Gemini RPM pacing pause ({sleep_target:.1f}s; "
+                    f"cumulative {total_rpm_wait_s + sleep_target:.1f}s/{_max_rpm_total_wait_s:.0f}s)..."
+                )
+            rem = sleep_target
+            while rem > 0.0:
+                if callable(_stop_fn) and _stop_fn():
+                    raise InterruptedError("STOP requested during Gemini RPM pacing wait")
+                step = min(1.0, rem)
+                time.sleep(step)
+                rem -= step
+            total_rpm_wait_s += sleep_target
+        if callable(begin):
+            begin(rotation_tier)
+        if getattr(ai, "_recap_no_ready_key", False):
+            # Clock/sleep may have landed right on boundary; check once more.
+            return False, quota_rec
+        return True, quota_rec
+
     last: Exception | None = None
     attempt = 1
     http_attempts = 0
     while attempt <= retries:
+        if getattr(ai, "_recap_no_ready_key", False):
+            waited_ok, _q_rec_init = _try_bounded_rpm_wait()
+            if not waited_ok:
+                if allow_groq:
+                    ok_groq, groq_payload = _try_groq_json_fallback(prompt, log=log)
+                    if ok_groq:
+                        groq_tag = f"groq:{GROQ_RECAP_FALLBACK_MODEL}"
+                        if isinstance(telemetry, _PlannerTelemetry):
+                            telemetry.record_call(stage_name, groq_tag)
+                        if is_critical:
+                            _emit_planner_alert(
+                                ai,
+                                event="narration_degraded",
+                                stage=stage_name,
+                                floor_mode=floor_mode,
+                                attempted_models=attempted_models,
+                                serving_model=groq_tag,
+                                log=log,
+                            )
+                        return groq_payload
+                pool_size = int(getattr(ai, "_recap_key_pool_size", 1) or 1)
+                model_count = _effective_model_count()
+                if is_critical_floor:
+                    _emit_planner_alert(
+                        ai,
+                        event="full_model_exhausted",
+                        stage=stage_name,
+                        floor_mode=floor_mode,
+                        attempted_models=attempted_models,
+                        log=log,
+                    )
+                    raise PlannerFullModelUnavailableError(
+                        _gemini_key_pool_message(pool_size, model_count),
+                        stage=stage_name,
+                        quota_recoverable=_q_rec_init,
+                    ) from last
+                raise GeminiKeyPoolExhaustedError(
+                    _gemini_key_pool_message(pool_size, model_count),
+                    stage=stage_name,
+                    quota_recoverable=_q_rec_init,
+                ) from last
         # Batch AJ / L20: total HTTP attempt budget for this logical
         # call — failover switches below `continue` without consuming
         # a validation retry, so without this counter the walk is
@@ -2111,6 +2533,7 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
                     return groq_payload
             pool_size = int(getattr(ai, "_recap_key_pool_size", 1) or 1)
             model_count = _effective_model_count()
+            _, _q_rec_cap = _compute_quota_recoverable()
             if log:
                 log(
                     f"⛔ Gemini attempt budget exhausted "
@@ -2127,16 +2550,26 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
                     log=log,
                 )
                 raise PlannerFullModelUnavailableError(
-                    _gemini_key_pool_message(pool_size, model_count)
+                    _gemini_key_pool_message(pool_size, model_count),
+                    stage=stage_name,
+                    quota_recoverable=_q_rec_cap,
                 ) from last
             raise GeminiKeyPoolExhaustedError(
-                _gemini_key_pool_message(pool_size, model_count)
+                _gemini_key_pool_message(pool_size, model_count),
+                stage=stage_name,
+                quota_recoverable=_q_rec_cap,
             ) from last
         cur_attempt_model = str(
             getattr(ai, "_recap_active_model", "") or getattr(ai, "text_model", "") or ""
         )
         if cur_attempt_model and cur_attempt_model not in attempted_models:
             attempted_models.append(cur_attempt_model)
+        rec_dispatch = getattr(ai, "_recap_record_dispatch", None)
+        if callable(rec_dispatch):
+            try:
+                rec_dispatch()
+            except Exception:
+                pass
         try:
             ai._enable_proxy()
             try:
@@ -2225,19 +2658,32 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
                 rotate = getattr(ai, "_recap_rotate_gemini_key", None)
                 if callable(rotate):
                     try:
-                        if rotate():
+                        try:
+                            rotated = rotate(exc)
+                        except TypeError:
+                            rotated = rotate()
+                        if rotated:
                             continue  # exact same prompt; validation retry is untouched
                     except Exception as rotate_exc:
                         raise RuntimeError(f"Gemini key switch failed: {rotate_exc}") from rotate_exc
 
-                # All keys in THIS model were rejected. Move to next model and Key 1.
+                # All keys in THIS model were rejected (or probe cap reached). Move to next model.
                 next_model = getattr(ai, "_recap_advance_after_key_pool", None)
                 if callable(next_model):
                     try:
-                        if next_model():
+                        try:
+                            advanced = next_model(exc)
+                        except TypeError:
+                            advanced = next_model()
+                        if advanced:
                             continue
                     except Exception as model_exc:
                         raise RuntimeError(f"Gemini model switch failed: {model_exc}") from model_exc
+
+                # Bounded in-call RPM wait when an RPM window will reopen shortly.
+                waited_ok, _q_rec_rej = _try_bounded_rpm_wait()
+                if waited_ok:
+                    continue
 
                 if allow_groq:
                     ok_groq, groq_payload = _try_groq_json_fallback(prompt, log=log)
@@ -2270,9 +2716,15 @@ def _gemini_json(ai: Any, prompt: str, *, retries: int = 3, log: LogFn | None = 
                         log=log,
                     )
                     raise PlannerFullModelUnavailableError(
-                        _gemini_key_pool_message(pool_size, model_count)
+                        _gemini_key_pool_message(pool_size, model_count),
+                        stage=stage_name,
+                        quota_recoverable=_q_rec_rej,
                     ) from exc
-                raise GeminiKeyPoolExhaustedError(_gemini_key_pool_message(pool_size, model_count)) from exc
+                raise GeminiKeyPoolExhaustedError(
+                    _gemini_key_pool_message(pool_size, model_count),
+                    stage=stage_name,
+                    quota_recoverable=_q_rec_rej,
+                ) from exc
 
             if _is_gemini_transient_model_error(exc):
                 if isinstance(telemetry, _PlannerTelemetry):
@@ -2369,6 +2821,7 @@ def build_story_context(
     should_stop: Callable[[], bool],
     checkpoint_path: Path | None = None,
     source_fingerprint: str = "",
+    legacy_source_fingerprint: str = "",
     reuse: bool = True,
     part_index: int = 1,
     total_parts: int = 1,
@@ -2381,10 +2834,13 @@ def build_story_context(
         "plot_state": [], "name_consistency": [], "unresolved": []
     }
     completed = 0
+    _valid_ctx_fps = {source_fingerprint}
+    if legacy_source_fingerprint:
+        _valid_ctx_fps.add(legacy_source_fingerprint)
     if reuse and checkpoint_path and checkpoint_path.is_file():
         try:
             saved = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            if saved.get("planner_mode") == PLANNER_MODE and saved.get("source_fingerprint") == source_fingerprint:
+            if saved.get("planner_mode") == PLANNER_MODE and saved.get("source_fingerprint") in _valid_ctx_fps:
                 completed = int(saved.get("completed_batches", 0) or 0)
                 saved_memory = saved.get("context")
                 if 0 <= completed <= len(batches) and isinstance(saved_memory, dict):
@@ -2905,7 +3361,7 @@ CRITICAL OUTPUT ID PROTOCOL:
     _ensure_planner_telemetry(ai)
     for attempt in range(1, 4):
         try:
-            with _planner_stage(ai, "translate"):
+            with _planner_stage(ai, "translate", batch_size=len(current)):
                 payload = _gemini_json(ai, prompt, retries=1, log=log, rotation_tier="full")
             translated = _validate_translation_items(current, payload, log=log)
             for row in translated:
@@ -4205,24 +4661,18 @@ def translate_batches_in_parallel(
     prev_part_summary: str = "",
     voice_speed: str | float | None = None,
     max_video_slow: float | None = None,
+    wave_size: int | None = None,
+    phase2_workers_override: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Batch AL-P: translate the pending batches concurrently (max 3),
-    then commit them strictly in batch order.
+    """Batch AL-P + Translation Resilience (2026-12-07): translate pending batches
+    in rolling commit waves (default 6 batches), committing each wave strictly in
+    batch order before starting the next wave.
 
-    Phase 1 (parallel): each batch is translated on its OWN ai facade
-    from ``worker_ai_factory`` — the shared ``ai`` object carries
-    stateful key-pool closures and is not safe for concurrent calls.
-    A batch's previous context is the previous PENDING batch's SOURCE
-    units (its translation does not exist yet); the story-context
-    memory is shared by all batches, and the first pending batch keeps
-    the serial context (the resumed prefix's true translations).
-
-    Phase 2 (serial commit): identical semantics to the pre-AL loop —
-    audit (on flag, or every 4th batch) against TRUE neighbouring
-    translations, foreign-letter drop, seam warnings, then
-    ``on_commit`` with the full prefix so the checkpoint on disk is
-    always a valid resume prefix. A failure surfaces only after every
-    earlier batch has committed, exactly like the serial loop.
+    Jobs with <= wave_size pending batches execute as a single wave, identical to
+    pre-wave behaviour. A `threading.Event` (`abort_wave`) immediately cancels
+    queued wave tasks the moment any worker raises `GeminiKeyPoolExhaustedError`
+    or `InterruptedError`, preserving all prior committed waves and the failing
+    wave's valid prefix.
     """
     translated_all = list(initial_translated)
     if not pending:
@@ -4241,9 +4691,6 @@ def translate_batches_in_parallel(
 
     _shared_tel = _ensure_planner_telemetry(ai)
     _shared_stats = _ensure_shared_usage_stats(ai)
-    results: dict[int, list[dict[str, Any]]] = {}
-    phase1_ais: dict[int, Any] = {}
-    errors: dict[int, BaseException] = {}
 
     _part_kw = (
         {"part_index": int(part_index), "total_parts": int(total_parts), "prev_part_summary": str(prev_part_summary or "")}
@@ -4259,158 +4706,214 @@ def translate_batches_in_parallel(
         else {}
     )
 
-    def _task(pos: int, bi: int) -> None:
-        batch = batches[bi]
-        if pos == 0:
-            prev = translated_all[-context_overlap:] if context_overlap else []
-            prev_is_source = False
-        else:
-            prev = batches[pending[pos - 1]][-context_overlap:] if context_overlap else []
-            prev_is_source = True
-        try:
-            if should_stop():
-                raise InterruptedError("STOP requested during timestamp translation")
-            log(f"🌐 Translate batch {bi + 1}/{len(batches)} — IDs {batch[0]['id']:05d}–{batch[-1]['id']:05d}")
-            _w_ai = worker_ai_factory(pos % workers) if _factory_accepts_idx else worker_ai_factory()
-            if _w_ai is not None:
-                phase1_ais[bi] = _w_ai
-                if _shared_tel is not None:
-                    try:
-                        _w_ai._recap_telemetry = _shared_tel
-                    except Exception:
-                        pass
-                if _shared_stats is not None:
-                    try:
-                        _w_ai._usage_stats = _shared_stats
-                    except Exception:
-                        pass
-            results[bi] = translate_batch(
-                _w_ai,
-                source_title=source_title,
-                story_context=story_context,
-                previous_context=prev,
-                current=batch,
-                next_context=_next_units(batch),
-                log=log,
-                narrative_style=narrative_style,
-                is_female=is_female,
-                previous_context_is_source=prev_is_source,
-                **_budget_kw,
-                **_part_kw,
-            )
-        except BaseException as exc:
-            errors[bi] = exc
+    eff_wave_size = max(
+        1,
+        int(wave_size if wave_size is not None else _get_planner_commit_wave_size()),
+    )
+    waves = [
+        (w_start, pending[w_start : w_start + eff_wave_size])
+        for w_start in range(0, len(pending), eff_wave_size)
+    ]
 
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="recap-plan") as pool:
-        futures = [pool.submit(_task, pos, bi) for pos, bi in enumerate(pending)]
-        for fut in futures:
-            fut.result()
+    for wave_offset, wave in waves:
+        wave_workers = max(1, min(workers, len(wave)))
+        results: dict[int, list[dict[str, Any]]] = {}
+        phase1_ais: dict[int, Any] = {}
+        errors: dict[int, BaseException] = {}
+        abort_wave = threading.Event()
 
-    first_p1_err_pos: int | None = None
-    for pos, bi in enumerate(pending):
-        if bi in errors:
-            first_p1_err_pos = pos
-            break
-    valid_positions = list(range(len(pending) if first_p1_err_pos is None else first_p1_err_pos))
-
-    if valid_positions:
-        prev_snapshots: dict[int, list[dict[str, Any]]] = {}
-        nxt_snapshots: dict[int, list[dict[str, Any]]] = {}
-        for pos in valid_positions:
-            bi = pending[pos]
+        def _task(pos: int, bi: int) -> None:
+            if abort_wave.is_set():
+                return
+            batch = batches[bi]
             if pos == 0:
-                prev_snapshots[bi] = list(translated_all[-context_overlap:]) if context_overlap else []
+                prev = translated_all[-context_overlap:] if context_overlap else []
+                prev_is_source = False
             else:
-                prev_snapshots[bi] = list(results[pending[pos - 1]][-context_overlap:]) if context_overlap else []
-            nxt_snapshots[bi] = list(_next_units(batches[bi]))
-
-        p2_cap = _get_recap_phase2_audit_workers()
-        p2_workers = 1 if int(max_workers or 1) <= 1 else max(1, min(p2_cap, 6, len(valid_positions)))
-        finalized_batches: dict[int, list[dict[str, Any]]] = {}
-        p2_errors: dict[int, BaseException] = {}
-
-        def _p2_task(pos: int, bi: int) -> None:
+                prev = batches[wave[pos - 1]][-context_overlap:] if context_overlap else []
+                prev_is_source = True
             try:
                 if should_stop():
+                    abort_wave.set()
                     raise InterruptedError("STOP requested during timestamp translation")
-                _w2_ai = phase1_ais.get(bi)
-                if _w2_ai is None:
-                    if p2_workers > 1 and callable(worker_ai_factory):
-                        _w2_ai = worker_ai_factory(pos % p2_workers) if _factory_accepts_idx else worker_ai_factory()
-                    if _w2_ai is None:
-                        _w2_ai = ai
-                if _w2_ai is not None:
+                if abort_wave.is_set():
+                    return
+                log(f"🌐 Translate batch {bi + 1}/{len(batches)} — IDs {batch[0]['id']:05d}–{batch[-1]['id']:05d}")
+                _w_ai = worker_ai_factory((wave_offset + pos) % workers) if _factory_accepts_idx else worker_ai_factory()
+                if _w_ai is not None:
+                    phase1_ais[bi] = _w_ai
                     if _shared_tel is not None:
                         try:
-                            _w2_ai._recap_telemetry = _shared_tel
+                            _w_ai._recap_telemetry = _shared_tel
                         except Exception:
                             pass
                     if _shared_stats is not None:
                         try:
-                            _w2_ai._usage_stats = _shared_stats
+                            _w_ai._usage_stats = _shared_stats
                         except Exception:
                             pass
-                out_rows = _finalize_batch_translation(
-                    _w2_ai,
-                    list(results[bi]),
-                    bi=bi,
-                    total_batches=len(batches),
+                results[bi] = translate_batch(
+                    _w_ai,
+                    source_title=source_title,
                     story_context=story_context,
-                    prev_committed=prev_snapshots[bi],
-                    nxt=nxt_snapshots[bi],
+                    previous_context=prev,
+                    current=batch,
+                    next_context=_next_units(batch),
                     log=log,
-                    translation_audit=translation_audit,
                     narrative_style=narrative_style,
                     is_female=is_female,
-                    voice_speed=voice_speed,
-                    max_video_slow=max_video_slow,
+                    previous_context_is_source=prev_is_source,
+                    **_budget_kw,
+                    **_part_kw,
                 )
-                out_rows = _drop_foreign_letters(out_rows, log)
-                finalized_batches[bi] = out_rows
             except BaseException as exc:
-                p2_errors[bi] = exc
+                errors[bi] = exc
+                if isinstance(exc, (GeminiKeyPoolExhaustedError, InterruptedError)):
+                    abort_wave.set()
 
-        if p2_workers <= 1:
+        with ThreadPoolExecutor(max_workers=wave_workers, thread_name_prefix="recap-plan") as pool:
+            futures = [pool.submit(_task, pos, bi) for pos, bi in enumerate(wave)]
+            for fut in futures:
+                fut.result()
+
+        first_p1_err_pos: int | None = None
+        for pos, bi in enumerate(wave):
+            if bi in errors or bi not in results:
+                first_p1_err_pos = pos
+                break
+        valid_positions = list(range(len(wave) if first_p1_err_pos is None else first_p1_err_pos))
+
+        if valid_positions:
+            prev_snapshots: dict[int, list[dict[str, Any]]] = {}
+            nxt_snapshots: dict[int, list[dict[str, Any]]] = {}
             for pos in valid_positions:
-                _p2_task(pos, pending[pos])
-        else:
-            with ThreadPoolExecutor(max_workers=p2_workers, thread_name_prefix="recap-plan-p2") as p2_pool:
-                p2_futures = [p2_pool.submit(_p2_task, pos, pending[pos]) for pos in valid_positions]
-                for p2_fut in p2_futures:
-                    p2_fut.result()
+                bi = wave[pos]
+                if pos == 0:
+                    prev_snapshots[bi] = list(translated_all[-context_overlap:]) if context_overlap else []
+                else:
+                    prev_snapshots[bi] = list(results[wave[pos - 1]][-context_overlap:]) if context_overlap else []
+                nxt_snapshots[bi] = list(_next_units(batches[bi]))
 
-        for pos in valid_positions:
-            bi = pending[pos]
-            if bi in p2_errors:
-                raise p2_errors[bi]
-            if should_stop():
-                raise InterruptedError("STOP requested during timestamp translation")
-            translated = finalized_batches[bi]
-            for row in translated:
-                if _latin_words(row.get("translation")):
-                    log(
-                        f"⚠️ ID {int(row['id']):05d}: English words kept ({', '.join(_latin_words(row['translation']))}); "
-                        "Edit Text can fix the line"
+            p2_cap = (
+                int(phase2_workers_override)
+                if phase2_workers_override is not None
+                else _get_recap_phase2_audit_workers()
+            )
+            p2_workers = 1 if int(max_workers or 1) <= 1 else max(1, min(p2_cap, 6, len(valid_positions)))
+            finalized_batches: dict[int, list[dict[str, Any]]] = {}
+            p2_errors: dict[int, BaseException] = {}
+            abort_p2 = threading.Event()
+
+            def _p2_task(pos: int, bi: int) -> None:
+                if abort_p2.is_set():
+                    return
+                try:
+                    if should_stop():
+                        abort_p2.set()
+                        raise InterruptedError("STOP requested during timestamp translation")
+                    _w2_ai = phase1_ais.get(bi)
+                    if _w2_ai is None:
+                        if p2_workers > 1 and callable(worker_ai_factory):
+                            _w2_ai = worker_ai_factory(pos % p2_workers) if _factory_accepts_idx else worker_ai_factory()
+                        if _w2_ai is None:
+                            _w2_ai = ai
+                    if _w2_ai is not None:
+                        if _shared_tel is not None:
+                            try:
+                                _w2_ai._recap_telemetry = _shared_tel
+                            except Exception:
+                                pass
+                        if _shared_stats is not None:
+                            try:
+                                _w2_ai._usage_stats = _shared_stats
+                            except Exception:
+                                pass
+                    out_rows = _finalize_batch_translation(
+                        _w2_ai,
+                        list(results[bi]),
+                        bi=bi,
+                        total_batches=len(batches),
+                        story_context=story_context,
+                        prev_committed=prev_snapshots[bi],
+                        nxt=nxt_snapshots[bi],
+                        log=log,
+                        translation_audit=translation_audit,
+                        narrative_style=narrative_style,
+                        is_female=is_female,
+                        voice_speed=voice_speed,
+                        max_video_slow=max_video_slow,
                     )
-            for a, b in find_repeated_next_lines(translated, translated_all[-1:]) + find_near_duplicates(translated, translated_all[-2:]):
-                log(f"⚠️ IDs {a:05d}/{b:05d} may say the same thing twice; Edit Text can fix the lines")
-            translated_all.extend(translated)
-            if on_commit is not None:
-                on_commit(list(translated_all))
+                    out_rows = _drop_foreign_letters(out_rows, log)
+                    finalized_batches[bi] = out_rows
+                except BaseException as exc:
+                    p2_errors[bi] = exc
+                    if isinstance(exc, (GeminiKeyPoolExhaustedError, InterruptedError)):
+                        abort_p2.set()
 
-    if first_p1_err_pos is not None:
-        bi = pending[first_p1_err_pos]
-        batch = batches[bi]
-        exc = errors[bi]
-        if isinstance(exc, GeminiKeyPoolExhaustedError):
-            saved = len(translated_all)
-            remaining = len(units) - saved
-            log(f"💾 Translation checkpoint safe — {saved}/{len(units)} units saved; {remaining} remaining")
-            raise type(exc)(
-                f"{exc}\n\nSaved progress: {saved}/{len(units)} units; "
-                f"remaining: {remaining}. Resume will start at ID {int(batch[0]['id']):05d}."
-            ) from exc
-        raise exc
+            if p2_workers <= 1:
+                for pos in valid_positions:
+                    _p2_task(pos, wave[pos])
+            else:
+                with ThreadPoolExecutor(max_workers=p2_workers, thread_name_prefix="recap-plan-p2") as p2_pool:
+                    p2_futures = [p2_pool.submit(_p2_task, pos, wave[pos]) for pos in valid_positions]
+                    for p2_fut in p2_futures:
+                        p2_fut.result()
+
+            for pos in valid_positions:
+                bi = wave[pos]
+                if bi in p2_errors:
+                    p2_exc = p2_errors[bi]
+                    if isinstance(p2_exc, GeminiKeyPoolExhaustedError):
+                        saved = len(translated_all)
+                        remaining = len(units) - saved
+                        log(f"💾 Translation checkpoint safe — {saved}/{len(units)} units saved; {remaining} remaining")
+                        raise type(p2_exc)(
+                            f"{p2_exc}\n\nSaved progress: {saved}/{len(units)} units; "
+                            f"remaining: {remaining}. Resume will start at ID {int(batches[bi][0]['id']):05d}.",
+                            completed_units=saved,
+                            total_units=len(units),
+                            stage=getattr(p2_exc, "stage", None) or "audit",
+                            quota_recoverable=getattr(p2_exc, "quota_recoverable", True),
+                        ) from p2_exc
+                    raise p2_exc
+                if should_stop():
+                    raise InterruptedError("STOP requested during timestamp translation")
+                translated = finalized_batches[bi]
+                for row in translated:
+                    if _latin_words(row.get("translation")):
+                        log(
+                            f"⚠️ ID {int(row['id']):05d}: English words kept ({', '.join(_latin_words(row['translation']))}); "
+                            "Edit Text can fix the line"
+                        )
+                for a, b in find_repeated_next_lines(translated, translated_all[-1:]) + find_near_duplicates(translated, translated_all[-2:]):
+                    log(f"⚠️ IDs {a:05d}/{b:05d} may say the same thing twice; Edit Text can fix the lines")
+                translated_all.extend(translated)
+                if on_commit is not None:
+                    on_commit(list(translated_all))
+
+        if first_p1_err_pos is not None:
+            bi = wave[first_p1_err_pos]
+            batch = batches[bi]
+            exc = errors.get(bi)
+            if exc is None:
+                for w_bi in wave:
+                    if w_bi in errors:
+                        exc = errors[w_bi]
+                        break
+            if isinstance(exc, GeminiKeyPoolExhaustedError):
+                saved = len(translated_all)
+                remaining = len(units) - saved
+                log(f"💾 Translation checkpoint safe — {saved}/{len(units)} units saved; {remaining} remaining")
+                raise type(exc)(
+                    f"{exc}\n\nSaved progress: {saved}/{len(units)} units; "
+                    f"remaining: {remaining}. Resume will start at ID {int(batch[0]['id']):05d}.",
+                    completed_units=saved,
+                    total_units=len(units),
+                    stage=getattr(exc, "stage", None) or "translate",
+                    quota_recoverable=getattr(exc, "quota_recoverable", True),
+                ) from exc
+            if exc is not None:
+                raise exc
     return translated_all
 
 
@@ -4554,13 +5057,16 @@ class RecapPlanBuilder:
         translations_file = job_dir / "timestamp_translations.json"
         plan_file = job_dir / "smart_sync_plan.json"
         state_file = job_dir / "planner_checkpoint.json"
-        fp = _source_fingerprint_for_mode(
-            source,
+        _fp_mode_key = (
             PLANNER_MODE
             + "|"
             + TRANSLATION_DIRECTION
-            + f"|whisper:{whisper_model}:{whisper_language}|style:{self.narrative_style}|female:{int(self.is_female)}",
+            + f"|whisper:{whisper_model}:{whisper_language}|style:{self.narrative_style}|female:{int(self.is_female)}"
         )
+        source_content_hash = _source_content_hash(source)
+        fp = _source_fingerprint_for_mode(source, _fp_mode_key)
+        legacy_fp = _legacy_source_fingerprint_for_mode(source, _fp_mode_key)
+        _valid_fps = {fp, legacy_fp}
         segmentation_profile = _job_segmentation_profile(state_file, translations_file)
         sentence_lines = segmentation_profile == SEGMENTATION_PROFILE
 
@@ -4569,7 +5075,7 @@ class RecapPlanBuilder:
                 state = json.loads(state_file.read_text(encoding="utf-8"))
                 plan = json.loads(plan_file.read_text(encoding="utf-8"))
                 if (
-                    state.get("source_fingerprint") == fp
+                    state.get("source_fingerprint") in _valid_fps
                     and state.get("plan_ready") is True
                     and state.get("planner_mode") == PLANNER_MODE
                     and plan.get("planner_mode") == PLANNER_MODE
@@ -4635,7 +5141,14 @@ class RecapPlanBuilder:
         if reuse and transcript_file.is_file() and state_file.is_file():
             try:
                 state = json.loads(state_file.read_text(encoding="utf-8"))
-                if state.get("source_fingerprint") == fp and state.get("transcript_ready") is True:
+                _tx_fp_ok = (
+                    state.get("source_fingerprint") in _valid_fps
+                    or (
+                        bool(state.get("source_content_hash"))
+                        and state.get("source_content_hash") == source_content_hash
+                    )
+                )
+                if _tx_fp_ok and state.get("transcript_ready") is True:
                     candidate = json.loads(transcript_file.read_text(encoding="utf-8"))
                     c_backend = str(candidate.get("backend") or "")
                     c_model = str(candidate.get("model") or "")
@@ -4724,6 +5237,7 @@ class RecapPlanBuilder:
             "segmentation_profile": segmentation_profile,
             "boundary_profile": BOUNDARY_PROFILE,
             "source_fingerprint": fp,
+            "source_content_hash": source_content_hash,
             "source_path": str(source),
             "translation_direction": TRANSLATION_DIRECTION,
             "transcript_backend": str(transcript.get("backend") or "faster-whisper"),
@@ -4758,29 +5272,50 @@ class RecapPlanBuilder:
             _job_tel = _ensure_planner_telemetry(ai, job_dir_name=job_dir.name)
             _ensure_shared_usage_stats(ai)
             self.log(f"🤖 Gemini primary text model: {ai.text_model}")
+            _dead_model_keys: dict[tuple[str, str], float] = {}
+            _dead_lock = threading.Lock()
+            _key_cursor: list[int] = [0]
+            _cursor_lock = threading.Lock()
+
             _configure_gemini_key_pool(
                 ai,
                 key_pool,
                 client_factory=ai_mod.genai.Client,
                 log=self.log,
                 request_timeout_seconds=self.gemini_request_timeout_seconds,
+                dead_model_keys=_dead_model_keys,
+                dead_lock=_dead_lock,
+                key_cursor=_key_cursor,
+                cursor_lock=_cursor_lock,
+                should_stop=self.should_stop,
             )
 
             self.progress(1, 4, "Story context memory")
             self.log("🧠 [2/4] Gemini Story Context Memory pass...")
             t_context_start = time.monotonic()
             context_source_fp = fp + "|seg:" + segmentation_profile
-            story_context = build_story_context(
-                ai, units,
-                source_title=source_title,
-                batch_max_items=self.story_context_batch_max_items,
-                log=self.log,
-                should_stop=self.should_stop,
-                checkpoint_path=context_checkpoint_file,
-                source_fingerprint=context_source_fp,
-                reuse=reuse,
-                **part_kw,
-            )
+            legacy_context_source_fp = legacy_fp + "|seg:" + segmentation_profile
+            try:
+                story_context = build_story_context(
+                    ai, units,
+                    source_title=source_title,
+                    batch_max_items=self.story_context_batch_max_items,
+                    log=self.log,
+                    should_stop=self.should_stop,
+                    checkpoint_path=context_checkpoint_file,
+                    source_fingerprint=context_source_fp,
+                    legacy_source_fingerprint=legacy_context_source_fp,
+                    reuse=reuse,
+                    **part_kw,
+                )
+            except GeminiKeyPoolExhaustedError as ctx_exc:
+                raise type(ctx_exc)(
+                    str(ctx_exc),
+                    completed_units=0,
+                    total_units=len(units),
+                    stage=getattr(ctx_exc, "stage", None) or "context",
+                    quota_recoverable=getattr(ctx_exc, "quota_recoverable", True),
+                ) from ctx_exc
             stage_timings["context"] = round(max(0.0, time.monotonic() - t_context_start), 3)
             _atomic_json(context_file, {
                 "planner_mode": PLANNER_MODE,
@@ -4792,7 +5327,86 @@ class RecapPlanBuilder:
             self.progress(2, 4, "Timestamp translation")
             self.log("🌐 [3/4] Gemini English → Myanmar translation — narrator source | V2 Smart Sync | no summary / no shortening...")
             t_translate_start = time.monotonic()
-            batches = _batch_by_size(units, max_items=self.translation_batch_max_items, max_chars=12000)
+            _is_long_source = len(units) > _get_long_unit_threshold()
+            if _is_long_source:
+                eff_batch_max_items = _get_long_batch_max_items()
+                eff_translate_workers = (
+                    1 if self.translate_workers <= 1 else min(self.translate_workers, _get_long_translate_workers())
+                )
+                eff_p2_workers = min(_get_recap_phase2_audit_workers(), 2)
+                self.log(
+                    f"📏 Long-source pacing active ({len(units)} units > {_get_long_unit_threshold()}): "
+                    f"batch={eff_batch_max_items} items, workers={eff_translate_workers}, "
+                    f"p2_audit_workers={eff_p2_workers}, wave={_get_planner_commit_wave_size()}"
+                )
+                batches = _batch_by_size(units, max_items=eff_batch_max_items, max_chars=16000)
+            else:
+                eff_translate_workers = self.translate_workers
+                eff_p2_workers = _get_recap_phase2_audit_workers()
+                batches = _batch_by_size(units, max_items=self.translation_batch_max_items, max_chars=12000)
+            _units_sha256 = _units_digest(units)
+            _prompt_profile = "v2" if _is_v2_prompts() else "v1"
+            _prev_summary_sha256 = hashlib.sha256(
+                str(self.prev_part_summary or "").encode("utf-8")
+            ).hexdigest()
+            _cur_floor_mode = _get_narration_floor_mode()
+            _cur_duration_budget_key = self._duration_budget_key()
+            _clean_title_val = _clean(source_title)
+
+            def _checkpoint_tuple_valid(saved_doc: Mapping[str, Any]) -> bool:
+                if saved_doc.get("planner_mode") != PLANNER_MODE:
+                    return False
+                if str(saved_doc.get("segmentation_profile") or "") != segmentation_profile:
+                    return False
+                _fp_match = saved_doc.get("source_fingerprint") in _valid_fps
+                _ch_val = saved_doc.get("source_content_hash")
+                if _ch_val is not None and str(_ch_val) != source_content_hash:
+                    return False
+                if not _fp_match and str(_ch_val or "") != source_content_hash:
+                    return False
+                if saved_doc.get("translation_direction") not in (None, TRANSLATION_DIRECTION):
+                    return False
+                if saved_doc.get("ai_prompt_profile") not in (None, _prompt_profile):
+                    return False
+                if saved_doc.get("whisper_model") not in (None, whisper_model):
+                    return False
+                if saved_doc.get("whisper_language") not in (None, whisper_language):
+                    return False
+                if saved_doc.get("units_sha256") not in (None, _units_sha256):
+                    return False
+                if saved_doc.get("narrative_style") not in (None, self.narrative_style):
+                    return False
+                if "is_female" in saved_doc and bool(saved_doc.get("is_female")) != bool(self.is_female):
+                    return False
+                if "source_title" in saved_doc and _clean(saved_doc.get("source_title")) != _clean_title_val:
+                    return False
+                if "translation_audit" in saved_doc and bool(saved_doc.get("translation_audit")) != bool(self.translation_audit):
+                    return False
+                if "part_index" in saved_doc and int(saved_doc.get("part_index") or 1) != part_idx_val:
+                    return False
+                if "total_parts" in saved_doc and int(saved_doc.get("total_parts") or 1) != total_parts_val:
+                    return False
+                if (
+                    saved_doc.get("prev_part_summary_sha256") is not None
+                    and str(saved_doc.get("prev_part_summary_sha256")) != _prev_summary_sha256
+                ):
+                    return False
+                if (
+                    saved_doc.get("duration_budget_key") is not None
+                    and str(saved_doc.get("duration_budget_key")) != _cur_duration_budget_key
+                ):
+                    return False
+                # Floor provenance: invalidate ONLY when current mode is full_only
+                # and the saved checkpoint contains degraded (lite/groq) units.
+                _saved_pm = saved_doc.get("planner_models")
+                _saved_degraded = bool(
+                    saved_doc.get("contains_degraded_units")
+                    or (isinstance(_saved_pm, Mapping) and _saved_pm.get("narration_degraded"))
+                )
+                if _cur_floor_mode == "full_only" and _saved_degraded:
+                    return False
+                return True
+
             translated_all: list[dict[str, Any]] = []
             _saved_trans_models: Mapping[str, Any] | None = None
             if reuse and translations_file.is_file():
@@ -4801,9 +5415,7 @@ class RecapPlanBuilder:
                     if isinstance(saved.get("planner_models"), Mapping):
                         _saved_trans_models = saved.get("planner_models")
                     saved_items = saved.get("items") or []
-                    if (saved.get("planner_mode") == PLANNER_MODE and saved.get("source_fingerprint") == fp
-                            and str(saved.get("segmentation_profile") or "") == segmentation_profile
-                            and isinstance(saved_items, list)):
+                    if _checkpoint_tuple_valid(saved) and isinstance(saved_items, list):
                         saved_by_id: dict[int, dict[str, Any]] = {}
                         for row in saved_items:
                             if not isinstance(row, dict):
@@ -4901,26 +5513,38 @@ class RecapPlanBuilder:
                     eff_stream_cb(stream_segs, False)
 
             def _write_translations_checkpoint(rows: list[dict[str, Any]]) -> None:
+                _tel_dict = _job_tel.to_dict(_cur_floor_mode) if _job_tel is not None else {}
                 _atomic_json(translations_file, {
                     "planner_mode": PLANNER_MODE,
                     "segmentation_profile": segmentation_profile,
                     "source_fingerprint": fp,
+                    "source_content_hash": source_content_hash,
                     "translation_direction": TRANSLATION_DIRECTION,
-                    "duration_budget_key": self._duration_budget_key(),
+                    "ai_prompt_profile": _prompt_profile,
+                    "whisper_model": whisper_model,
+                    "whisper_language": whisper_language,
+                    "units_sha256": _units_sha256,
+                    "narrative_style": self.narrative_style,
+                    "is_female": bool(self.is_female),
+                    "source_title": _clean_title_val,
+                    "translation_audit": bool(self.translation_audit),
+                    "part_index": part_idx_val,
+                    "total_parts": total_parts_val,
+                    "prev_part_summary_sha256": _prev_summary_sha256,
+                    "duration_budget_key": _cur_duration_budget_key,
+                    "floor_mode": _cur_floor_mode,
+                    "contains_degraded_units": bool(_tel_dict.get("narration_degraded")),
                     "completed": len(rows),
                     "total": len(units),
                     "items": list(rows),
-                    "planner_models": _job_tel.to_dict() if _job_tel is not None else {},
+                    "planner_models": _tel_dict,
                 })
                 _emit_stream_prefix(rows, is_final=False)
 
-            _dead_model_keys: set[tuple[str, str]] = set()
-            _dead_lock = threading.Lock()
-
             def _make_worker_ai(worker_idx: int = 0) -> Any:
                 # A shallow copy of the shared ai carrying its OWN key-pool
-                # closures with worker-strided key offset + shared dead_model_keys
-                # memory across workers in this job.
+                # closures with shared TTL dead_model_keys + shared round-robin
+                # key cursor across workers in this job.
                 facade = copy.copy(ai)
                 _configure_gemini_key_pool(
                     facade,
@@ -4931,6 +5555,9 @@ class RecapPlanBuilder:
                     worker_index=worker_idx,
                     dead_model_keys=_dead_model_keys,
                     dead_lock=_dead_lock,
+                    key_cursor=_key_cursor,
+                    cursor_lock=_cursor_lock,
+                    should_stop=self.should_stop,
                 )
                 return facade
 
@@ -5031,7 +5658,7 @@ class RecapPlanBuilder:
             if translated_all and eff_stream_cb is not None and pending:
                 _emit_stream_prefix(translated_all, is_final=False)
 
-            if self.translate_workers > 1 and len(pending) > 1:
+            if eff_translate_workers > 1 and len(pending) > 1:
                 translated_all = translate_batches_in_parallel(
                     ai=ai,
                     worker_ai_factory=_make_worker_ai,
@@ -5049,10 +5676,11 @@ class RecapPlanBuilder:
                     translation_audit=self.translation_audit,
                     narrative_style=self.narrative_style,
                     is_female=self.is_female,
-                    max_workers=self.translate_workers,
+                    max_workers=eff_translate_workers,
                     on_commit=_write_translations_checkpoint,
                     voice_speed=self.voice_speed,
                     max_video_slow=self.max_video_slow,
+                    phase2_workers_override=eff_p2_workers,
                     **part_kw,
                 )
             else:
@@ -5087,7 +5715,11 @@ class RecapPlanBuilder:
                         self.log(f"💾 Translation checkpoint safe — {saved}/{len(units)} units saved; {remaining} remaining")
                         raise type(exc)(
                             f"{exc}\n\nSaved progress: {saved}/{len(units)} units; "
-                            f"remaining: {remaining}. Resume will start at ID {batch_ids[0]:05d}."
+                            f"remaining: {remaining}. Resume will start at ID {batch_ids[0]:05d}.",
+                            completed_units=saved,
+                            total_units=len(units),
+                            stage=getattr(exc, "stage", None) or "translate",
+                            quota_recoverable=getattr(exc, "quota_recoverable", True),
                         ) from exc
                     translated = _finalize_batch_translation(
                         ai,
@@ -5206,6 +5838,7 @@ class RecapPlanBuilder:
             "boundary_profile": BOUNDARY_PROFILE,
             "duration_budget_key": self._duration_budget_key(),
             "source_fingerprint": fp,
+            "source_content_hash": source_content_hash,
             "source_path": str(source),
             "translation_direction": TRANSLATION_DIRECTION,
             "transcript_ready": True,

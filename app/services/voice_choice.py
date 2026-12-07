@@ -72,6 +72,7 @@ FREE_PARK_EXPIRED_REASON = "free_park_expired"           # 2 h total park age �
 TIER_FREE = "free"
 TIER_PAID = "paid"
 PARK_REASON_CONGESTION = "congestion"
+PARK_REASON_PLANNER_QUOTA = "planner_quota"
 
 
 def current_worker_host() -> str:
@@ -119,6 +120,7 @@ def new_choice_state(
     park_reason: Optional[str] = None,
     next_door_s: Optional[float] = None,
     local_voice_eligible: bool = False,
+    source_path: Optional[str] = None,
 ) -> dict:
     """Create a park record carrying progress, GPU budget, pinned space, and host.
     Optional Free-only fields (`tier`, `park_reason`, `next_door_s`) are omitted when unset
@@ -155,7 +157,17 @@ def new_choice_state(
         st["next_door_s"] = round(float(next_door_s), 2)
     if local_voice_eligible and kind == KIND_RECAP and tier == TIER_FREE and int(completed_units or 0) == 0:
         st["local_voice_eligible"] = True
+    if source_path:
+        st["source_path"] = str(source_path)
     return st
+
+
+def is_planner_quota_park(state: Optional[dict]) -> bool:
+    """True when `state` is a recap planner Gemini-quota park (`park_reason == 'planner_quota'`)."""
+    return bool(
+        isinstance(state, dict)
+        and state.get("park_reason") == PARK_REASON_PLANNER_QUOTA
+    )
 
 
 def is_free_choice_state(state: Optional[dict]) -> bool:
@@ -329,6 +341,13 @@ def is_host_affinity_blocked(raw_state: Any, candidate_host: Optional[str] = Non
     ref_ts = float(state.get("resumed_at") or state.get("parked_at") or 0.0)
     if ref_ts <= 0:
         return False
+    if is_planner_quota_park(state):
+        ttl_window = (
+            FREE_PARK_SAFETY_VALVE_SECONDS
+            if is_free_choice_state(state)
+            else PARK_SAFETY_VALVE_SECONDS
+        )
+        return (time.time() - ref_ts) < ttl_window
     return (time.time() - ref_ts) < WORKER_AFFINITY_SECONDS
 
 
@@ -376,7 +395,7 @@ def build_choice_keyboard(
             callback_data=f"dp:wait:{job_id}",
         )],
     ]
-    if kind == KIND_RECAP:
+    if kind == KIND_RECAP and not is_planner_quota_park(state):
         if is_local_voice_eligible(state):
             rows.append([InlineKeyboardButton(
                 text=t("dp_btn_local_voice", lang),
@@ -409,6 +428,13 @@ def choice_prompt_text(
         done = int(state.get("completed_units", done) or 0)
         total = max(1, int(state.get("total_units", total) or 1))
         needed_gpu_s = float(state.get("needed_gpu_s", needed_gpu_s) or 0.0)
+    if is_planner_quota_park(state):
+        return t(
+            "dp_prompt_recap_planner_quota",
+            lang,
+            done=max(0, int(done)),
+            total=max(1, int(total)),
+        )
     if _free_gpu.is_free_gpu_queued(state) and kind != KIND_RECAP:
         return t("dp_park_prompt_clone_free_overflow", lang)
     if is_free_choice_state(state):
@@ -588,6 +614,19 @@ def _probe_capacity_compat(needed_gpu_s: float) -> bool:
         return bool(voxcpm_capacity_available(needed_gpu_s))
     except TypeError:
         return bool(voxcpm_capacity_available())
+
+
+def planner_quota_capacity_available() -> bool:
+    """True when the Gemini planner key pool has at least one ready `(model, key)`."""
+    try:
+        from app.services import key_rotation as _kr
+        from app.services.recap_engine import recap_planner as _rp
+
+        allowed_models = _rp._active_floor_models()
+        return bool(_kr.health_for("gemini").has_ready_capacity(allowed_models))
+    except Exception:
+        logger.warning("DP: planner_quota capacity probe failed; staying parked", exc_info=True)
+        return False
 
 
 # ── Choice application (bot callbacks & Mini App) ───────────────────
@@ -1107,6 +1146,58 @@ async def _sweep_one(
     paid_valve_anchor = _paid_valve_anchor(job, state)
     wait_s = max(0.0, now - parked_at) if parked_at > 0 else 0.0
     needed_gpu_s = float(state.get("needed_gpu_s") or 0.0)
+
+    if is_planner_quota_park(state):
+        if is_free:
+            first_pa_pq = _free_valve_anchor(job, state)
+            resume_cnt_pq = free_park_resume_count(state)
+            if first_pa_pq > 0.0 and (now - first_pa_pq) > FREE_PARK_SAFETY_VALVE_SECONDS:
+                await _expire_parked_job(
+                    session, job, state, bot, reason_tag=FREE_PARK_EXPIRED_REASON
+                )
+                counts["expired"] += 1
+                if sweep_ctx is not None:
+                    sweep_ctx["expired_free"] += 1
+                return
+            if resume_cnt_pq >= FREE_PARK_RESUME_CAP:
+                await _expire_parked_job(
+                    session, job, state, bot, reason_tag=FREE_PARK_RESUME_CAP_REASON
+                )
+                counts["expired"] += 1
+                if sweep_ctx is not None:
+                    sweep_ctx["expired_free"] += 1
+                return
+            if (sweep_ctx or {}).get("paid_priority_yield"):
+                counts["still_parked"] += 1
+                if sweep_ctx is not None:
+                    sweep_ctx["still_parked_free"] += 1
+                return
+        elif paid_valve_anchor > 0.0 and (now - paid_valve_anchor) > PARK_SAFETY_VALVE_SECONDS:
+            await _expire_parked_job(session, job, state, bot)
+            counts["expired"] += 1
+            if sweep_ctx is not None:
+                sweep_ctx["expired_paid"] += 1
+            return
+
+        if await asyncio.to_thread(planner_quota_capacity_available):
+            if await _flip_to_queued(session, job, state):
+                counts["resumed"] += 1
+                if sweep_ctx is not None:
+                    sweep_ctx["resumed_free" if is_free else "resumed_paid"] += 1
+                logger.info(
+                    "dp_park_event action=resumed tier=%s kind=%s job=%s user=%s wait_s=%.1f route=planner_quota",
+                    tier_lbl,
+                    kind_lbl,
+                    job.id,
+                    job.user_id,
+                    wait_s,
+                )
+            return
+
+        counts["still_parked"] += 1
+        if sweep_ctx is not None:
+            sweep_ctx["still_parked_free" if is_free else "still_parked_paid"] += 1
+        return
 
     if not is_free:
         choice = state.get("choice")

@@ -37,6 +37,7 @@ else:
             reason_tag: str | None = None,
             space_timeouts: dict[str, int] | None = None,
             quota_refusals: int = 0,
+            source_path: str | None = None,
         ) -> None:
             super().__init__(message)
             self.completed_units = int(max(0, completed_units))
@@ -47,6 +48,7 @@ else:
             self.reason_tag = str(reason_tag) if reason_tag else None
             self.space_timeouts = dict(space_timeouts) if space_timeouts else {}
             self.quota_refusals = int(max(0, quota_refusals))
+            self.source_path = str(source_path) if source_path else None
 
 
     class RecapFreeQuotaExhaustedError(RuntimeError):

@@ -3731,7 +3731,8 @@ def _serialize_voice_choice_meta(raw_state: Any, lang: str = "my") -> Optional[d
         return None
     kind = str(st.get("kind") or _voice_choice.KIND_CLONE)
     is_fg_overflow = _fg.is_free_gpu_queued(st)
-    if is_fg_overflow:
+    is_planner_quota = _voice_choice.is_planner_quota_park(st)
+    if is_fg_overflow or is_planner_quota:
         eta = ""
     elif st.get("park_reason") == "gpu_congestion":
         from app.services import hf_pool_ledger as _hf_ledger
@@ -3753,8 +3754,8 @@ def _serialize_voice_choice_meta(raw_state: Any, lang: str = "my") -> Optional[d
         "needed_gpu_s": float(st.get("needed_gpu_s") or 0.0),
         "eta": eta,
         "prompt_text": _voice_choice.choice_prompt_text(kind, lang, eta=eta, state=st),
-        "can_edge_all": kind == _voice_choice.KIND_RECAP,
-        "can_local_voice": _voice_choice.is_local_voice_eligible(st),
+        "can_edge_all": kind == _voice_choice.KIND_RECAP and not is_planner_quota,
+        "can_local_voice": _voice_choice.is_local_voice_eligible(st) and not is_planner_quota,
     }
     if is_fg_overflow:
         out["overflow"] = True
@@ -9818,6 +9819,137 @@ def _recap_workspace_dir(job_id: str) -> Path:
     return settings.storage_root / "recap_output" / job_id / "workspace"
 
 
+_SEEDABLE_PLANNER_CHECKPOINT_FILES: tuple[str, ...] = (
+    "whisper_transcript.json",
+    "story_context_checkpoint.json",
+    "timestamp_translations.json",
+    "planner_checkpoint.json",
+)
+
+
+def _is_valid_job_local_source(candidate: Optional[str], job_dir: Path) -> Optional[str]:
+    """Return resolved path if `candidate` is an existing non-empty file inside `job_dir`."""
+    if not candidate:
+        return None
+    try:
+        cand_path = Path(str(candidate)).resolve()
+        root_path = job_dir.resolve()
+        if not cand_path.is_file() or cand_path.stat().st_size <= 0:
+            return None
+        cand_path.relative_to(root_path)
+        return str(cand_path)
+    except Exception:
+        return None
+
+
+async def _resolve_parked_local_source_path(job_id: str, job_dir: Path) -> Optional[str]:
+    """Read a previously parked job's local `source_path` from DB choice state or checkpoint."""
+    try:
+        from app.db.session import AsyncSessionLocal
+
+        async with AsyncSessionLocal() as session:
+            row = await session.get(Job, job_id)
+            st = _voice_choice.parse_choice_state(getattr(row, "voice_choice_state", None)) if row else None
+            if st and st.get("source_path"):
+                valid = _is_valid_job_local_source(st.get("source_path"), job_dir)
+                if valid:
+                    return valid
+    except Exception:
+        pass
+    try:
+        ckpt_file = job_dir / "workspace" / "planner_checkpoint.json"
+        if ckpt_file.is_file():
+            data = json.loads(ckpt_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("source_path"):
+                valid = _is_valid_job_local_source(data.get("source_path"), job_dir)
+                if valid:
+                    return valid
+    except Exception:
+        pass
+    return None
+
+
+async def _seed_same_user_retry_checkpoints(
+    user_id: int,
+    job_id: str,
+    job_dir: Path,
+    canonical_source_url: str,
+    source_content_hash: Optional[str] = None,
+) -> int:
+    """Seed planner checkpoints from the SAME user's most recent FAILED/CANCELLED
+    recap job within 24 h matching `canonical_source_url` or `source_content_hash`.
+    Strictly per-user (never cross-user). Returns number of files seeded."""
+    if not user_id or (not canonical_source_url and not source_content_hash):
+        return 0
+    try:
+        from app.db.session import AsyncSessionLocal
+        from app.models.enums import JobType
+
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+        async with AsyncSessionLocal() as session:
+            rows = (
+                await session.execute(
+                    select(Job)
+                    .where(
+                        Job.user_id == int(user_id),
+                        Job.id != str(job_id),
+                        Job.job_type == JobType.RECAP.value,
+                        Job.status.in_([JobStatus.FAILED.value, JobStatus.CANCELLED.value]),
+                        Job.created_at >= cutoff,
+                    )
+                    .order_by(Job.created_at.desc())
+                    .limit(10)
+                )
+            ).scalars().all()
+    except Exception:
+        return 0
+
+    norm_url = str(canonical_source_url or "").strip()
+    norm_hash = str(source_content_hash or "").strip()
+    dest_ws = job_dir / "workspace"
+    for cand in rows:
+        src_ws = settings.storage_root / "recap_output" / str(cand.id) / "workspace"
+        if not src_ws.is_dir():
+            continue
+        matched = False
+        if norm_url and str(getattr(cand, "source_audio_path", "") or "").strip() == norm_url:
+            matched = True
+        if not matched and norm_hash:
+            for probe_name in ("timestamp_translations.json", "planner_checkpoint.json"):
+                probe_p = src_ws / probe_name
+                if probe_p.is_file():
+                    try:
+                        doc = json.loads(probe_p.read_text(encoding="utf-8"))
+                        if isinstance(doc, dict) and str(doc.get("source_content_hash") or "").strip() == norm_hash:
+                            matched = True
+                            break
+                    except Exception:
+                        continue
+        if not matched:
+            continue
+        seeded = 0
+        try:
+            dest_ws.mkdir(parents=True, exist_ok=True)
+            for fname in _SEEDABLE_PLANNER_CHECKPOINT_FILES:
+                src_f = src_ws / fname
+                dst_f = dest_ws / fname
+                if src_f.is_file() and not dst_f.is_file():
+                    shutil.copy2(src_f, dst_f)
+                    seeded += 1
+        except Exception:
+            return seeded
+        if seeded > 0:
+            logger.info(
+                "Recap job %s: seeded %d planner checkpoint file(s) from prior user %s job %s",
+                job_id,
+                seeded,
+                user_id,
+                cand.id,
+            )
+            return seeded
+    return 0
+
+
 def _load_recap_script_plan(job_id: str):
     """(plan_path, plan dict) for a job whose script phase has finished."""
     import json as _json
@@ -10235,7 +10367,11 @@ async def _execute_recap_background_job(
         RecapFreeQuotaExhaustedError,
         RecapParkRequested,
     )
-    from app.services.recap_engine.recap_planner import PlannerFullModelUnavailableError
+    from app.services.recap_engine.recap_planner import (
+        GeminiKeyPoolExhaustedError,
+        PlannerFullModelUnavailableError,
+        _source_content_hash,
+    )
     entry = RECAP_JOBS_REGISTRY.get(job_id)
     if not entry:
         return
@@ -10500,11 +10636,23 @@ async def _execute_recap_background_job(
 
         loop = asyncio.get_running_loop()
         from app.services.downloader import extract_first_url, unshorten_url, is_local_media
+        _reused_parked_local_source: Optional[str] = None
+        if dp_resume and not (phase == "render" and resume_source):
+            _reused_parked_local_source = await _resolve_parked_local_source_path(job_id, job_dir)
         if phase == "render" and resume_source:
             # Phase 2 of the script-review flow: the source is already on
             # disk inside this job's own directory — no re-download, no
             # URL re-validation (it never leaves the server).
             canonical_source_url = str(resume_source)
+        elif _reused_parked_local_source:
+            # Parked-job resume (2026-12-07): reuse the already-downloaded source
+            # video inside this job's own directory — skip yt-dlp completely.
+            canonical_source_url = _reused_parked_local_source
+            logger.info(
+                "Recap job %s: dp_resume reusing local source file %s (skipping yt-dlp)",
+                job_id,
+                _reused_parked_local_source,
+            )
         elif is_local_media(req.url):
             canonical_source_url = str(req.url).strip('\'"')
         else:
@@ -10517,6 +10665,25 @@ async def _execute_recap_background_job(
                 from app.services.url_safety import validate_public_url
 
                 validate_public_url(canonical_source_url)
+
+        # Secondary path (§3.3): on a fresh manual re-run, seed checkpoints from
+        # this SAME user's most recent FAILED/CANCELLED recap within 24 h.
+        if not dp_resume and resume_source is None and user_id:
+            _seed_hash: Optional[str] = None
+            if is_local_media(canonical_source_url):
+                try:
+                    _p_cand = Path(canonical_source_url)
+                    if _p_cand.is_file():
+                        _seed_hash = await asyncio.to_thread(_source_content_hash, _p_cand)
+                except Exception:
+                    _seed_hash = None
+            await _seed_same_user_retry_checkpoints(
+                user_id=user_id,
+                job_id=job_id,
+                job_dir=job_dir,
+                canonical_source_url=canonical_source_url,
+                source_content_hash=_seed_hash,
+            )
 
         # Admin Watermark Controls: read active per-tier toggle at render time
         wm_cfg = get_watermark_config(is_vip)
@@ -10969,6 +11136,7 @@ async def _execute_recap_background_job(
                     RecapParkRequested,
                     RecapFreeQuotaExhaustedError,
                     RecapCloneSynthesisError,
+                    GeminiKeyPoolExhaustedError,
                     PlannerFullModelUnavailableError,
                 ):
                     # Part 1 (#2), Part 2 & Narration Floor D4: NEVER swallow park,
@@ -11726,24 +11894,42 @@ async def _execute_recap_background_job(
         )
         _pinned_sp = getattr(park_req, "pinned_space", None)
         _park_reason_tag = getattr(park_req, "reason_tag", None)
-        if _park_reason_tag == "gpu_congestion":
+        _is_planner_quota_park = _park_reason_tag == _voice_choice.PARK_REASON_PLANNER_QUOTA
+        _park_source_path = getattr(park_req, "source_path", None)
+        if _is_planner_quota_park:
+            _gate_s = 0.0
+            _next_door_s = 60.0
+            _rem_gpu_s = 0.0
+        elif _park_reason_tag == "gpu_congestion":
             _gate_s = 60.0
+            _next_door_s = max(
+                45.0,
+                float(
+                    getattr(park_req, "next_door_s", None)
+                    or _gate_s
+                    or _hf_ledger.DEFAULT_SPACE_GATE_S
+                ),
+            )
+            _rem_gpu_s = round(
+                max(1, _tot_u - _done_u) * _gate_s * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER, 2
+            )
         else:
             _gate_s = await asyncio.to_thread(_hf_ledger.get_space_gate, _pinned_sp)
-        _next_door_s = max(
-            45.0,
-            float(
-                getattr(park_req, "next_door_s", None)
-                or _gate_s
-                or _hf_ledger.DEFAULT_SPACE_GATE_S
-            ),
-        )
-        _rem_gpu_s = round(
-            max(1, _tot_u - _done_u) * _gate_s * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER, 2
-        )
+            _next_door_s = max(
+                45.0,
+                float(
+                    getattr(park_req, "next_door_s", None)
+                    or _gate_s
+                    or _hf_ledger.DEFAULT_SPACE_GATE_S
+                ),
+            )
+            _rem_gpu_s = round(
+                max(1, _tot_u - _done_u) * _gate_s * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER, 2
+            )
         _is_free_recap_park = not bool(is_vip or settings.is_admin(user_id))
         _recap_local_voice_ok = bool(
-            _is_free_recap_park
+            not _is_planner_quota_park
+            and _is_free_recap_park
             and _done_u == 0
             and not bool(locals().get("voxcpm_ref_audio"))
             and _hf_ledger.is_hf_home_key_active_for_user(user_id)
@@ -11762,9 +11948,14 @@ async def _execute_recap_background_job(
                 pinned_space=_pinned_sp,
                 worker_host=_voice_choice.current_worker_host(),
                 tier=_voice_choice.TIER_FREE,
-                park_reason=_voice_choice.PARK_REASON_CONGESTION,
+                park_reason=(
+                    _voice_choice.PARK_REASON_PLANNER_QUOTA
+                    if _is_planner_quota_park
+                    else _voice_choice.PARK_REASON_CONGESTION
+                ),
                 next_door_s=_next_door_s,
                 local_voice_eligible=_recap_local_voice_ok,
+                source_path=_park_source_path,
             )
             if _is_free_recap_park
             else _voice_choice.new_choice_state(
@@ -11774,7 +11965,12 @@ async def _execute_recap_background_job(
                 needed_gpu_s=_rem_gpu_s,
                 pinned_space=_pinned_sp,
                 worker_host=_voice_choice.current_worker_host(),
-                park_reason="gpu_congestion" if _park_reason_tag == "gpu_congestion" else None,
+                park_reason=(
+                    _voice_choice.PARK_REASON_PLANNER_QUOTA
+                    if _is_planner_quota_park
+                    else ("gpu_congestion" if _park_reason_tag == "gpu_congestion" else None)
+                ),
+                source_path=_park_source_path,
             )
         )
         try:
@@ -11814,8 +12010,14 @@ async def _execute_recap_background_job(
                         _dp_state["pinned_space"] = str(_pinned_sp) if _pinned_sp else None
                         _dp_state["worker_host"] = _voice_choice.current_worker_host()
                         _dp_state["tier"] = _voice_choice.TIER_FREE
-                        _dp_state["park_reason"] = _voice_choice.PARK_REASON_CONGESTION
+                        _dp_state["park_reason"] = (
+                            _voice_choice.PARK_REASON_PLANNER_QUOTA
+                            if _is_planner_quota_park
+                            else _voice_choice.PARK_REASON_CONGESTION
+                        )
                         _dp_state["next_door_s"] = round(_next_door_s, 2)
+                        if _park_source_path:
+                            _dp_state["source_path"] = str(_park_source_path)
                         if _recap_local_voice_ok:
                             _dp_state["local_voice_eligible"] = True
                         else:
@@ -11830,8 +12032,12 @@ async def _execute_recap_background_job(
                         _dp_state["needed_gpu_s"] = _rem_gpu_s
                         _dp_state["pinned_space"] = str(_pinned_sp) if _pinned_sp else None
                         _dp_state["worker_host"] = _voice_choice.current_worker_host()
-                        if _park_reason_tag == "gpu_congestion":
+                        if _is_planner_quota_park:
+                            _dp_state["park_reason"] = _voice_choice.PARK_REASON_PLANNER_QUOTA
+                        elif _park_reason_tag == "gpu_congestion":
                             _dp_state["park_reason"] = "gpu_congestion"
+                        if _park_source_path:
+                            _dp_state["source_path"] = str(_park_source_path)
                         _dp_repark = True
                     _dp_res = await session.execute(
                         update(Job)
@@ -11937,7 +12143,10 @@ async def _execute_recap_background_job(
                     _dp_repark,
                 )
             entry["status"] = "WAITING_CHOICE"
-            entry["progress_label"] = t("dp_parked_label", _dp_lang)
+            entry["progress_label"] = t(
+                "dp_parked_label_planner" if _is_planner_quota_park else "dp_parked_label",
+                _dp_lang,
+            )
             entry["voice_choice"] = _serialize_voice_choice_meta(_dp_state, _dp_lang)
             await _persist_recap_credits_charged(entry)
             try:
@@ -12075,7 +12284,7 @@ async def _execute_recap_background_job(
                     eta=_eta_str,
                     bal=_bal_str,
                 )
-        elif isinstance(e, PlannerFullModelUnavailableError):
+        elif isinstance(e, GeminiKeyPoolExhaustedError):
             display_err = t("recap_failure_reason_planner_congestion", _err_lang)
         elif isinstance(e, RecapCloneSynthesisError):
             _low_ce = str(e).lower()
