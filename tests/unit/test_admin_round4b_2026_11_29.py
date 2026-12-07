@@ -225,7 +225,7 @@ console.log(JSON.stringify({{ onlyMy, onlyEn, enLeaks, r4bTitle: ctx.__tr.my.adm
     assert res["onlyMy"] == []
     assert res["onlyEn"] == []
     assert res["enLeaks"] == []
-    assert res["r4bTitle"] == "🛡️ စီမံခန့်ခွဲမှု"
+    assert res["r4bTitle"] == "စီမံခန့်ခွဲမှု"
     assert MYANMAR_RE.search(res["r4bDevWarn"])
 
 

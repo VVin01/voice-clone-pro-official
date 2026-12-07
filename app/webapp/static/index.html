@@ -2069,9 +2069,11 @@
 
             <!-- ════ TAB 3: DOWNLOADER ════ -->
             <section id="tab-downloader" class="tab-pane">
-                <div class="pane-header">
-                    <button type="button" class="vcp-subview-back-btn" onclick="switchTab('tab-home')" data-i18n="btn_back_home">← ပင်မသို့</button>
-                    <h2 data-i18n="dl_title">ဗီဒီယို ဒေါင်းလုဒ်</h2>
+                <div class="pane-header vcp-pane-header">
+                    <div class="vcp-pane-header-left">
+                        <button type="button" class="vcp-subview-back-btn" onclick="switchTab('tab-home')" data-i18n-aria="btn_back_home" data-i18n-title="btn_back_home" aria-label="ပင်မသို့"><svg class="vcp-hdr-svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
+                        <h2 data-i18n="dl_title">ဗီဒီယို ဒေါင်းလုဒ်</h2>
+                    </div>
                 </div>
 
                 <div class="card glass vcp-card dl-search-card">
@@ -2237,20 +2239,22 @@
 
             <!-- ════ TAB 5: HISTORY HUB (all creations in one place) ════ -->
             <section id="tab-history" class="tab-pane">
-                <div class="pane-header">
-                    <button type="button" class="vcp-subview-back-btn" onclick="switchTab('tab-home')" data-i18n="btn_back_home">← ပင်မသို့</button>
-                    <h2 data-i18n="history_title">📜 မှတ်တမ်း</h2>
+                <div class="pane-header vcp-pane-header">
+                    <div class="vcp-pane-header-left">
+                        <button type="button" class="vcp-subview-back-btn" onclick="switchTab('tab-home')" data-i18n-aria="btn_back_home" data-i18n-title="btn_back_home" aria-label="ပင်မသို့"><svg class="vcp-hdr-svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
+                        <h2 data-i18n="history_title">မှတ်တမ်း</h2>
+                    </div>
+                    <button type="button" id="hub-refresh-btn" class="vcp-hdr-icon-btn hub-refresh-btn" onclick="refreshUserHistory()" data-i18n-aria="btn_refresh" data-i18n-title="btn_refresh" aria-label="ပြန်စစ်မည်"><svg class="vcp-hdr-svg hub-refresh-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></button>
                 </div>
 
                 <div class="hub-filter-row" role="tablist" data-i18n-aria="history_filter_aria" aria-label="History filter">
-                    <button type="button" class="filter-chip hub-filter-chip vcp-chip active" data-hub-filter="all" onclick="setHubHistoryFilter('all')"><span data-i18n="history_filter_all">အားလုံး</span></button>
-                    <button type="button" class="filter-chip hub-filter-chip vcp-chip" data-hub-filter="VOICE_CLONE" onclick="setHubHistoryFilter('VOICE_CLONE')"><span data-i18n="history_filter_voice">🎙️ အသံ</span></button>
-                    <button type="button" class="filter-chip hub-filter-chip vcp-chip" data-hub-filter="TTS" onclick="setHubHistoryFilter('TTS')"><span data-i18n="history_filter_tts">🎧 TTS</span></button>
-                    <button type="button" class="filter-chip hub-filter-chip vcp-chip" data-hub-filter="RECAP" onclick="setHubHistoryFilter('RECAP')"><span data-i18n="history_filter_recap">🎬 Recap</span></button>
-                    <button type="button" class="filter-chip vcp-chip hub-refresh-chip" onclick="loadUserHistory()" title="ပြန်စစ်မည်" data-i18n-title="btn_refresh" data-i18n-aria="btn_refresh" aria-label="ပြန်စစ်မည်"><span aria-hidden="true">🔄</span><span data-i18n="btn_refresh">ပြန်စစ်မည်</span></button>
+                    <button type="button" class="filter-chip hub-filter-chip vcp-chip active" role="tab" aria-selected="true" data-hub-filter="all" onclick="setHubHistoryFilter('all')"><span data-i18n="history_filter_all">အားလုံး</span></button>
+                    <button type="button" class="filter-chip hub-filter-chip vcp-chip" role="tab" aria-selected="false" data-hub-filter="VOICE_CLONE" onclick="setHubHistoryFilter('VOICE_CLONE')"><span class="hub-chip-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg></span><span data-i18n="history_filter_voice">အသံ</span></button>
+                    <button type="button" class="filter-chip hub-filter-chip vcp-chip" role="tab" aria-selected="false" data-hub-filter="TTS" onclick="setHubHistoryFilter('TTS')"><span class="hub-chip-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></svg></span><span data-i18n="history_filter_tts">TTS</span></button>
+                    <button type="button" class="filter-chip hub-filter-chip vcp-chip" role="tab" aria-selected="false" data-hub-filter="RECAP" onclick="setHubHistoryFilter('RECAP')"><span class="hub-chip-ico" aria-hidden="true"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 7.5h4"/><path d="M3 12h18"/><path d="M3 16.5h4"/><path d="M17 3v18"/><path d="M17 7.5h4"/><path d="M17 16.5h4"/></svg></span><span data-i18n="history_filter_recap">Recap</span></button>
                 </div>
 
-                <p class="history-expiry-note vcp-history-retention-bar mt-2" data-i18n="history_expiry_note">⏱️ ဖိုင်များကို ၂၄ နာရီအထိ သိမ်းထားပြီး ကျော်လွန်ပါက အလိုအလျောက် ဖျက်ပါမည်</p>
+                <p class="history-expiry-note vcp-history-retention-bar mt-2"><svg class="hub-retention-clock-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg><span data-i18n="history_expiry_note">ဖိုင်များကို ၂၄ နာရီအထိ သိမ်းထားပါမည်</span></p>
 
                 <div id="hub-history-stage" class="hub-history-stage mt-3" data-ui-state="loading">
                     <div class="vcp-ui-state-slot vcp-state-loading hub-state-skeletons" data-state-view="loading" aria-busy="true">
@@ -2260,7 +2264,7 @@
                         <p class="text-muted" data-i18n="history_loading">မှတ်တမ်း ရယူနေပါတယ်…</p>
                     </div>
                     <div class="vcp-ui-state-slot vcp-state-empty vcp-card hub-empty-state-card" data-state-view="empty">
-                        <div class="hub-state-emoji" aria-hidden="true">📜</div>
+                        <div class="hub-state-emoji hub-state-svg-tile" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div>
                         <p class="hub-state-text vcp-card__title" data-i18n="history_empty">လွန်ခဲ့သော ၂၄ နာရီအတွင်း ဖန်တီးမှု မရှိသေးပါ</p>
                         <p class="vcp-card__subtitle hub-state-sub" data-i18n="history_empty_hint">Voice Studio သို့မဟုတ် Recap Maker တွင် ပထမဆုံး ဖန်တီးမှု စတင်လိုက်ပါ</p>
                         <div class="hub-empty-ctas">
@@ -2269,7 +2273,7 @@
                         </div>
                     </div>
                     <div class="vcp-ui-state-slot vcp-state-error vcp-card hub-error-state-card" data-state-view="error">
-                        <div class="hub-state-emoji" aria-hidden="true">⚠️</div>
+                        <div class="hub-state-emoji hub-state-svg-tile" aria-hidden="true"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></div>
                         <p class="hub-state-text vcp-state-msg" data-i18n="history_error">မှတ်တမ်း ရယူ၍ မရပါ။ ခဏနေ၍ ပြန်စမ်းကြည့်ပါ။</p>
                         <button type="button" class="vcp-btn vcp-btn--glass vcp-btn--sm vcp-state-retry-btn" onclick="loadUserHistory()" data-i18n="history_retry">🔄 ပြန်စမ်းမည်</button>
                     </div>
@@ -2279,9 +2283,11 @@
 
             <!-- ════ TAB: PROFILE SUB-VIEW ════ -->
             <section id="tab-profile" class="tab-pane">
-                <div class="pane-header">
-                    <button type="button" class="vcp-subview-back-btn" onclick="switchTab('tab-home')" data-i18n="btn_back_home">← ပင်မသို့</button>
-                    <h2 data-i18n="profile_title">👤 ကျွန်ုပ်၏ အကောင့်</h2>
+                <div class="pane-header vcp-pane-header">
+                    <div class="vcp-pane-header-left">
+                        <button type="button" class="vcp-subview-back-btn" onclick="switchTab('tab-home')" data-i18n-aria="btn_back_home" data-i18n-title="btn_back_home" aria-label="ပင်မသို့"><svg class="vcp-hdr-svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
+                        <h2 data-i18n="profile_title">ကျွန်ုပ်၏ အကောင့်</h2>
+                    </div>
                 </div>
 
                 <!-- 1. Identity Block (renders only fields present in loaded user state) -->
@@ -2414,7 +2420,7 @@
             <section id="tab-admin" class="tab-pane hidden">
                 <div class="pane-header">
                     <div class="pane-title-row">
-                        <h2 data-i18n="admin_title">🛡️ စီမံခန့်ခွဲမှု</h2>
+                        <h2 data-i18n="admin_title">စီမံခန့်ခွဲမှု</h2>
                         <span class="badge-studio gold" data-i18n="adm_role_badge">စီမံသူ</span>
                     </div>
                     <p data-i18n="admin_subtitle">စနစ် အခြေအနေ၊ ပြေစာ စစ်ဆေးမှုနှင့် အသုံးပြုသူ စီမံခန့်ခွဲမှု — အားလုံး တစ်နေရာတည်းမှာ</p>
@@ -4198,9 +4204,11 @@
 
             <!-- ════ SUB-VIEW: RECAP JOB PROGRESS (Round 15 Part C) ════ -->
             <section id="tab-recap-job" class="tab-pane">
-                <div class="pane-header">
-                    <button type="button" class="vcp-subview-back-btn" id="btn-recap-job-back" onclick="backToStudio('recap')" data-i18n="recap_job_back_btn">← ပြန်သွားမည်</button>
-                    <h2 data-i18n="recap_job_view_title">🎬 အလုပ် အခြေအနေ</h2>
+                <div class="pane-header vcp-pane-header">
+                    <div class="vcp-pane-header-left">
+                        <button type="button" class="vcp-subview-back-btn" id="btn-recap-job-back" onclick="backToStudio('recap')" data-i18n-aria="recap_job_back_btn" data-i18n-title="recap_job_back_btn" aria-label="ပြန်သွားမည်"><svg class="vcp-hdr-svg" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
+                        <h2 data-i18n="recap_job_view_title">အလုပ် အခြေအနေ</h2>
+                    </div>
                 </div>
                 <div class="card glass vcp-card progress-card recap-job-progress-card hidden" id="recap-progress-box">
                     <div class="recap-job-title-row hidden" id="recap-job-title"></div>
@@ -4539,6 +4547,14 @@
             </div>
             <button type="button" class="floating-alert-action" id="floating-alert-btn" data-i18n="alert_btn_view">ကြည့်မည်</button>
             <button type="button" class="floating-alert-close" onclick="closeFloatingAlert()"><svg class="vcp-glyph-svg vcp-glyph-x" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+        </div>
+    </div>
+
+    <!-- ════ HISTORY ITEM DETAIL BOTTOM SHEET ════ -->
+    <div id="hub-detail-sheet-backdrop" class="hub-sheet-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="hub-sheet-title" onclick="if (event.target === this) closeHistorySheet()">
+        <div id="hub-detail-sheet-panel" class="hub-sheet-panel">
+            <div class="hub-sheet-handle" aria-hidden="true"></div>
+            <div id="hub-detail-sheet-content" class="hub-sheet-content"></div>
         </div>
     </div>
 

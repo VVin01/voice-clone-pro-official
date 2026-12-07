@@ -233,7 +233,7 @@ async def test_part_c_user_me_payload_unchanged_and_route_rate_limited(db_sessio
 def test_part_d_profile_single_language_headings_and_ledger_pills():
     tr = _load_translations()
     expected_my = {
-        "profile_title": "👤 ကျွန်ုပ်၏ အကောင့်",
+        "profile_title": "ကျွန်ုပ်၏ အကောင့်",
         "profile_wallet_orders_title": "💼 ဝယ်ယူမှုများ နှင့် မှတ်တမ်း",
         "vip_orders_title": "🧾 ဝယ်ယူမှု မှတ်တမ်း",
         "vip_tx_title": "📒 အသုံးစာရင်း",

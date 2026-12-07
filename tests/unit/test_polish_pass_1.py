@@ -201,7 +201,7 @@ console.log(JSON.stringify({{ rowFresh }}));
     assert proc.returncode == 0, proc.stderr
     res = json.loads(proc.stdout.strip())
     assert "vcp-badge-info" in res["rowFresh"]
-    assert "⏳" in res["rowFresh"]
+    assert "hub-clock-svg" in res["rowFresh"] and "hub-retention-pill" in res["rowFresh"]
     assert "နာရီ ကျန်" in res["rowFresh"]
 
 

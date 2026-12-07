@@ -323,7 +323,7 @@ def test_bb3_tts_badge_key_in_both_locales():
 def test_bb3_history_and_admin_surfaces_label_tts():
     hub = _between(APP_JS, "function hubHistoryRowHtml", "function renderHistoryHub")
     assert 'j.job_type === "TTS"' in hub
-    assert '"🎧"' in hub and 't("job_badge_tts")' in hub
+    assert "isTts" in hub and "svgHead" in hub
     # Admin: user-detail jobs & ledger/jobs unified card in admin.js.
     admin_js = (ROOT / "app/webapp/static/js/admin.js").read_text(encoding="utf-8")
     assert APP_JS.count("badge-tts") + admin_js.count("badge-tts") >= 3

@@ -3708,6 +3708,7 @@ function pauseInactiveTabMedia(activeTabId) {
 
 function switchTab(tabId) {
     if (typeof closeHeaderPopovers === "function") closeHeaderPopovers();
+    if (tabId !== "tab-history" && typeof closeHistorySheet === "function") closeHistorySheet();
     pauseInactiveTabMedia(tabId);
     const navButtons = document.querySelectorAll(".nav-item");
     const targetBtn = document.querySelector(`.nav-item[data-tab="${tabId}"]`);
@@ -13857,45 +13858,204 @@ function openHistoryHub() {
 window.openHistoryHub = openHistoryHub;
 
 function setHubHistoryFilter(filter) {
+    if (typeof closeHistorySheet === "function") closeHistorySheet();
     hubHistoryFilter = filter || "all";
     document.querySelectorAll(".hub-filter-chip").forEach(c => {
-        c.classList.toggle("active", c.getAttribute("data-hub-filter") === hubHistoryFilter);
+        const active = c.getAttribute("data-hub-filter") === hubHistoryFilter;
+        c.classList.toggle("active", active);
+        c.setAttribute("aria-selected", active ? "true" : "false");
     });
     renderHistoryHub();
 }
 window.setHubHistoryFilter = setHubHistoryFilter;
 
+function stopHistorySheetAudio() {
+    const scope = document.getElementById("hub-detail-sheet-content");
+    if (!scope) return;
+    scope.querySelectorAll("audio").forEach(audio => {
+        try { audio.pause(); } catch (e) {}
+        try { if (audio.currentTime) audio.currentTime = 0; } catch (e) {}
+    });
+    const playBtn = scope.querySelector(".hub-sheet-play-btn");
+    if (playBtn) {
+        playBtn.classList.remove("is-playing");
+        playBtn.setAttribute("aria-pressed", "false");
+        const pIco = playBtn.querySelector(".hub-ico-play");
+        const sIco = playBtn.querySelector(".hub-ico-pause");
+        if (pIco) pIco.classList.remove("hidden");
+        if (sIco) sIco.classList.add("hidden");
+    }
+}
+window.stopHistorySheetAudio = stopHistorySheetAudio;
+
+function closeHistorySheet() {
+    stopHistorySheetAudio();
+    hubOpenDetailId = null;
+    const backdrop = document.getElementById("hub-detail-sheet-backdrop");
+    if (backdrop) backdrop.classList.add("hidden");
+    const content = document.getElementById("hub-detail-sheet-content");
+    if (content) content.innerHTML = "";
+    document.querySelectorAll("#hub-history-list .hub-row").forEach(row => {
+        row.classList.remove("open", "selected");
+        const btnMain = row.querySelector(".hub-row-main");
+        if (btnMain) btnMain.setAttribute("aria-expanded", "false");
+    });
+}
+window.closeHistorySheet = closeHistorySheet;
+
+async function refreshUserHistory() {
+    haptic("light");
+    const icon = document.querySelector("#hub-refresh-btn .hub-refresh-svg");
+    if (icon) {
+        icon.classList.remove("hub-refresh-spin");
+        void icon.offsetWidth;
+        icon.classList.add("hub-refresh-spin");
+    }
+    const list = document.getElementById("hub-history-list");
+    if (list) list.classList.add("hub-list-refreshing");
+    try {
+        await loadUserHistory();
+    } finally {
+        if (list) setTimeout(() => list.classList.remove("hub-list-refreshing"), 220);
+    }
+}
+window.refreshUserHistory = refreshUserHistory;
+
 function toggleHistoryDetail(jobId) {
     haptic("light");
-    hubOpenDetailId = (hubOpenDetailId === jobId) ? null : jobId;
-    document.querySelectorAll("#hub-history-list .hub-row").forEach(row => {
-        const open = row.getAttribute("data-job-id") === hubOpenDetailId;
-        row.classList.toggle("open", open);
-        const det = row.querySelector(".hub-detail");
-        if (det) det.classList.toggle("hidden", !open);
-        const btnMain = row.querySelector(".hub-row-main");
+    stopHistorySheetAudio();
+    if (!jobId || hubOpenDetailId === jobId) {
+        closeHistorySheet();
+        return;
+    }
+    const job = (hubHistoryCache || []).find(h => String(h.id) === String(jobId));
+    if (!job) {
+        closeHistorySheet();
+        return;
+    }
+    hubOpenDetailId = job.id;
+    document.querySelectorAll("#hub-history-list .hub-row").forEach(r => {
+        const open = r.getAttribute("data-job-id") === String(hubOpenDetailId);
+        r.classList.toggle("open", open);
+        r.classList.toggle("selected", open);
+        const btnMain = r.querySelector(".hub-row-main");
         if (btnMain) btnMain.setAttribute("aria-expanded", open ? "true" : "false");
-        if (open) wireHubDetailAudio(row);
     });
+    const backdrop = document.getElementById("hub-detail-sheet-backdrop");
+    const row = document.getElementById("hub-detail-sheet-content");
+    if (row && backdrop) {
+        row.innerHTML = hubHistoryDetailHtml(job);
+        backdrop.classList.remove("hidden");
+        wireHubDetailAudio(row);
+    }
 }
 window.toggleHistoryDetail = toggleHistoryDetail;
 
-// Lazy-load History audio only when interacted with (saves multi-MB egress on row expand)
+if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && hubOpenDetailId !== null) {
+            closeHistorySheet();
+        }
+    });
+}
+
+// Lazy-load History audio only when interacted with (saves multi-MB egress on row tap)
 function wireHubDetailAudio(scope) {
     if (!scope) return;
+    const fmtClock = (sec) => {
+        if (!Number.isFinite(sec) || sec < 0) return "0:00";
+        const m = Math.floor(sec / 60);
+        const s = Math.floor(sec % 60);
+        return `${m}:${s < 10 ? "0" : ""}${s}`;
+    };
     scope.querySelectorAll("audio[data-auth-src]").forEach(audio => {
-        if (audio.getAttribute("src") || audio.dataset.lazyWired) return;
+        if (audio.dataset.lazyWired) return;
         audio.dataset.lazyWired = "1";
         const url = audio.getAttribute("data-auth-src");
-        if (/[?&]t=/.test(url || "")) { audio.preload = "none"; audio.src = url; return; }
+        const player = audio.closest(".hub-sheet-player") || scope;
+        const playBtn = player ? player.querySelector(".hub-sheet-play-btn") : null;
+        const bar = player ? player.querySelector(".hub-sheet-audio-bar") : null;
+        const fill = player ? player.querySelector(".hub-sheet-audio-fill") : null;
+        const curEl = player ? player.querySelector(".hub-sheet-audio-cur") : null;
+        const durEl = player ? player.querySelector(".hub-sheet-audio-dur") : null;
+
+        const syncPlayVisual = (playing) => {
+            if (!playBtn) return;
+            playBtn.classList.toggle("is-playing", !!playing);
+            playBtn.setAttribute("aria-pressed", playing ? "true" : "false");
+            const pIco = playBtn.querySelector(".hub-ico-play");
+            const sIco = playBtn.querySelector(".hub-ico-pause");
+            if (pIco) pIco.classList.toggle("hidden", !!playing);
+            if (sIco) sIco.classList.toggle("hidden", !playing);
+        };
+
         const load = async () => {
-            if (audio.getAttribute("src") || audio.dataset.loading) return;
-            audio.dataset.loading = "1";
-            if (await setAuthMediaSource(audio, url)) { audio.play().catch(() => {}); }
-            delete audio.dataset.loading;
+            if (!audio.getAttribute("src")) {
+                if (audio.dataset.loading) return;
+                audio.dataset.loading = "1";
+                try {
+                    if (/[?&]t=/.test(url || "")) {
+                        audio.preload = "none";
+                        audio.src = url;
+                    } else if (typeof setAuthMediaSource === "function") {
+                        await setAuthMediaSource(audio, url);
+                    }
+                } finally {
+                    delete audio.dataset.loading;
+                }
+            }
+            if (audio.getAttribute("src")) {
+                audio.play().catch(() => { syncPlayVisual(false); });
+            }
         };
         audio.addEventListener("pointerdown", load, { once: true });
         audio.addEventListener("focus", load, { once: true });
+
+        audio.addEventListener("loadedmetadata", () => {
+            if (durEl && Number.isFinite(audio.duration) && audio.duration > 0) {
+                durEl.textContent = fmtClock(audio.duration);
+            }
+        });
+        audio.addEventListener("timeupdate", () => {
+            const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
+            if (curEl) curEl.textContent = fmtClock(audio.currentTime || 0);
+            if (fill && dur > 0) {
+                fill.style.width = `${Math.min(100, Math.max(0, (audio.currentTime / dur) * 100))}%`;
+            }
+        });
+        audio.addEventListener("play", () => syncPlayVisual(true));
+        audio.addEventListener("pause", () => syncPlayVisual(false));
+        audio.addEventListener("ended", () => {
+            syncPlayVisual(false);
+            if (fill) fill.style.width = "0%";
+            if (curEl) curEl.textContent = "0:00";
+        });
+
+        if (playBtn) {
+            playBtn.addEventListener("click", () => {
+                if (!audio.paused) {
+                    audio.pause();
+                } else {
+                    load();
+                }
+            });
+        }
+        if (bar) {
+            bar.addEventListener("click", (ev) => {
+                const rect = bar.getBoundingClientRect();
+                if (!rect || !rect.width) return;
+                const ratio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+                if (Number.isFinite(audio.duration) && audio.duration > 0) {
+                    audio.currentTime = ratio * audio.duration;
+                    if (fill) fill.style.width = `${ratio * 100}%`;
+                    if (curEl) curEl.textContent = fmtClock(audio.currentTime);
+                }
+            });
+        }
+        if (/[?&]t=/.test(url || "")) {
+            audio.preload = "none";
+            audio.src = url;
+        }
     });
 }
 
@@ -13961,152 +14121,92 @@ function computeHistoryExpiryState(j) {
 }
 window.computeHistoryExpiryState = computeHistoryExpiryState;
 
-// Detail block shown when a hub row is tapped. It reuses the exact same
+// Bottom sheet content shown when a hub row is tapped.
 function hubHistoryDetailHtml(j) {
-    const isRecap = j.job_type === "RECAP";
+    const isRecap = j.job_type === "RECAP", isTts = j.job_type === "TTS";
     const exp = computeHistoryExpiryState(j);
-    let inner = "";
-    if (exp.expiresSoon && !exp.expired && j.status === "SUCCESS") {
-        inner += `<div class="history-item-body hub-expires-soon-banner">${escapeHtml(tf("hist_expires_soon_banner", { time: exp.timeText }))}</div>`;
-    }
-    if (j.fallback_used) {
-        // Round-6 P3: the API has carried fallback_used all along
-        // (round-4 F-G) but History never rendered it — a degraded
-        // result looked identical to a genuine one.
-        const fbNote = isRecap
-            ? tf("recap_fallback_note", { count: (j.fallback_segments || []).length || 1 })
-            : t("voice_fallback_notice");
-        inner += `<div class="history-item-body hub-fallback-note">⚠️ ${escapeHtml(fbNote)}</div>`;
-    }
-    if (!isRecap && j.reference_trimmed) {
-        // Batch BU: the persisted reference auto-trim disclosure,
-        // mirroring the fallback note above (voice jobs only).
-        inner += `<div class="history-item-body hub-fallback-note">✂️ ${escapeHtml(t("voice_ref_trim_notice"))}</div>`;
-    }
-    if (isRecap && j.parts_count && j.parts_count > 1) {
-        inner += `<div class="history-item-body">${escapeHtml(tf("recap_segmented_cost", { parts: j.parts_count, credits: (j.credits_charged ?? j.parts_count) }))}</div>`;
-    }
-    // Batch K: the per-job receipt — every completed recap shows the
-    if (isRecap && j.status === "SUCCESS" && !(j.parts_count > 1)
-        && typeof j.credits_charged === "number" && j.credits_charged > 0) {
-        inner += `<div class="history-item-body">${escapeHtml(tf("recap_cost_charged_line", { credits: j.credits_charged }))}</div>`;
-    }
-    if (isRecap && j.status === "FAILED" && j.credit_refunded) {
-        inner += `<div class="history-item-body">${escapeHtml(tf("recap_refunded_line", { credits: j.credits_refunded || j.credits_charged || 1 }))}</div>`;
-    }
+    const svg = (sz, b) => `<svg width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
+    const stripE = (v) => String(v || "").replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]+\s*/u, "");
+    const typeSvg = isRecap
+        ? svg(15, '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M3 7.5h4M3 12h18M3 16.5h4M17 3v18M17 7.5h4M17 16.5h4"/>')
+        : isTts
+            ? svg(15, '<path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/>')
+            : svg(15, '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>');
+    const svgPlay = '<svg class="hub-ico-play" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg>';
+    const svgPause = '<svg class="hub-ico-pause hidden" width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
+    const svgSend = svg(13, '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>');
+    const svgDl = svg(12, '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>');
+    const svgTrash = svg(12, '<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>');
+    const svgRerun = svg(12, '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5"/>');
+    const svgClose = svg(14, '<path d="M18 6 6 18M6 6l12 12"/>');
+    const snippet = j.input_snippet || (isRecap ? t("home_recent_fallback_recap") : isTts ? t("home_recent_fallback_tts") : t("home_recent_fallback_voice"));
+    const durText = formatJobDuration(j);
+    const rawSec = Number(j.seconds_consumed || j.duration_seconds || j.seconds_estimated || 0);
+    const clockDur = Number.isFinite(rawSec) && rawSec > 0 ? `${Math.floor(Math.round(rawSec) / 60)}:${String(Math.round(rawSec) % 60).padStart(2, "0")}` : "0:00";
+    const ageText = (() => { try { if (!j.created_at) return j.time_ago || ""; const r = String(j.created_at).trim(); const ms = Date.parse(/Z$|[+-]\d{2}:?\d{2}$/i.test(r) ? r : r + "Z"); if (Number.isNaN(ms)) return j.time_ago || ""; const d = Math.max(0, Math.floor((Date.now() - ms) / 1000)); return d < 60 ? t("time_ago_just_now") : d < 3600 ? tf("time_ago_m", { n: Math.floor(d / 60) }) : d < 86400 ? tf("time_ago_h", { n: Math.floor(d / 3600) }) : tf("time_ago_d", { n: Math.floor(d / 86400) }); } catch (e) { return j.time_ago || ""; } })();
+    const safeId = escapeHtml(String(j.id || ""));
+    let inner = `<div class="hub-sheet-head"><div class="hub-sheet-head-left"><div class="hub-sheet-icon-tile">${typeSvg}</div><div class="hub-sheet-head-text"><div id="hub-sheet-title" class="hub-sheet-title">${escapeHtml(snippet)}</div><div class="hub-sheet-meta">${escapeHtml([durText, ageText].filter(Boolean).join(" · "))}</div></div></div><button type="button" class="hub-sheet-close-btn" onclick="closeHistorySheet()" aria-label="${escapeHtml(t("hist_sheet_close_aria"))}">${svgClose}</button></div>`;
+    if (exp.expiresSoon && !exp.expired && j.status === "SUCCESS") inner += `<div class="history-item-body hub-expires-soon-banner">${escapeHtml(tf("hist_expires_soon_banner", { time: exp.timeText }))}</div>`;
+    if (j.fallback_used) inner += `<div class="history-item-body hub-fallback-note">${escapeHtml(isRecap ? tf("recap_fallback_note", { count: (j.fallback_segments || []).length || 1 }) : t("voice_fallback_notice"))}</div>`;
+    if (!isRecap && j.reference_trimmed) inner += `<div class="history-item-body hub-fallback-note">${escapeHtml(t("voice_ref_trim_notice"))}</div>`;
+    if (isRecap && j.parts_count && j.parts_count > 1) inner += `<div class="history-item-body hub-sheet-note">${escapeHtml(tf("recap_segmented_cost", { parts: j.parts_count, credits: (j.credits_charged ?? j.parts_count) }))}</div>`;
+    if (isRecap && j.status === "SUCCESS" && !(j.parts_count > 1) && typeof j.credits_charged === "number" && j.credits_charged > 0) inner += `<div class="history-item-body hub-sheet-note">${escapeHtml(tf("recap_cost_charged_line", { credits: j.credits_charged }))}</div>`;
+    if (isRecap && j.status === "FAILED" && j.credit_refunded) inner += `<div class="history-item-body hub-sheet-note">${escapeHtml(tf("recap_refunded_line", { credits: j.credits_refunded || j.credits_charged || 1 }))}</div>`;
     if (isRecap && j.recap_settings) {
-        // R40 item 13: compact settings summary from the persisted
-        // recap_config (engine / voice / subtitle position / style /
-        // font) so the user — and support — can see what a render used.
-        const s = j.recap_settings;
-        const parts = [];
+        const s = j.recap_settings, parts = [];
+        const pctOf = (v) => Math.round(v <= 1 ? v * 100 : v);
         if (s.engine) parts.push(s.engine === "gemini" ? "Gemini" : s.engine === "edge" ? "Edge" : "Smart Sync");
         if (s.gemini_voice || s.voice) parts.push(s.gemini_voice || s.voice);
         if (s.story_style) parts.push(s.story_style);
         if (s.sub_style) parts.push(s.sub_style);
         if (s.sub_font) parts.push(s.sub_font);
-        // Final-audit batch M: the persisted config stores sub_y /
-        // blur_y as INTEGER percents (85 — the recap form's sliders
-        // are 0-100), so multiplying by 100 rendered "8500%". Show
-        // the stored percent as-is; a legacy fraction (0.85) is
-        // still handled defensively.
-        const pctOf = (v) => Math.round(v <= 1 ? v * 100 : v);
-        // Batch AK: AK jobs carry the bottom margin — label it as
-        // what it is; pre-AK jobs keep the centre-% line.
         if (typeof s.sub_bottom_margin === "number") parts.push(tf("hist_sub_margin_lbl", { pct: pctOf(s.sub_bottom_margin) }));
         else if (typeof s.sub_y === "number") parts.push(tf("hist_sub_pos_lbl", { pct: pctOf(s.sub_y) }));
         if (typeof s.blur_y === "number") parts.push(tf("hist_blur_pos_lbl", { pct: pctOf(s.blur_y) }));
-        if (parts.length) {
-            inner += `<div class="history-item-body hub-settings-summary">⚙️ ${escapeHtml(parts.join(" · "))}</div>`;
-        }
+        if (parts.length) inner += `<div class="history-item-body hub-settings-summary">${escapeHtml(parts.join(" · "))}</div>`;
     }
-    let actions = "";
-    if (isRecap && j.script_ready) {
-        // Batch N: a job PARKED at script review — its row reads
-        // RUNNING but nothing is rendering; it waits for the user's
-        // review and auto-refunds if left unreviewed for 24h. Offer
-        // the same review action the Track poller opens, plus
-        // cancel / re-run prefill / delete like the other states
-        // (delete answers the server's terminal-only 409 as a toast
-        // while the job is still parked — cancel is the way out).
+    const delBtn = `<button type="button" onclick="deleteHistoryItem('${safeId}')" class="hub-sheet-btn hub-sheet-btn--danger">${svgTrash}<span>${escapeHtml(t("hist_sheet_delete"))}</span></button>`;
+    const rerunBtn = (isRecap && j.recap_config) ? `<button type="button" onclick="rerunRecapFromHistory('${safeId}')" class="hub-sheet-btn hub-sheet-btn--secondary hub-sheet-btn--flex">${svgRerun}<span>${escapeHtml(t("hist_sheet_rerun"))}</span></button>` : "";
+    if (isRecap && (j.script_ready || j.status === "WAITING_CHOICE")) {
         let parkedNote = t("hist_script_ready_badge");
-        if (j.script_ready_at) {
-            const parkedMs = Date.parse(j.script_ready_at);
-            if (!Number.isNaN(parkedMs)) {
-                const hoursLeft = Math.max(0, Math.ceil(24 - (Date.now() - parkedMs) / 3600000));
-                parkedNote += " · " + tf("hist_script_ready_expires", { hours: hoursLeft });
-            }
-        }
-        actions = `<span class="vcp-badge vcp-badge-warning">📝 ${escapeHtml(parkedNote)}</span>`;
-        actions += ` <button type="button" onclick="openRecapScriptEditor('${j.id}')" class="history-dl-link">${t("btn_review_script")}</button>`;
-        actions += ` <button type="button" onclick="cancelRecapJob('${j.id}')" class="history-dl-link">${t("btn_cancel_job")}</button>`;
-        if (j.recap_config) {
-            actions += ` <button type="button" onclick="rerunRecapFromHistory('${j.id}')" class="history-dl-link">${t("btn_rerun_recap")}</button>`;
-        }
-        actions += ` <button type="button" onclick="deleteHistoryItem('${j.id}')" class="history-dl-link">${t("btn_delete_history")}</button>`;
+        if (j.script_ready_at) { const pMs = Date.parse(j.script_ready_at); if (!Number.isNaN(pMs)) parkedNote += " · " + tf("hist_script_ready_expires", { hours: Math.max(0, Math.ceil(24 - (Date.now() - pMs) / 3600000)) }); }
+        inner += `<div class="hub-sheet-status-row"><span class="vcp-badge vcp-badge-warning">${escapeHtml(parkedNote)}</span></div><div class="hub-sheet-actions"><button type="button" onclick="closeHistorySheet(); openRecapScriptEditor('${safeId}')" class="hub-sheet-btn hub-sheet-btn--primary hub-sheet-btn--full"><span>${escapeHtml(stripE(t("btn_review_script")))}</span></button><div class="hub-sheet-footer-row"><button type="button" onclick="closeHistorySheet(); cancelRecapJob('${safeId}')" class="hub-sheet-btn hub-sheet-btn--secondary hub-sheet-btn--flex"><span>${escapeHtml(stripE(t("btn_cancel_job")))}</span></button>${rerunBtn}${delBtn}</div></div>`;
     } else if (j.status === "FAILED") {
-        actions = `<span class="vcp-badge vcp-badge-danger">${isRecap ? t("hist_failed_recap") : t("hist_failed")}</span>`;
-        // Batch L: one-tap retry (hidden when the server says the
-        // source is gone — the note explains instead), re-run prefill
-        // and delete for recap items; delete for every terminal item.
+        inner += `<div class="hub-sheet-status-row"><span class="vcp-badge vcp-badge-danger">${escapeHtml(t("status_badge_failed"))}</span></div>`;
+        if (j.error_message) inner += `<div class="history-item-body hub-sheet-error-msg">${escapeHtml(typeof displayJobError === "function" ? displayJobError(j.error_message) : j.error_message)}</div>`;
+        let retryHtml = "";
         if (isRecap) {
-            if (j.can_retry !== false) {
-                actions += ` <button type="button" onclick="retryRecapJob('${j.id}')" class="history-dl-link">${t("btn_retry_job")}</button>`;
-            } else {
-                actions += ` <button type="button" class="history-dl-link is-disabled" disabled title="${escapeHtml(t("recap_retry_upload_missing"))}">${escapeHtml(t("btn_retry_job"))}</button>`;
-                inner += `<div class="history-item-body text-xs text-muted mt-1">${escapeHtml(t("recap_retry_upload_missing"))}</div>`;
-            }
-            if (j.recap_config) {
-                actions += ` <button type="button" onclick="rerunRecapFromHistory('${j.id}')" class="history-dl-link">${t("btn_rerun_recap")}</button>`;
-            }
+            const rl = escapeHtml(stripE(t("btn_retry_job")));
+            if (j.can_retry !== false) retryHtml = `<button type="button" onclick="closeHistorySheet(); retryRecapJob('${safeId}')" class="hub-sheet-btn hub-sheet-btn--primary hub-sheet-btn--full">${svgRerun}<span>${rl}</span></button>`;
+            else { retryHtml = `<button type="button" class="hub-sheet-btn hub-sheet-btn--secondary hub-sheet-btn--full is-disabled" disabled title="${escapeHtml(t("recap_retry_upload_missing"))}">${svgRerun}<span>${rl}</span></button>`; inner += `<div class="history-item-body hub-sheet-note">${escapeHtml(t("recap_retry_upload_missing"))}</div>`; }
         }
-        actions += ` <button type="button" onclick="deleteHistoryItem('${j.id}')" class="history-dl-link">${t("btn_delete_history")}</button>`;
+        inner += `<div class="hub-sheet-actions">${retryHtml}<div class="hub-sheet-footer-row">${rerunBtn}${delBtn}</div></div>`;
     } else if (j.status === "CANCELLED") {
-        actions = `<span class="vcp-badge vcp-badge-warning status-cancelled">🚫 ${escapeHtml(t("hist_status_cancelled"))}</span>`;
-        if (isRecap && j.recap_config) {
-            actions += ` <button type="button" onclick="rerunRecapFromHistory('${j.id}')" class="history-dl-link">${t("btn_rerun_recap")}</button>`;
-        }
-        actions += ` <button type="button" onclick="deleteHistoryItem('${j.id}')" class="history-dl-link">${t("btn_delete_history")}</button>`;
+        inner += `<div class="hub-sheet-status-row"><span class="vcp-badge vcp-badge-warning status-cancelled">${escapeHtml(t("hist_status_cancelled"))}</span></div><div class="hub-sheet-actions"><div class="hub-sheet-footer-row">${rerunBtn}${delBtn}</div></div>`;
     } else if (j.status === "RUNNING" || j.status === "QUEUED") {
-        actions = isRecap
-            ? `<button type="button" onclick="openRecapDetail('${j.id}')" class="history-dl-link">${t("hist_track_recap")}</button> <button type="button" onclick="cancelRecapJob('${j.id}')" class="history-dl-link">${t("btn_cancel_job")}</button>`
-            : `<button type="button" onclick="openVoiceDetail('${j.id}')" class="history-dl-link">${t("hist_track_voice")}</button>`;
+        const trackFn = isRecap ? `openRecapDetail('${j.id}')` : `openVoiceDetail('${j.id}')`;
+        const trackLbl = escapeHtml(stripE(isRecap ? t("hist_track_recap") : t("hist_track_voice")));
+        const cancelHtml = isRecap ? `<button type="button" onclick="closeHistorySheet(); cancelRecapJob('${safeId}')" class="hub-sheet-btn hub-sheet-btn--danger hub-sheet-btn--full"><span>${escapeHtml(stripE(t("btn_cancel_job")))}</span></button>` : "";
+        inner += `<div class="hub-sheet-status-row">${hubStatusBadgeHtml(j)}</div><div class="hub-sheet-actions"><button type="button" onclick="closeHistorySheet(); ${trackFn}" class="hub-sheet-btn hub-sheet-btn--primary hub-sheet-btn--full"><span>${trackLbl}</span></button>${cancelHtml}</div>`;
     } else if (j.is_expired) {
-        actions = `<span class="badge-expired vcp-badge vcp-badge-danger" title="">${t("hist_expired")}</span>`;
+        inner += `<div class="hub-sheet-status-row"><span class="badge-expired vcp-badge vcp-badge-danger">${escapeHtml(t("hist_expired"))}</span></div><div class="hub-sheet-actions"><div class="hub-sheet-footer-row">${rerunBtn}${delBtn}</div></div>`;
     } else if (isRecap) {
-        if (j.deliverables?.video) {
-            actions += `<button type="button" onclick="openRecapInPlayer('${j.id}')" class="history-dl-link">${t("hist_watch")}</button> <a href="#" data-dl-url="${j.deliverables.video}" data-dl-name="${brandedDlName("Recap", "mp4", j.input_snippet, j.id)}" class="history-dl-link">${escapeHtml(t("hist_dl_video"))}</a>`;
-            // Over-50MB rule: no Telegram action at all for outputs the
-            // bot cannot send — Download is the only delivery action.
-            if (j.telegram_sendable !== false) {
-                actions += ` <button type="button" onclick="sendRecapToTelegram('${j.id}')" class="history-dl-link tg-btn">${t("hist_send_telegram")}</button>`;
-            }
-        }
-        if (j.deliverables?.audio) actions += ` <a href="#" data-dl-url="${j.deliverables.audio}" data-dl-name="${brandedDlName("RecapAudio", "mp3", j.input_snippet, j.id)}" class="history-dl-link">${escapeHtml(t("hist_dl_audio"))}</a>`;
-        if (j.deliverables?.srt) actions += ` <a href="#" data-dl-url="${j.deliverables.srt}" data-dl-name="${brandedDlName("Subtitles", "srt", j.input_snippet, j.id)}" class="history-dl-link">${escapeHtml(t("hist_dl_srt"))}</a>`;
-        if (j.deliverables?.script) actions += ` <a href="#" data-dl-url="${j.deliverables.script}" data-dl-name="${brandedDlName("Script", "txt", j.input_snippet, j.id)}" class="history-dl-link">${escapeHtml(t("hist_dl_txt"))}</a>`;
-    } else if (j.download_url) {
-        actions = `<a href="#" data-dl-url="${j.download_url}" data-dl-name="${brandedDlName("Voice", "wav", null, j.id)}" class="history-dl-link">${escapeHtml(t("hist_dl_voice"))}</a>`;
-        if (j.telegram_sendable !== false) {
-            actions += ` <button type="button" onclick="sendVoiceToTelegram('${j.id}')" class="history-dl-link tg-btn">${t("hist_send_telegram")}</button>`;
-        }
+        const hasVideo = !!(j.deliverables && j.deliverables.video), canTg = hasVideo && j.telegram_sendable !== false;
+        const topRow = hasVideo ? `<div class="${canTg ? "hub-sheet-grid-2" : "hub-sheet-grid-1"}"><button type="button" onclick="closeHistorySheet(); openRecapInPlayer('${safeId}')" class="hub-sheet-btn hub-sheet-btn--primary">${svgPlay}<span>${escapeHtml(t("hist_sheet_watch_video"))}</span></button>${canTg ? `<button type="button" onclick="sendRecapToTelegram('${safeId}')" class="hub-sheet-btn hub-sheet-btn--secondary">${svgSend}<span>${escapeHtml(t("hist_sheet_tg_short"))}</span></button>` : ""}</div>` : "";
+        const delivChips = [];
+        if (j.deliverables?.video) delivChips.push(`<a href="#" data-dl-url="${j.deliverables.video}" data-dl-name="${brandedDlName("Recap", "mp4", j.input_snippet, j.id)}" data-hub-deliv="MP4" class="hub-sheet-deliv-chip">${svgDl}<span>MP4</span></a>`);
+        if (j.deliverables?.audio) delivChips.push(`<a href="#" data-dl-url="${j.deliverables.audio}" data-dl-name="${brandedDlName("RecapAudio", "mp3", j.input_snippet, j.id)}" data-hub-deliv="MP3" class="hub-sheet-deliv-chip">${svgDl}<span>MP3</span></a>`);
+        if (j.deliverables?.srt) delivChips.push(`<a href="#" data-dl-url="${j.deliverables.srt}" data-dl-name="${brandedDlName("Subtitles", "srt", j.input_snippet, j.id)}" data-hub-deliv="SRT" class="hub-sheet-deliv-chip">${svgDl}<span>SRT</span></a>`);
+        if (j.deliverables?.script) delivChips.push(`<a href="#" data-dl-url="${j.deliverables.script}" data-dl-name="${brandedDlName("Script", "txt", j.input_snippet, j.id)}" data-hub-deliv="TXT" class="hub-sheet-deliv-chip">${svgDl}<span>TXT</span></a>`);
+        const delivSection = delivChips.length ? `<div class="hub-sheet-deliv-wrap"><div class="hub-sheet-deliv-lbl">${escapeHtml(t("hist_sheet_extra_files"))}</div><div class="hub-sheet-deliv-grid" style="grid-template-columns: repeat(${delivChips.length}, minmax(0, 1fr))">${delivChips.join("")}</div></div>` : "";
+        inner += `<div class="hub-sheet-actions">${topRow}${delivSection}<div class="hub-sheet-footer-row hub-sheet-footer-sep">${rerunBtn}${delBtn}</div></div>`;
+    } else {
+        const hasAudio = !!j.download_url;
+        if (hasAudio) inner += `<div class="hub-sheet-player"><button type="button" class="hub-sheet-play-btn" aria-pressed="false" aria-label="${escapeHtml(t("hist_sheet_play_aria"))}">${svgPlay}${svgPause}</button><div class="hub-sheet-audio-track-wrap"><div class="hub-sheet-audio-bar"><div class="hub-sheet-audio-fill" style="width:0%"></div></div><div class="hub-sheet-audio-times"><span class="hub-sheet-audio-cur">0:00</span><span class="hub-sheet-audio-dur">${escapeHtml(clockDur)}</span></div></div><audio class="hub-detail-audio" preload="none" data-auth-src="${j.download_url}"></audio></div>`;
+        const tgBtn = (hasAudio && j.telegram_sendable !== false) ? `<button type="button" onclick="sendVoiceToTelegram('${safeId}')" class="hub-sheet-btn hub-sheet-btn--primary hub-sheet-btn--full">${svgSend}<span>${escapeHtml(t("hist_sheet_send_tg"))}</span></button>` : "";
+        const dlBtn = hasAudio ? `<a href="#" data-dl-url="${j.download_url}" data-dl-name="${brandedDlName("Voice", "wav", null, j.id)}" class="hub-sheet-btn hub-sheet-btn--secondary hub-sheet-btn--flex">${svgDl}<span>${escapeHtml(t("hist_sheet_dl_wav"))}</span></a>` : "";
+        inner += `<div class="hub-sheet-actions">${tgBtn}<div class="hub-sheet-footer-row">${dlBtn}${delBtn}</div></div>`;
     }
-    if (!isRecap && j.status === "SUCCESS" && !j.is_expired && j.download_url) {
-        // Journey audit 2026-11-02: a finished voice job opened from
-        // History offered only Download/Telegram — the player existed
-        // solely on the Voice result view. Same auth-blob player
-        // pattern (data-auth-src + setAuthMediaSource), wired when
-        // the detail opens (see wireHubDetailAudio).
-        inner += `<div class="hub-detail-player"><audio class="hub-detail-audio" controls preload="none" data-auth-src="${j.download_url}"></audio></div>`;
-    }
-    // Batch L: terminal SUCCESS items also get re-run/delete (CANCELLED handled above)
-    if (j.status === "SUCCESS") {
-        if (isRecap && j.recap_config) {
-            actions += ` <button type="button" onclick="rerunRecapFromHistory('${j.id}')" class="history-dl-link">${t("btn_rerun_recap")}</button>`;
-        }
-        actions += ` <button type="button" onclick="deleteHistoryItem('${j.id}')" class="history-dl-link">${t("btn_delete_history")}</button>`;
-    }
-    if (actions) inner += `<div class="history-btn-row hub-detail-actions">${actions}</div>`;
     return inner;
 }
 
@@ -14118,6 +14218,7 @@ window.rerunRecapFromHistory = function(jobId) {
         return;
     }
     haptic("light");
+    if (typeof closeHistorySheet === "function") closeHistorySheet();
     switchTab("tab-recap");
     if (typeof window.prefillRecapFromHistory === "function") {
         window.prefillRecapFromHistory(item.recap_config, item);
@@ -14137,7 +14238,11 @@ window.deleteHistoryItem = function(jobId) {
             if (Array.isArray(hubHistoryCache)) {
                 hubHistoryCache = hubHistoryCache.filter(h => h.id !== jobId);
             }
-            if (hubOpenDetailId === jobId) hubOpenDetailId = null;
+            if (hubOpenDetailId === jobId && typeof closeHistorySheet === "function") {
+                closeHistorySheet();
+            } else if (hubOpenDetailId === jobId) {
+                hubOpenDetailId = null;
+            }
             renderHistoryHub();
             showStudioToast(t("history_deleted_toast"), 'info');
         } catch (err) {
@@ -14149,76 +14254,34 @@ window.deleteHistoryItem = function(jobId) {
 function hubStatusBadgeHtml(j) {
     const st = String(j.status || "").toUpperCase();
     const stCls = `status-${(j.status || "").toLowerCase()}`;
-    if (st === "SUCCESS") return `<span class="vcp-badge vcp-badge-success ${stCls}">✅ ${escapeHtml(t("status_badge_success"))}</span>`;
-    if (st === "RUNNING") return `<span class="vcp-badge vcp-badge-info ${stCls}">⏳ ${escapeHtml(t("status_badge_running"))}</span>`;
-    if (st === "QUEUED") return `<span class="vcp-badge vcp-badge-warning ${stCls}">🕒 ${escapeHtml(t("status_badge_queued"))}</span>`;
-    if (st === "FAILED") return `<span class="vcp-badge vcp-badge-danger ${stCls}">❌ ${escapeHtml(t("status_badge_failed"))}</span>`;
-    if (st === "CANCELLED") return `<span class="vcp-badge vcp-badge-warning ${stCls}">🚫 ${escapeHtml(t("hist_status_cancelled"))}</span>`;
+    if (st === "SUCCESS") return `<span class="vcp-badge vcp-badge-success ${stCls}">${escapeHtml(t("status_badge_success"))}</span>`;
+    if (st === "RUNNING") return `<span class="vcp-badge vcp-badge-info ${stCls}">${escapeHtml(t("status_badge_running"))}</span>`;
+    if (st === "QUEUED") return `<span class="vcp-badge vcp-badge-warning ${stCls}">${escapeHtml(t("status_badge_queued"))}</span>`;
+    if (st === "WAITING_CHOICE") return `<span class="vcp-badge vcp-badge-warning ${stCls}">${escapeHtml(t("hist_script_ready_badge"))}</span>`;
+    if (st === "FAILED") return `<span class="vcp-badge vcp-badge-danger ${stCls}">${escapeHtml(t("status_badge_failed"))}</span>`;
+    if (st === "CANCELLED") return `<span class="vcp-badge vcp-badge-warning ${stCls}">${escapeHtml(t("hist_status_cancelled"))}</span>`;
     return `<span class="vcp-badge vcp-badge-info ${stCls}">${escapeHtml(j.status || t("status_badge_other"))}</span>`;
 }
 
 function hubHistoryRowHtml(j) {
-    const isRecap = j.job_type === "RECAP";
-    // Batch BB-3: TTS jobs get their own label — they used to render
-    const isTts = j.job_type === "TTS";
-    const open = hubOpenDetailId === j.id;
+    const isRecap = j.job_type === "RECAP", isTts = j.job_type === "TTS", open = hubOpenDetailId === j.id;
     const snippet = j.input_snippet || (isRecap ? t("home_recent_fallback_recap") : isTts ? t("home_recent_fallback_tts") : t("home_recent_fallback_voice"));
-    const title = isRecap ? escapeHtml(snippet) : `&quot;${escapeHtml(snippet)}&quot;`;
-    const durText = formatJobDuration(j);
-    const exp = computeHistoryExpiryState(j);
-    const expiryPillHtml = (typeof computeRetentionBadgeHtml === "function")
-        ? computeRetentionBadgeHtml(j)
-        : (exp.expiresSoon && !exp.expired && j.status === "SUCCESS"
-            ? `<span class="vcp-badge vcp-badge-warning hub-expires-soon-badge">${escapeHtml(tf("hist_expires_soon_badge", { time: exp.timeText }))}</span>`
-            : "");
-    const isRunningOrQueued = j.status === "RUNNING" || j.status === "QUEUED";
+    const title = escapeHtml(snippet), durText = formatJobDuration(j), exp = computeHistoryExpiryState(j);
+    const expiryPillHtml = (typeof computeRetentionBadgeHtml === "function") ? computeRetentionBadgeHtml(j) : (exp.expiresSoon && !exp.expired && j.status === "SUCCESS" ? `<span class="vcp-badge vcp-badge-warning hub-expires-soon-badge">${escapeHtml(tf("hist_expires_soon_badge", { time: exp.timeText }))}</span>` : "");
+    const isRunningOrQueued = j.status === "RUNNING" || j.status === "QUEUED" || j.status === "WAITING_CHOICE";
     const pct = Math.min(100, Math.max(8, Number(j.progress_percent) || (j.status === "RUNNING" ? 55 : 22)));
-    const progressHtml = isRunningOrQueued
-        ? `<span class="vcp-job-progress"><span class="vcp-job-progress-fill" style="width:${pct}%"></span></span>`
-        : "";
-    let quickAction = "";
-    if (isRecap && j.script_ready) {
-        quickAction = `<button type="button" class="vcp-chip active" onclick="openRecapScriptEditor('${j.id}')">${escapeHtml(t("btn_review_script"))}</button>`;
-    } else if (isRunningOrQueued) {
-        quickAction = isRecap
-            ? `<button type="button" class="vcp-chip active" onclick="openRecapDetail('${j.id}')">${escapeHtml(t("hist_track_recap"))}</button>`
-            : `<button type="button" class="vcp-chip active" onclick="openVoiceDetail('${j.id}')">${escapeHtml(t("hist_track_voice"))}</button>`;
-    } else if (j.status === "SUCCESS" && !j.is_expired) {
-        if (isRecap && j.deliverables && j.deliverables.video) {
-            quickAction = `<a href="#" data-dl-url="${j.deliverables.video}" data-dl-name="${brandedDlName("Recap", "mp4", j.input_snippet, j.id)}" class="vcp-chip active">${escapeHtml(t("home_recent_action_dl"))}</a>`;
-        } else if (!isRecap && j.download_url) {
-            quickAction = `<a href="#" data-dl-url="${j.download_url}" data-dl-name="${brandedDlName("Voice", "wav", null, j.id)}" class="vcp-chip active">${escapeHtml(t("home_recent_action_dl"))}</a>`;
-        }
-    } else if (j.status === "FAILED" && isRecap) {
-        if (j.can_retry === false) {
-            quickAction = `<button type="button" class="vcp-chip is-disabled" disabled title="${escapeHtml(t("recap_retry_upload_missing"))}">${escapeHtml(t("btn_retry_job"))}</button>`;
-        } else {
-            quickAction = `<button type="button" class="vcp-chip" onclick="retryRecapJob('${j.id}')">${escapeHtml(t("btn_retry_job"))}</button>`;
-        }
-    }
-    return `
-    <div class="hub-row vcp-card vcp-card--compact vcp-job-card ${hubStatusBorder(j.status)} ${exp.expiresSoon ? "is-expires-soon" : ""} ${open ? "open" : ""}" data-job-id="${j.id}">
-        <button type="button" class="hub-row-main" onclick="toggleHistoryDetail('${j.id}')" aria-expanded="${open}">
-            <span class="vcp-job-head">
-                <span class="hub-type-icon ${isRecap ? "recap" : isTts ? "tts" : "voice"}">${isRecap ? "🎬" : isTts ? "🎧" : "🎙️"}</span>
-                <span class="hub-row-text">
-                    <span class="hub-row-title">${title}</span>
-                    <span class="hub-row-meta"><span class="hub-meta-voice">${isRecap ? escapeHtml(t("hist_type_recap")) + " • " : isTts ? escapeHtml(t("job_badge_tts")) + " • " : ""}${escapeHtml(j.voice_display || j.preset_voice || "")}</span>${durText ? `<span class="hub-duration-pill">⏱️ ${escapeHtml(durText)}</span>` : ""}<span class="hub-time-ago">🕒 ${escapeHtml((() => { try { if (!j.created_at) return j.time_ago || ""; const r = String(j.created_at).trim(); const ms = Date.parse(/Z$|[+-]\d{2}:?\d{2}$/i.test(r) ? r : r + "Z"); if (Number.isNaN(ms)) return j.time_ago || ""; const dSec = Math.max(0, Math.floor((Date.now() - ms) / 1000)); if (dSec < 60) return t("time_ago_just_now"); if (dSec < 3600) return tf("time_ago_m", { n: Math.floor(dSec / 60) }); if (dSec < 86400) return tf("time_ago_h", { n: Math.floor(dSec / 3600) }); return tf("time_ago_d", { n: Math.floor(dSec / 86400) }); } catch (e) { return j.time_ago || ""; } })())}</span><span class="hub-live-meta"></span></span>
-                    ${(j.status === "FAILED" && j.error_message) ? `<span class="hub-row-error text-danger text-xs">${escapeHtml(displayJobError(j.error_message))}</span>` : ""}
-                </span>
-                <span class="hub-chevron" aria-hidden="true"><svg class="vcp-glyph-svg vcp-glyph-right" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></span>
-            </span>
-            <span class="hub-row-badges vcp-job-badges">
-                ${hubStatusBadgeHtml(j)}
-                ${expiryPillHtml}
-                ${j.fallback_used ? `<span class="history-item-badge hub-fallback-badge">${t("hist_fallback_badge")}</span>` : ""}
-                ${!isRecap && j.reference_trimmed ? `<span class="history-item-badge hub-fallback-badge">${t("hist_ref_trim_badge")}</span>` : ""}
-            </span>
-            ${progressHtml}
-        </button>
-        ${quickAction ? `<div class="vcp-job-footer-row hub-quick-footer">${quickAction}</div>` : ""}
-        <div class="hub-detail ${open ? "" : "hidden"}">${hubHistoryDetailHtml(j)}</div>
-    </div>`;
+    const progressHtml = isRunningOrQueued ? `<span class="vcp-job-progress"><span class="vcp-job-progress-fill" style="width:${pct}%"></span></span>` : "";
+    const s = (b) => `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${b}</svg>`;
+    const svgHead = s('<path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/>');
+    const typeSvg = isRecap ? s('<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18M3 7.5h4M3 12h18M3 16.5h4M17 3v18M17 7.5h4M17 16.5h4"/>') : isTts ? svgHead : s('<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/>');
+    const voiceEsc = escapeHtml(j.voice_display || j.preset_voice || "");
+    const metaVoiceHtml = isRecap ? (voiceEsc ? `${escapeHtml(t("hist_type_recap"))} · ${voiceEsc}` : escapeHtml(t("hist_type_recap"))) : isTts ? (voiceEsc ? `TTS · ${voiceEsc}` : "TTS") : voiceEsc;
+    const timeAgoText = (() => { try { if (!j.created_at) return j.time_ago || ""; const r = String(j.created_at).trim(); const ms = Date.parse(/Z$|[+-]\d{2}:?\d{2}$/i.test(r) ? r : r + "Z"); if (Number.isNaN(ms)) return j.time_ago || ""; const d = Math.max(0, Math.floor((Date.now() - ms) / 1000)); return d < 60 ? t("time_ago_just_now") : d < 3600 ? tf("time_ago_m", { n: Math.floor(d / 60) }) : d < 86400 ? tf("time_ago_h", { n: Math.floor(d / 3600) }) : tf("time_ago_d", { n: Math.floor(d / 86400) }); } catch (e) { return j.time_ago || ""; } })();
+    const stripE = (v) => String(v || "").replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]+\s*/u, "");
+    const parkedBadge = (isRecap && j.script_ready && j.status !== "WAITING_CHOICE") ? `<span class="vcp-badge vcp-badge-warning">${escapeHtml(t("hist_script_ready_badge"))}</span>` : "";
+    const footerBadges = [(j.status !== "SUCCESS" || j.script_ready) ? (parkedBadge || hubStatusBadgeHtml(j)) : "", expiryPillHtml, j.fallback_used ? `<span class="history-item-badge hub-fallback-badge">${escapeHtml(stripE(t("hist_fallback_badge")))}</span>` : "", (!isRecap && j.reference_trimmed) ? `<span class="history-item-badge hub-fallback-badge">${escapeHtml(stripE(t("hist_ref_trim_badge")))}</span>` : ""].filter(Boolean).join("");
+    const safeId = escapeHtml(String(j.id || ""));
+    return `<div class="hub-row vcp-card vcp-card--compact vcp-job-card ${hubStatusBorder(j.status)} ${exp.expiresSoon ? "is-expires-soon" : ""} ${open ? "open selected" : ""}" data-job-id="${safeId}"><button type="button" class="hub-row-main" onclick="toggleHistoryDetail('${safeId}')" aria-expanded="${open}"><span class="vcp-job-head"><span class="hub-type-icon ${isRecap ? "recap" : isTts ? "tts" : "voice"}">${typeSvg}</span><span class="hub-row-text"><span class="hub-row-title">${title}</span><span class="hub-row-meta"><span class="hub-meta-voice">${metaVoiceHtml}</span>${durText ? `<span class="hub-duration-pill">${escapeHtml(durText)}</span>` : ""}${timeAgoText ? `<span class="hub-time-ago">${escapeHtml(timeAgoText)}</span>` : ""}<span class="hub-live-meta"></span></span>${(j.status === "FAILED" && j.error_message) ? `<span class="hub-row-error text-danger text-xs">${escapeHtml(typeof displayJobError === "function" ? displayJobError(j.error_message) : j.error_message)}</span>` : ""}</span><span class="hub-chevron" aria-hidden="true">${s('<path d="m9 18 6-6-6-6"/>')}</span></span>${(footerBadges || progressHtml) ? `<span class="vcp-job-footer-row hub-status-strip"><span class="hub-row-badges vcp-job-badges">${footerBadges}</span>${progressHtml}</span>` : ""}</button></div>`;
 }
 
 function renderHistoryHub() {
@@ -14237,14 +14300,13 @@ function renderHistoryHub() {
     }
     if (hubHistoryError) {
         if (stage && typeof setSectionState === "function") {
-            setSectionState(stage, "error", { onRetry: loadUserHistory });
+            setSectionState(stage, "error", { onRetry: refreshUserHistory });
             container.innerHTML = "";
         } else {
             container.innerHTML = `
                 <div class="hub-state">
-                    <div class="hub-state-emoji">⚠️</div>
                     <p class="hub-state-text" data-i18n="history_error">${t("history_error")}</p>
-                    <button type="button" class="mini-chip" onclick="loadUserHistory()" data-i18n="history_retry">${t("history_retry")}</button>
+                    <button type="button" class="mini-chip" onclick="refreshUserHistory()" data-i18n="history_retry">${t("history_retry")}</button>
                 </div>`;
         }
         return;
@@ -14252,13 +14314,13 @@ function renderHistoryHub() {
 
     const all = hubHistoryCache || [];
     if (all.length === 0) {
+        if (hubOpenDetailId !== null && typeof closeHistorySheet === "function") closeHistorySheet();
         if (stage && typeof setSectionState === "function") {
             setSectionState(stage, "empty");
             container.innerHTML = "";
         } else {
             container.innerHTML = `
                 <div class="hub-state">
-                    <div class="hub-state-emoji">📜</div>
                     <p class="hub-state-text" data-i18n="history_empty">${t("history_empty")}</p>
                     <p class="text-muted hub-state-sub" data-i18n="history_empty_hint">${t("history_empty_hint")}</p>
                 </div>`;
@@ -14274,7 +14336,6 @@ function renderHistoryHub() {
     if (jobs.length === 0) {
         container.innerHTML = `
             <div class="hub-state vcp-card vcp-card--compact">
-                <div class="hub-state-emoji">🔍</div>
                 <p class="hub-state-text" data-i18n="history_filter_empty">${t("history_filter_empty")}</p>
                 <button type="button" class="vcp-btn vcp-btn--glass vcp-btn--sm" onclick="setHubHistoryFilter('all')" data-i18n="history_show_all">${t("history_show_all")}</button>
             </div>`;
@@ -14282,9 +14343,21 @@ function renderHistoryHub() {
     }
 
     container.innerHTML = jobs.map(hubHistoryRowHtml).join("");
-    // A re-render can restore an open detail (hubOpenDetailId) — wire
-    const openRow = container.querySelector(".hub-row.open");
-    if (openRow) wireHubDetailAudio(openRow);
+    // If a sheet is currently open (e.g. after language switch or background poll), refresh its markup.
+    if (hubOpenDetailId !== null) {
+        const activeJob = all.find(h => String(h.id) === String(hubOpenDetailId));
+        const sheetContent = document.getElementById("hub-detail-sheet-content");
+        const sheetBackdrop = document.getElementById("hub-detail-sheet-backdrop");
+        if (activeJob && sheetContent && sheetBackdrop && !sheetBackdrop.classList.contains("hidden")) {
+            const audioPlaying = sheetContent.querySelector("audio") && !sheetContent.querySelector("audio").paused;
+            if (!audioPlaying) {
+                sheetContent.innerHTML = hubHistoryDetailHtml(activeJob);
+                wireHubDetailAudio(sheetContent);
+            }
+        } else if (!activeJob && typeof closeHistorySheet === "function") {
+            closeHistorySheet();
+        }
+    }
 }
 window.renderHistoryHub = renderHistoryHub;
 
@@ -14778,15 +14851,16 @@ window.playWelcomeTrySample = playWelcomeTrySample;
 function computeRetentionBadgeHtml(j) {
     if (j.status !== "SUCCESS") return "";
     const exp = computeHistoryExpiryState(j);
+    const clockSvg = '<svg class="hub-clock-svg" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>';
     if (exp.expired) {
         return `<span class="vcp-badge vcp-badge-danger">${escapeHtml(t("hist_expired"))}</span>`;
     }
     if (exp.hoursLeft == null) return "";
     if (exp.expiresSoon) {
-        return `<span class="vcp-badge vcp-badge-warning hub-expires-soon-badge">${escapeHtml(tf("hist_expires_soon_badge", { time: exp.timeText }))}</span>`;
+        return `<span class="vcp-badge vcp-badge-warning hub-expires-soon-badge">${clockSvg}<span>${escapeHtml(tf("hist_expires_soon_badge", { time: exp.timeText }))}</span></span>`;
     }
     const cls = exp.hoursLeft <= 4 ? "vcp-badge-warning" : "vcp-badge-info";
-    return `<span class="vcp-badge ${cls}">${escapeHtml(tf("home_recent_time_left_hours", { hours: exp.hoursLeft }))}</span>`;
+    return `<span class="vcp-badge ${cls} hub-retention-pill">${clockSvg}<span>${escapeHtml(tf("home_recent_time_left_hours", { hours: exp.hoursLeft }))}</span></span>`;
 }
 
 function toggleVcpHelpHub(forceOpen) {
