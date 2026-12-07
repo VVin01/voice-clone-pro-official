@@ -72,6 +72,7 @@ FREE_PARK_EXPIRED_REASON = "free_park_expired"           # 2 h total park age โ
 TIER_FREE = "free"
 TIER_PAID = "paid"
 PARK_REASON_CONGESTION = "congestion"
+PARK_REASON_COMPLETION_PENDING = "completion_pending"
 PARK_REASON_PLANNER_QUOTA = "planner_quota"
 
 
@@ -173,6 +174,18 @@ def is_planner_quota_park(state: Optional[dict]) -> bool:
 def is_free_choice_state(state: Optional[dict]) -> bool:
     """True when `state` belongs to a Free-tier congestion park (`tier == 'free'`)."""
     return bool(isinstance(state, dict) and state.get("tier") == TIER_FREE)
+
+
+def is_completion_pending_state(state: Optional[dict]) -> bool:
+    """True when a job's output audio is already synthesized and staged on disk,
+    awaiting resilient DB/delivery completion without re-synthesis."""
+    return bool(
+        isinstance(state, dict)
+        and (
+            state.get("completion_pending") is True
+            or state.get("park_reason") == PARK_REASON_COMPLETION_PENDING
+        )
+    )
 
 
 def is_local_voice_eligible(state: Optional[dict]) -> bool:
@@ -919,7 +932,7 @@ async def promote_free_park_to_gpu_queue(
 
 
 async def _flip_to_queued(session, job: Job, state: dict) -> bool:
-    if is_free_choice_state(state):
+    if is_free_choice_state(state) and not is_completion_pending_state(state):
         # ยง2.1: increment the persistent per-job resume counter before queuing (Free only; Paid stays byte-identical).
         state["resume_count"] = int(state.get("resume_count") or 0) + 1
     state["resumed_at"] = time.time()
@@ -1197,6 +1210,24 @@ async def _sweep_one(
         counts["still_parked"] += 1
         if sweep_ctx is not None:
             sweep_ctx["still_parked_free" if is_free else "still_parked_paid"] += 1
+        return
+
+    # Clone Completion Resilience (2026-12-07): a job whose output audio is
+    # already synthesized and staged on disk needs ZERO HF/GPU capacity and
+    # must NEVER expire to FAILED. Re-queue it immediately so the worker
+    # claim loop finishes debit -> SUCCESS -> delivery without re-synthesizing.
+    if is_completion_pending_state(state):
+        if await _flip_to_queued(session, job, state):
+            counts["resumed"] += 1
+            if sweep_ctx is not None:
+                sweep_ctx["resumed_free" if is_free else "resumed_paid"] += 1
+            logger.info(
+                "clone_completion_resume job=%s user=%s tier=%s wait_s=%.1f",
+                job.id,
+                job.user_id,
+                tier_lbl,
+                wait_s,
+            )
         return
 
     if not is_free:

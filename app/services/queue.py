@@ -746,6 +746,10 @@ def is_job_voxcpm_bound(job: Job) -> bool:
     if _is_recap_row(job):
         uses_vox, script_ready, _ = _recap_uses_voxcpm(job)
         return bool(uses_vox and not script_ready)
+    if _vc.is_completion_pending_state(
+        _vc.parse_choice_state(getattr(job, "voice_choice_state", None))
+    ):
+        return False
     if str(getattr(job, "engine", "") or "").lower() == "nara":
         return False
     return bool(job.engine == "voxcpm" or job.job_type == JobType.VOICE_CLONE.value)
@@ -918,7 +922,7 @@ def _job_created_epoch(job: Job, fallback_now: float) -> float:
 async def count_free_parked_clone_jobs(session: AsyncSession) -> int:
     """Count global `WAITING_CHOICE` standalone voice-clone jobs owned by non-admin FREE users."""
     stmt = (
-        select(Job.user_id)
+        select(Job.user_id, Job.voice_choice_state)
         .join(User, User.id == Job.user_id)
         .where(
             Job.status == JobStatus.WAITING_CHOICE.value,
@@ -926,8 +930,13 @@ async def count_free_parked_clone_jobs(session: AsyncSession) -> int:
             User.account_category == AccountCategory.FREE.value,
         )
     )
-    uids = (await session.execute(stmt)).scalars().all()
-    return sum(1 for uid in uids if not settings.is_admin(uid))
+    rows = (await session.execute(stmt)).all()
+    return sum(
+        1
+        for uid, raw_vc in rows
+        if not settings.is_admin(uid)
+        and not _vc.is_completion_pending_state(_vc.parse_choice_state(raw_vc))
+    )
 
 
 async def count_free_parked_jobs(session: AsyncSession) -> int:
@@ -950,7 +959,10 @@ def _is_free_parked_resume(job: Job) -> bool:
     raw_vc = getattr(job, "voice_choice_state", None)
     if not raw_vc:
         return False
-    return _vc.is_free_choice_state(_vc.parse_choice_state(raw_vc))
+    parsed = _vc.parse_choice_state(raw_vc)
+    if _vc.is_completion_pending_state(parsed):
+        return False
+    return _vc.is_free_choice_state(parsed)
 
 
 async def has_queued_paid_job(session: AsyncSession) -> bool:

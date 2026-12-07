@@ -580,6 +580,131 @@ async def sync_recap_bundle_to_cloud(
     }
 
 
+# Clone Completion Resilience (2026-12-07): bounded retry + park parameters.
+# DB/cloud-sync completion retries: 5 attempts total (0s + 5s + 15s + 30s + 60s = 110s, ~2 min).
+COMPLETION_RETRY_MAX_ATTEMPTS = 5
+COMPLETION_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0)
+# Best-effort Telegram delivery retries (after DB SUCCESS is already committed):
+# 3 attempts total (0s + 1s + 3s = 4s).
+DELIVERY_RETRY_MAX_ATTEMPTS = 3
+DELIVERY_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 3.0)
+
+
+def _safe_orm_attr(obj: Any, attr: str, default: Any = None) -> Any:
+    """Read an attribute from an ORM instance without EVER triggering a lazy load.
+
+    On an expired SQLAlchemy ORM instance inside an async context, a normal
+    `getattr(obj, attr)` attempts synchronous DB IO outside `greenlet_spawn`
+    and raises `MissingGreenlet`. This helper inspects `state.dict`,
+    `state.identity`, and `state.committed_state` directly.
+    """
+    if obj is None:
+        return default
+    try:
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy.orm.base import NO_VALUE
+
+        st = sa_inspect(obj)
+        if attr in st.dict:
+            return st.dict[attr]
+        if attr == "id" and getattr(st, "identity", None):
+            return st.identity[0]
+        if attr in st.committed_state:
+            val = st.committed_state[attr]
+            if val is not NO_VALUE:
+                return val
+        return default
+    except Exception:
+        return getattr(obj, attr, default)
+
+
+def _sync_job_scalars(job: Any, values: dict[str, Any]) -> None:
+    """Apply committed column values onto an in-memory Job instance without dirtying
+    the session or triggering lazy loads."""
+    if job is None or not values:
+        return
+    try:
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        st = sa_inspect(job)
+        col_keys = {a.key for a in st.mapper.column_attrs}
+        for key, val in values.items():
+            if key in col_keys:
+                set_committed_value(job, key, val)
+            else:
+                setattr(job, key, val)
+    except Exception:
+        for key, val in values.items():
+            try:
+                setattr(job, key, val)
+            except Exception:
+                pass
+
+
+def _snapshot_session_scalars(session: Any) -> list[tuple[Any, dict[str, Any]]]:
+    """Capture committed/loaded scalar column values for all identity-map objects."""
+    snapshots: list[tuple[Any, dict[str, Any]]] = []
+    if not isinstance(session, AsyncSession):
+        return snapshots
+    try:
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy.orm.base import NO_VALUE
+
+        sync_sess = getattr(session, "sync_session", None)
+        if sync_sess is None:
+            return snapshots
+        for obj in list(sync_sess.identity_map.values()):
+            st = sa_inspect(obj)
+            if not getattr(st, "has_identity", False):
+                continue
+            cols: dict[str, Any] = {}
+            for attr in st.mapper.column_attrs:
+                key = attr.key
+                if key in st.committed_state:
+                    val = st.committed_state[key]
+                    if val is not NO_VALUE:
+                        cols[key] = val
+                elif key in st.dict:
+                    cols[key] = st.dict[key]
+            if cols:
+                snapshots.append((obj, cols))
+    except Exception:
+        return []
+    return snapshots
+
+
+def _restore_session_scalars(snapshots: list[tuple[Any, dict[str, Any]]]) -> None:
+    """Restore previously snapshotted scalar columns via `set_committed_value`."""
+    if not snapshots:
+        return
+    try:
+        from sqlalchemy.orm.attributes import set_committed_value
+
+        for obj, cols in snapshots:
+            for col_key, col_val in cols.items():
+                try:
+                    set_committed_value(obj, col_key, col_val)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+async def _rollback_preserving_scalars_worker(session: Any) -> None:
+    """Roll back `session` (swallowing dead-connection rollback errors) while always
+    restoring committed scalar columns so attached ORM instances never stay expired."""
+    snapshots = _snapshot_session_scalars(session)
+    try:
+        rollback_fn = getattr(session, "rollback", None)
+        if callable(rollback_fn):
+            await rollback_fn()
+    except Exception:
+        pass
+    finally:
+        _restore_session_scalars(snapshots)
+
+
 async def _end_clean_readonly_txn(session: Any) -> None:
     """End a clean read-only autobegin transaction without expiring loaded ORM attributes."""
     if not isinstance(session, AsyncSession):
@@ -589,46 +714,928 @@ async def _end_clean_readonly_txn(session: Any) -> None:
     in_tx_fn = getattr(session, "in_transaction", None)
     if callable(in_tx_fn) and not in_tx_fn():
         return
+    snapshots = _snapshot_session_scalars(session)
     try:
-        from sqlalchemy import inspect as sa_inspect
-        from sqlalchemy.orm.attributes import set_committed_value
-
-        sync_sess = getattr(session, "sync_session", None)
-        snapshots: list[tuple[Any, dict[str, Any]]] = []
-        if sync_sess is not None:
-            for obj in list(sync_sess.identity_map.values()):
-                st = sa_inspect(obj)
-                loaded_cols = {
-                    attr.key: st.dict[attr.key]
-                    for attr in st.mapper.column_attrs
-                    if attr.key in st.dict
-                }
-                if loaded_cols:
-                    snapshots.append((obj, loaded_cols))
         await session.rollback()
-        for obj, loaded_cols in snapshots:
-            for col_key, col_val in loaded_cols.items():
-                set_committed_value(obj, col_key, col_val)
+    except Exception:
+        pass
+    finally:
+        _restore_session_scalars(snapshots)
+
+
+async def _voice_job_cancelled(
+    session: AsyncSession,
+    job: Job,
+    *,
+    job_id: str | None = None,
+    raise_on_error: bool = False,
+) -> bool:
+    """Batch AJ (H5): re-read the job's status from the DB via a pure async scalar SELECT.
+
+    Root fix for MissingGreenlet (2026-12-07): previously this called
+    `await session.refresh(job)` inside `try/except Exception: return False`.
+    SQLAlchemy's `Session.refresh` expires every attribute on `job` BEFORE
+    borrowing a connection; under DB pool saturation (`QueuePool` timeout),
+    the SELECT failed and the swallowed exception left `job` expired, causing
+    the very next synchronous `job.id`/`job.user_id` read to trigger lazy IO
+    outside `greenlet_spawn`. Querying `select(Job.status)` never mutates or
+    expires the ORM instance, even on DB timeout.
+    """
+    jid = str(job_id) if job_id is not None else str(_safe_orm_attr(job, "id", "") or "")
+    if not jid:
+        return False
+    try:
+        status_val = (
+            await session.execute(select(Job.status).where(Job.id == jid))
+        ).scalar_one_or_none()
+    except Exception:
+        if raise_on_error:
+            raise
+        return False
+    return status_val == JobStatus.CANCELLED.value
+
+
+def _completion_stage_dir(job_id: str) -> Path:
+    return settings.storage_root / "dp_refs" / str(job_id)
+
+
+def _completion_meta_path(job_id: str) -> Path:
+    return _completion_stage_dir(job_id) / "completion_meta.json"
+
+
+def _completion_staged_wav_path(job_id: str) -> Path:
+    return _completion_stage_dir(job_id) / "completed_output.wav"
+
+
+def _save_staged_clone_completion(job_id: str, meta: dict[str, Any]) -> None:
+    stage_dir = _completion_stage_dir(job_id)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = _completion_meta_path(job_id)
+    tmp_path = stage_dir / "completion_meta.json.tmp"
+    tmp_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_path, meta_path)
+
+
+def _stage_clone_completion(
+    *,
+    job_id: str,
+    user_id: int,
+    converted_wav_path: Path,
+    out_filename: str,
+    duration_seconds: int,
+    used_fallback: bool,
+    reference_trimmed: bool,
+    is_nara: bool,
+    use_gpu_route: bool,
+    vox_runtime_seconds: float,
+    gpu_cost_usd_final: float | None,
+    gpu_reported_s_final: float,
+    gpu_calls_final: int,
+    model_name: str,
+    display_name: str,
+    lang: str,
+    preset_voice: str | None,
+    source_audio_path: str | None,
+    model_id: int | None,
+    engine_value: str | None,
+    auto_deliver: bool,
+    is_paid: bool,
+    target_chat_id: int | None,
+    target_msg_id: int | None,
+) -> dict[str, Any]:
+    """Durably preserve validated synthesized audio + completion metadata outside `temp_dir`."""
+    stage_dir = _completion_stage_dir(job_id)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged_wav = _completion_staged_wav_path(job_id)
+    if converted_wav_path.is_file():
+        tmp_wav = stage_dir / "completed_output.wav.tmp"
+        shutil.copy2(converted_wav_path, tmp_wav)
+        os.replace(tmp_wav, staged_wav)
+    meta: dict[str, Any] = {
+        "v": 1,
+        "job_id": str(job_id),
+        "user_id": int(user_id),
+        "staged_wav_path": str(staged_wav),
+        "out_filename": str(out_filename),
+        "duration_seconds": int(duration_seconds or 0),
+        "used_fallback": bool(used_fallback),
+        "reference_trimmed": bool(reference_trimmed),
+        "is_nara": bool(is_nara),
+        "use_gpu_route": bool(use_gpu_route),
+        "vox_runtime_seconds": float(vox_runtime_seconds or 0.0),
+        "gpu_cost_usd_final": float(gpu_cost_usd_final) if gpu_cost_usd_final is not None else None,
+        "gpu_reported_s_final": float(gpu_reported_s_final or 0.0),
+        "gpu_calls_final": int(gpu_calls_final or 0),
+        "model_name": str(model_name or "Standard"),
+        "display_name": str(display_name or model_name or "Standard"),
+        "lang": str(lang or "my"),
+        "preset_voice": preset_voice,
+        "source_audio_path": source_audio_path,
+        "model_id": model_id,
+        "engine_value": engine_value,
+        "auto_deliver": bool(auto_deliver),
+        "is_paid": bool(is_paid),
+        "target_chat_id": target_chat_id,
+        "target_msg_id": target_msg_id,
+        "custom_voice_label": None,
+        "cloud_sync_done": False,
+        "cloud_synced": False,
+        "billed": False,
+        "success_committed": False,
+        "settled_voice_sec": 0,
+        "permanent_wav_path": None,
+        "delivered": False,
+        "created_at": time.time(),
+    }
+    _save_staged_clone_completion(job_id, meta)
+    return meta
+
+
+def _load_staged_clone_completion(job_id: str) -> dict[str, Any] | None:
+    """Return staged completion metadata iff valid metadata + non-empty audio file exist on disk."""
+    meta_path = _completion_meta_path(job_id)
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(meta, dict) or str(meta.get("job_id") or "") != str(job_id):
+        return None
+    staged_p = Path(str(meta.get("staged_wav_path") or _completion_staged_wav_path(job_id)))
+    perm_raw = meta.get("permanent_wav_path")
+    perm_p = Path(str(perm_raw)) if perm_raw else None
+    has_staged = staged_p.is_file() and staged_p.stat().st_size > 0
+    has_perm = perm_p is not None and perm_p.is_file() and perm_p.stat().st_size > 0
+    if not (has_staged or has_perm):
+        return None
+    meta["staged_wav_path"] = str(staged_p if has_staged else perm_p)
+    return meta
+
+
+def has_staged_clone_completion(job_id: str) -> bool:
+    """True when `job_id` has validated synthesized audio staged on disk awaiting completion."""
+    return _load_staged_clone_completion(job_id) is not None
+
+
+def _cleanup_staged_clone_completion(job_id: str) -> None:
+    for p in (
+        _completion_meta_path(job_id),
+        _completion_staged_wav_path(job_id),
+        _completion_stage_dir(job_id) / "completion_meta.json.tmp",
+        _completion_stage_dir(job_id) / "completed_output.wav.tmp",
+    ):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _is_non_retryable_billing_error(exc: BaseException) -> bool:
+    """Deterministic business-rule billing rejections (insufficient balance) are NOT transient DB outages."""
+    if not isinstance(exc, ValueError):
+        return False
+    msg = str(exc or "")
+    return bool(_INSUFFICIENT_BALANCE_RE.search(msg) or "insufficient" in msg.lower())
+
+
+def _is_permanent_telegram_delivery_error(exc: BaseException) -> bool:
+    low = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        tok in low
+        for tok in (
+            "forbidden",
+            "blocked by the user",
+            "user is deactivated",
+            "chat not found",
+            "bot can't initiate conversation",
+            "have no rights to send",
+        )
+    )
+
+
+async def _park_completion_pending_job(
+    *,
+    session: AsyncSession,
+    job: Job,
+    job_id: str,
+    user_id: int,
+    meta: dict[str, Any],
+    prior_dp_choice_state: dict[str, Any] | None,
+    attempts: int,
+    last_error: Exception,
+) -> bool:
+    """Park a job with validated synthesized audio in a non-terminal, resumable state
+    (`WAITING_CHOICE` with `completion_pending=True`) when DB completion retries are exhausted.
+    NEVER marks FAILED, NEVER refunds, and preserves the staged audio on disk."""
+    now_ts = time.time()
+    park_state: dict[str, Any] = (
+        dict(prior_dp_choice_state) if isinstance(prior_dp_choice_state, dict) else {}
+    )
+    park_state.setdefault("v", 1)
+    park_state["kind"] = _vc.KIND_CLONE
+    park_state["park_reason"] = _vc.PARK_REASON_COMPLETION_PENDING
+    park_state["completion_pending"] = True
+    park_state.setdefault("first_parked_at", now_ts)
+    park_state["parked_at"] = now_ts
+    park_state.pop("resumed_at", None)
+    park_state["worker_host"] = _vc.current_worker_host()
+    park_state["staged_wav_path"] = str(meta.get("staged_wav_path") or "")
+    park_state["completion_meta_path"] = str(_completion_meta_path(job_id))
+    park_state["completion_attempts"] = int(attempts)
+    park_state["last_error"] = f"{type(last_error).__name__}: {last_error}"[:240]
+    park_state["tier"] = _vc.TIER_PAID if meta.get("is_paid") else _vc.TIER_FREE
+
+    meta["last_error"] = park_state["last_error"]
+    meta["parked_at"] = now_ts
+    try:
+        _save_staged_clone_completion(job_id, meta)
     except Exception:
         pass
 
-
-async def _voice_job_cancelled(session: AsyncSession, job: Job) -> bool:
-    """Batch AJ (H5): re-read the job's status from the DB.
-
-    The cancel endpoints (user + admin) flip the row to CANCELLED and
-    refund while the worker is mid-flight; the worker's in-memory copy
-    never sees that write. Before AJ the worker billed the full
-    duration anyway and overwrote the row to SUCCESS — the user was
-    told "cancelled + refunded" and charged in full. The worker now
-    re-reads at the two points where money/delivery commit: before
-    billing, and after the billing commit before delivery.
-    """
+    db_parked = False
     try:
-        await session.refresh(job)
-    except Exception:
+        await _rollback_preserving_scalars_worker(session)
+        park_json = _vc.dump_choice_state(park_state)
+        res = await session.execute(
+            update(Job)
+            .where(
+                Job.id == job_id,
+                Job.status.in_(
+                    [
+                        JobStatus.RUNNING.value,
+                        JobStatus.QUEUED.value,
+                        JobStatus.WAITING_CHOICE.value,
+                        JobStatus.PENDING.value,
+                    ]
+                ),
+            )
+            .values(
+                status=JobStatus.WAITING_CHOICE.value,
+                voice_choice_state=park_json,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount:
+            session.add(
+                AuditLog(
+                    admin_id=0,
+                    action="job.completion_parked",
+                    target_type="job",
+                    target_id=job_id,
+                    details_json=json.dumps(
+                        {
+                            "user_id": user_id,
+                            "attempts": int(attempts),
+                            "staged_wav_path": str(meta.get("staged_wav_path") or ""),
+                            "last_error": park_state["last_error"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+            )
+            await session.commit()
+            _sync_job_scalars(
+                job,
+                {
+                    "status": JobStatus.WAITING_CHOICE.value,
+                    "voice_choice_state": park_json,
+                },
+            )
+            db_parked = True
+        else:
+            await _rollback_preserving_scalars_worker(session)
+    except Exception as park_err:
+        await _rollback_preserving_scalars_worker(session)
+        logger.error(
+            "clone_completion_park_db_write_failed job=%s user=%s park_err=%s: %s",
+            job_id,
+            user_id,
+            type(park_err).__name__,
+            park_err,
+        )
+
+    logger.error(
+        "clone_completion_parked job=%s user=%s db_parked=%s status=%s attempts=%d staged_wav=%s last_error=%s",
+        job_id,
+        user_id,
+        db_parked,
+        JobStatus.WAITING_CHOICE.value if db_parked else "UNCHANGED_NON_TERMINAL",
+        attempts,
+        meta.get("staged_wav_path"),
+        park_state["last_error"],
+    )
+    return db_parked
+
+
+async def _deliver_completed_voice_job(
+    *,
+    bot: Bot | None,
+    job_id: str,
+    target_chat_id: int | None,
+    target_msg_id: int | None,
+    audio_source_path: Path,
+    meta: dict[str, Any],
+) -> bool:
+    """Deliver a completed voice job to Telegram with bounded retry and ZERO DB IO."""
+    if not (bot and target_chat_id):
         return False
-    return job.status == JobStatus.CANCELLED.value
+    if meta.get("delivered"):
+        return True
+
+    lang = str(meta.get("lang") or "my")
+    duration_seconds = int(meta.get("duration_seconds") or 0)
+    used_fallback = bool(meta.get("used_fallback"))
+    reference_trimmed = bool(meta.get("reference_trimmed"))
+    caption_model_name = str(meta.get("display_name") or meta.get("model_name") or "Standard")
+    auto_deliver = bool(meta.get("auto_deliver"))
+    preset_voice = meta.get("preset_voice")
+    custom_voice_label = str(meta.get("custom_voice_label") or "").strip() or None
+    fallback_note = t("worker_fallback_note", lang) if used_fallback else ""
+    trim_note = t("worker_ref_trim_note", lang) if reference_trimmed else ""
+
+    max_attempts = max(1, int(DELIVERY_RETRY_MAX_ATTEMPTS))
+    backoffs = tuple(DELIVERY_RETRY_BACKOFF_SECONDS)
+    delivered = False
+
+    if auto_deliver:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                if audio_source_path.stat().st_size > _effective_telegram_send_limit_bytes():
+                    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+
+                    app_url = settings.mini_app_url
+                    kb = InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [
+                                InlineKeyboardButton(
+                                    text=t("clone_btn_miniapp_listen", lang),
+                                    web_app=WebAppInfo(url=f"{app_url}?tab=tab-voice"),
+                                )
+                            ]
+                        ]
+                    )
+                    await bot.send_message(
+                        chat_id=target_chat_id,
+                        text=t("clone_audio_too_large_text", lang, job_id=short_job_code(job_id)) + fallback_note + trim_note,
+                        reply_markup=kb,
+                        parse_mode="HTML",
+                    )
+                else:
+                    audio_file = FSInputFile(
+                        str(audio_source_path),
+                        filename=branded_download_filename(
+                            "Voice",
+                            Path(audio_source_path).suffix.lstrip(".") or "wav",
+                            title=voice_filename_label(
+                                preset_voice,
+                                custom_voice_name=custom_voice_label,
+                            ),
+                            job_id=job_id,
+                        ),
+                    )
+                    caption = build_voice_direct_caption(
+                        lang,
+                        model_name=caption_model_name,
+                        duration_seconds=duration_seconds,
+                        job_id=job_id,
+                        retention_hours=_voice_retention_hours(),
+                        used_fallback=used_fallback,
+                        reference_trimmed=reference_trimmed,
+                    )
+                    await bot.send_audio(
+                        chat_id=target_chat_id,
+                        audio=audio_file,
+                        caption=caption,
+                        parse_mode="HTML",
+                    )
+                delivered = True
+                meta["delivered"] = True
+                try:
+                    _save_staged_clone_completion(job_id, meta)
+                except Exception:
+                    pass
+                if target_msg_id:
+                    await safe_edit_status(bot, target_chat_id, target_msg_id, t("status_completed", lang))
+                break
+            except Exception as send_err:
+                if _is_permanent_telegram_delivery_error(send_err) or attempt >= max_attempts:
+                    logger.warning("Failed to deliver audio via Telegram for job %s: %s", job_id, send_err)
+                    break
+                delay_s = float(backoffs[min(attempt - 1, len(backoffs) - 1)]) if backoffs else 0.0
+                logger.warning(
+                    "Transient Telegram audio delivery failure for job %s (attempt %d/%d, retry in %.1fs): %s",
+                    job_id,
+                    attempt,
+                    max_attempts,
+                    delay_s,
+                    send_err,
+                )
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+    else:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                app_url = settings.mini_app_url
+                kb = build_voice_completion_keyboard(lang, job_id=job_id, app_url=app_url)
+                notify_text = build_voice_completion_message(
+                    lang,
+                    model_name=caption_model_name,
+                    duration_seconds=duration_seconds,
+                    job_id=job_id,
+                    retention_hours=_voice_retention_hours(),
+                    used_fallback=used_fallback,
+                    reference_trimmed=reference_trimmed,
+                )
+                await bot.send_message(
+                    chat_id=target_chat_id,
+                    text=notify_text,
+                    reply_markup=kb,
+                    parse_mode="HTML",
+                )
+                delivered = True
+                meta["delivered"] = True
+                try:
+                    _save_staged_clone_completion(job_id, meta)
+                except Exception:
+                    pass
+                break
+            except Exception as notify_err:
+                if _is_permanent_telegram_delivery_error(notify_err) or attempt >= max_attempts:
+                    logger.warning("Could not send completion alert to user %s: %s", target_chat_id, notify_err)
+                    break
+                delay_s = float(backoffs[min(attempt - 1, len(backoffs) - 1)]) if backoffs else 0.0
+                logger.warning(
+                    "Transient Telegram alert failure for job %s (attempt %d/%d, retry in %.1fs): %s",
+                    job_id,
+                    attempt,
+                    max_attempts,
+                    delay_s,
+                    notify_err,
+                )
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+        if target_msg_id:
+            await safe_edit_status(bot, target_chat_id, target_msg_id, t("status_completed", lang))
+
+    return delivered
+
+
+async def _complete_synthesized_voice_job(
+    *,
+    session: AsyncSession,
+    job: Job,
+    bot: Bot | None,
+    job_id: str,
+    user_id: int,
+    target_chat_id: int | None,
+    target_msg_id: int | None,
+    meta: dict[str, Any],
+    prior_dp_choice_state: dict[str, Any] | None,
+) -> tuple[bool, bool]:
+    """Resilient completion sequence after synthesis has written & validated the output audio.
+
+    Sequence:
+      1. Cancel/already-SUCCESS check via pure async scalar SELECT (never `session.refresh`).
+      2. Cloud sync (secondary workers only) with zero open DB transaction.
+      3. Single atomic DB transaction: idempotent debit -> telemetry -> outputs/ copy ->
+         conditional UPDATE `status = SUCCESS`.
+      4. Bounded retry (`COMPLETION_RETRY_MAX_ATTEMPTS`, `COMPLETION_RETRY_BACKOFF_SECONDS`)
+         on transient DB / cloud-sync errors.
+      5. If retries are exhausted, park in non-terminal resumable `WAITING_CHOICE`
+         (`completion_pending=True`) with staged audio preserved and admin-visible log/AuditLog —
+         NEVER `FAILED`.
+      6. Deliver via Telegram with bounded retry and zero open DB transaction.
+
+    Returns `(completed_ok, completion_parked)`.
+    """
+    from types import SimpleNamespace
+
+    max_attempts = max(1, int(COMPLETION_RETRY_MAX_ATTEMPTS))
+    backoffs = tuple(COMPLETION_RETRY_BACKOFF_SECONDS)
+    duration_seconds = int(meta.get("duration_seconds") or 0)
+    used_fallback = bool(meta.get("used_fallback"))
+    reference_trimmed = bool(meta.get("reference_trimmed"))
+    is_nara = bool(meta.get("is_nara"))
+    use_gpu_route = bool(meta.get("use_gpu_route"))
+    vox_runtime_seconds = float(meta.get("vox_runtime_seconds") or 0.0)
+    gpu_cost_usd_final = meta.get("gpu_cost_usd_final")
+    gpu_reported_s_final = float(meta.get("gpu_reported_s_final") or 0.0)
+    gpu_calls_final = int(meta.get("gpu_calls_final") or 0)
+    model_name = str(meta.get("model_name") or "Standard")
+    out_filename = str(meta.get("out_filename") or f"{job_id}.wav")
+    preset_voice = meta.get("preset_voice")
+    auto_deliver = bool(meta.get("auto_deliver", False))
+    staged_wav = Path(str(meta.get("staged_wav_path") or _completion_staged_wav_path(job_id)))
+
+    permanent_wav_path: Path | None = (
+        Path(str(meta["permanent_wav_path"])) if meta.get("permanent_wav_path") else None
+    )
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            # 1. Pure async scalar SELECT — never expires `job` on DB timeout.
+            db_row = (
+                await session.execute(
+                    select(Job.status, Job.result_path, Job.seconds_consumed).where(Job.id == job_id)
+                )
+            ).first()
+            db_status = db_row[0] if db_row is not None else None
+            db_result_path = db_row[1] if db_row is not None else None
+            db_seconds_consumed = int(db_row[2] or 0) if db_row is not None else 0
+
+            if db_status == JobStatus.CANCELLED.value:
+                logger.info("Voice job %s was cancelled before billing; not charging or delivering.", job_id)
+                if not settings.is_admin(user_id):
+                    res_ref = await refund_or_release_job(
+                        session,
+                        user_id,
+                        job_id,
+                        reason="USER_CANCELLED",
+                        note="Voice job cancelled before billing",
+                    )
+                    if not res_ref.get("found"):
+                        from app.services.ledger import refund_job_seconds
+                        await refund_job_seconds(session, user_id, job_id)
+                await session.commit()
+                _sync_job_scalars(job, {"status": JobStatus.CANCELLED.value})
+                _cleanup_staged_clone_completion(job_id)
+                return False, False
+
+            if db_status == JobStatus.SUCCESS.value:
+                meta["billed"] = True
+                meta["success_committed"] = True
+                if db_result_path:
+                    permanent_wav_path = Path(str(db_result_path))
+                    meta["permanent_wav_path"] = str(permanent_wav_path)
+                if db_seconds_consumed:
+                    meta["settled_voice_sec"] = db_seconds_consumed
+                try:
+                    _save_staged_clone_completion(job_id, meta)
+                except Exception:
+                    pass
+                await _end_clean_readonly_txn(session)
+                _sync_job_scalars(
+                    job,
+                    {
+                        "status": JobStatus.SUCCESS.value,
+                        **({"result_path": str(db_result_path)} if db_result_path else {}),
+                    },
+                )
+                break
+
+            # 2. Cloud sync with zero open DB transaction (no-op on primary).
+            if not meta.get("cloud_sync_done"):
+                await _end_clean_readonly_txn(session)
+                synced = await sync_output_to_cloud(job_id, staged_wav)
+                if (
+                    not synced
+                    and not getattr(settings, "instance_primary", True)
+                    and (getattr(settings, "worker_token", "") or "").strip()
+                ):
+                    raise RuntimeError("Failed to upload rendered output to cloud server")
+                meta["cloud_sync_done"] = True
+                meta["cloud_synced"] = bool(synced)
+                try:
+                    _save_staged_clone_completion(job_id, meta)
+                except Exception:
+                    pass
+
+                # Batch AJ (H5): re-check cancel after cloud sync before billing.
+                post_sync_status = (
+                    await session.execute(select(Job.status).where(Job.id == job_id))
+                ).scalar_one_or_none()
+                if post_sync_status == JobStatus.CANCELLED.value:
+                    logger.info(
+                        "Voice job %s was cancelled during cloud sync; not charging or delivering.",
+                        job_id,
+                    )
+                    if not settings.is_admin(user_id):
+                        res_ref = await refund_or_release_job(
+                            session,
+                            user_id,
+                            job_id,
+                            reason="USER_CANCELLED",
+                            note="Voice job cancelled during cloud sync",
+                        )
+                        if not res_ref.get("found"):
+                            from app.services.ledger import refund_job_seconds
+                            await refund_job_seconds(session, user_id, job_id)
+                    await session.commit()
+                    _sync_job_scalars(job, {"status": JobStatus.CANCELLED.value})
+                    _cleanup_staged_clone_completion(job_id)
+                    return False, False
+
+            # 3. Single atomic DB transaction: custom voice label -> debit (idempotent) ->
+            #    telemetry -> outputs/ copy -> conditional status=SUCCESS commit.
+            if auto_deliver and not preset_voice and meta.get("custom_voice_label") is None:
+                _job_probe = SimpleNamespace(
+                    preset_voice=preset_voice,
+                    source_audio_path=meta.get("source_audio_path"),
+                    user_id=user_id,
+                    model_id=meta.get("model_id"),
+                )
+                meta["custom_voice_label"] = (
+                    await resolve_job_custom_voice_name(session, _job_probe) or ""
+                )
+
+            settled_voice_sec = 0 if used_fallback else duration_seconds
+            if not settings.is_admin(user_id):
+                if used_fallback:
+                    logger.info(
+                        "Voice job %s delivered via Edge fallback; "
+                        "releasing reserve with zero voice-balance deduction (Batch CH).",
+                        job_id,
+                    )
+                    await release_job_reservation(
+                        session,
+                        user_id,
+                        job_id,
+                        reason="EDGE_FALLBACK",
+                        note="Delivered via Edge fallback (no voice deduction)",
+                    )
+                else:
+                    settle_res = await settle_job_reservation(
+                        session,
+                        user_id=user_id,
+                        job_id=job_id,
+                        actual_recap_seconds=0,
+                        actual_voice_seconds=duration_seconds,
+                        raise_on_voice_shortfall=True,
+                        note=f"Voice clone generation ({model_name}, {duration_seconds}s)",
+                    )
+                    if settle_res.get("found"):
+                        settled_voice_sec = int(settle_res.get("settled_voice_seconds") or 0)
+                    else:
+                        await consume_seconds(
+                            session=session,
+                            user_id=user_id,
+                            seconds_to_consume=duration_seconds,
+                            job_id=job_id,
+                            note=f"Voice clone generation ({model_name}, {duration_seconds}s)",
+                        )
+            else:
+                logger.info(
+                    "Admin voice job %s completed (%ss); skipping balance deduction.",
+                    job_id,
+                    duration_seconds,
+                )
+                session.add(
+                    AuditLog(
+                        admin_id=user_id,
+                        action="admin.voice_clone",
+                        target_type="job",
+                        target_id=job_id,
+                        details_json=json.dumps(
+                            {
+                                "model": model_name,
+                                "duration_seconds": duration_seconds,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                )
+
+            if is_nara and not used_fallback:
+                await record_cost_telemetry(
+                    session,
+                    job_id=job_id,
+                    user_id=user_id,
+                    provider="nara_cpu",
+                    model_name=str(preset_voice or "nara_cpu"),
+                    requests_count=1,
+                    audio_seconds=float(duration_seconds or 0.0),
+                    runtime_seconds=vox_runtime_seconds,
+                    usd_override=0.0,
+                    cost_basis="local_cpu",
+                )
+            elif use_gpu_route and not used_fallback:
+                await record_cost_telemetry(
+                    session,
+                    job_id=job_id,
+                    user_id=user_id,
+                    provider="runpod",
+                    model_name=model_name or "VoxCPM",
+                    requests_count=max(1, gpu_calls_final or 1),
+                    audio_seconds=float(duration_seconds or 0.0),
+                    runtime_seconds=gpu_reported_s_final,
+                    usd_override=float(gpu_cost_usd_final or 0.0),
+                    cost_basis="runpod_reconciled",
+                )
+            else:
+                await record_cost_telemetry(
+                    session,
+                    job_id=job_id,
+                    user_id=user_id,
+                    provider="edge_tts" if used_fallback else "voxcpm",
+                    model_name=model_name or "VoxCPM",
+                    requests_count=1,
+                    audio_seconds=float(duration_seconds or 0.0),
+                    runtime_seconds=0.0 if used_fallback else vox_runtime_seconds,
+                )
+
+            # Batch AJ (H7): copy into outputs/ only AFTER billing succeeded.
+            outputs_dir = settings.storage_root / "outputs"
+            outputs_dir.mkdir(parents=True, exist_ok=True)
+            permanent_wav_path = outputs_dir / f"{job_id}_{out_filename}"
+            if staged_wav.is_file():
+                if (not permanent_wav_path.is_file()) or permanent_wav_path.stat().st_size == 0:
+                    if staged_wav.resolve() != permanent_wav_path.resolve():
+                        shutil.copy2(staged_wav, permanent_wav_path)
+            out_bytes = int(permanent_wav_path.stat().st_size) if permanent_wav_path.is_file() else 0
+
+            if meta.get("cloud_synced") and out_bytes > 0:
+                await record_cost_telemetry(
+                    session,
+                    job_id=job_id,
+                    user_id=user_id,
+                    provider="bandwidth",
+                    bytes_transferred=out_bytes,
+                )
+
+            finished_ts = utc_now()
+            update_values: dict[str, Any] = {
+                "status": JobStatus.SUCCESS.value,
+                "finished_at": finished_ts,
+                "seconds_consumed": 0 if used_fallback else settled_voice_sec,
+                "voice_audio_seconds": 0 if used_fallback else int(duration_seconds or 0),
+                "output_duration_seconds": int(duration_seconds or 0),
+                "result_path": str(permanent_wav_path),
+                "output_size_bytes": out_bytes,
+                "error_message": None,
+            }
+            if used_fallback:
+                update_values["engine"] = "edge_fallback"
+            elif meta.get("engine_value"):
+                update_values["engine"] = str(meta["engine_value"])
+            if preset_voice is not None:
+                update_values["preset_voice"] = preset_voice
+            if reference_trimmed:
+                update_values["reference_trimmed"] = True
+            if _vc.is_completion_pending_state(prior_dp_choice_state):
+                # Clear the completion_pending marker once SUCCESS commits.
+                if prior_dp_choice_state and prior_dp_choice_state.get("prompt_message_id"):
+                    cleaned_vc = dict(prior_dp_choice_state)
+                    cleaned_vc.pop("completion_pending", None)
+                    if cleaned_vc.get("park_reason") == _vc.PARK_REASON_COMPLETION_PENDING:
+                        cleaned_vc.pop("park_reason", None)
+                    update_values["voice_choice_state"] = _vc.dump_choice_state(cleaned_vc)
+                else:
+                    update_values["voice_choice_state"] = None
+
+            # Batch AJ (H5): conditional SUCCESS write — never overwrite CANCELLED.
+            succ_res = await session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.status.in_(
+                        [
+                            JobStatus.RUNNING.value,
+                            JobStatus.QUEUED.value,
+                            JobStatus.WAITING_CHOICE.value,
+                            JobStatus.PENDING.value,
+                        ]
+                    ),
+                )
+                .values(**update_values)
+                .execution_options(synchronize_session=False)
+            )
+            if not succ_res.rowcount:
+                await _rollback_preserving_scalars_worker(session)
+                cur_st = (
+                    await session.execute(select(Job.status).where(Job.id == job_id))
+                ).scalar_one_or_none()
+                if cur_st == JobStatus.CANCELLED.value:
+                    logger.info(
+                        "Voice job %s was cancelled during billing; keeping CANCELLED.",
+                        job_id,
+                    )
+                    if not settings.is_admin(user_id):
+                        res_ref = await refund_or_release_job(
+                            session, user_id, job_id, reason="USER_CANCELLED"
+                        )
+                        if not res_ref.get("found"):
+                            from app.services.ledger import refund_job_seconds
+                            await refund_job_seconds(session, user_id, job_id)
+                    await session.commit()
+                    try:
+                        permanent_wav_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    _sync_job_scalars(job, {"status": JobStatus.CANCELLED.value, "result_path": None})
+                    _cleanup_staged_clone_completion(job_id)
+                    return False, False
+                if cur_st == JobStatus.SUCCESS.value:
+                    await _end_clean_readonly_txn(session)
+                    _sync_job_scalars(job, {"status": JobStatus.SUCCESS.value})
+                    meta["billed"] = True
+                    meta["success_committed"] = True
+                    meta["permanent_wav_path"] = str(permanent_wav_path)
+                    try:
+                        _save_staged_clone_completion(job_id, meta)
+                    except Exception:
+                        pass
+                    break
+                raise RuntimeError(
+                    f"Unexpected non-active status {cur_st!r} during voice job {job_id} completion"
+                )
+
+            await session.commit()
+            _sync_job_scalars(job, update_values)
+            if reference_trimmed:
+                job.reference_trimmed = True
+            meta["billed"] = True
+            meta["success_committed"] = True
+            meta["settled_voice_sec"] = settled_voice_sec
+            meta["permanent_wav_path"] = str(permanent_wav_path)
+            try:
+                _save_staged_clone_completion(job_id, meta)
+            except Exception:
+                pass
+            break
+
+        except Exception as comp_exc:
+            if _is_non_retryable_billing_error(comp_exc):
+                await _rollback_preserving_scalars_worker(session)
+                _cleanup_staged_clone_completion(job_id)
+                raise
+            await _rollback_preserving_scalars_worker(session)
+            if attempt < max_attempts:
+                delay_s = float(backoffs[min(attempt - 1, len(backoffs) - 1)]) if backoffs else 0.0
+                logger.warning(
+                    "clone_completion_retry job=%s user=%s attempt=%d/%d delay_s=%.1f err=%s: %s",
+                    job_id,
+                    user_id,
+                    attempt,
+                    max_attempts,
+                    delay_s,
+                    type(comp_exc).__name__,
+                    comp_exc,
+                )
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+                continue
+            await _park_completion_pending_job(
+                session=session,
+                job=job,
+                job_id=job_id,
+                user_id=user_id,
+                meta=meta,
+                prior_dp_choice_state=prior_dp_choice_state,
+                attempts=attempt,
+                last_error=comp_exc,
+            )
+            return False, True
+
+    # Ensure permanent file exists (e.g. if a previous commit succeeded before ACK drop)
+    if permanent_wav_path is None:
+        permanent_wav_path = settings.storage_root / "outputs" / f"{job_id}_{out_filename}"
+    if (not permanent_wav_path.is_file() or permanent_wav_path.stat().st_size == 0) and staged_wav.is_file():
+        try:
+            permanent_wav_path.parent.mkdir(parents=True, exist_ok=True)
+            if staged_wav.resolve() != permanent_wav_path.resolve():
+                shutil.copy2(staged_wav, permanent_wav_path)
+        except Exception:
+            pass
+
+    # Guarantee zero open DB transaction during Telegram upload/send.
+    await _end_clean_readonly_txn(session)
+
+    audio_source_path = permanent_wav_path if permanent_wav_path.is_file() else staged_wav
+    await _deliver_completed_voice_job(
+        bot=bot,
+        job_id=job_id,
+        target_chat_id=target_chat_id,
+        target_msg_id=target_msg_id,
+        audio_source_path=audio_source_path,
+        meta=meta,
+    )
+
+    # Batch DP: a resumed congestion-parked job that has now completed — retire its choice buttons.
+    if prior_dp_choice_state is not None:
+        if bot is not None and prior_dp_choice_state.get("prompt_message_id"):
+            _prompt_job = SimpleNamespace(
+                id=job_id,
+                voice_choice_state=_vc.dump_choice_state(prior_dp_choice_state),
+            )
+            await _vc.clear_prompt_for_job(bot, _prompt_job)
+        if not _vc.is_completion_pending_state(prior_dp_choice_state):
+            _done_tier = (
+                _vc.TIER_FREE
+                if _vc.is_free_choice_state(prior_dp_choice_state)
+                else _vc.TIER_PAID
+            )
+            logger.info(
+                "dp_park_event action=completed_after_park tier=%s kind=clone job=%s user=%s audio_s=%d",
+                _done_tier,
+                job_id,
+                user_id,
+                int(duration_seconds or 0),
+            )
+
+    _cleanup_staged_clone_completion(job_id)
+    logger.info("Successfully completed voice job %s (duration=%ss)", job_id, duration_seconds)
+    return True, False
 
 
 async def _probe_job_cancelled_fresh(job_id: str) -> bool:
@@ -1997,13 +3004,116 @@ async def process_single_job(
     if is_recap:
         return await process_recap_job(session, job, bot=bot)
 
-    temp_dir = settings.storage_root / "temp" / str(job.id)
+    job_id = str(_safe_orm_attr(job, "id", "") or job.id)
+    user_id = int(_safe_orm_attr(job, "user_id", 0) or job.user_id)
+    job_chat_id = _safe_orm_attr(job, "chat_id", None)
+    job_status_msg_id = _safe_orm_attr(job, "status_message_id", None)
+    job_speed_preset = _safe_orm_attr(job, "speed_preset", None)
+    job_auto_deliver = bool(getattr(job, "auto_deliver", False))
+    job_source_audio_path = _safe_orm_attr(job, "source_audio_path", None)
+    job_model_id = _safe_orm_attr(job, "model_id", None)
+    job_preset_voice = _safe_orm_attr(job, "preset_voice", None)
+    job_engine = _safe_orm_attr(job, "engine", None)
+    _dp_choice_state = _vc.parse_choice_state(
+        _safe_orm_attr(job, "voice_choice_state", None)
+    )
+    target_chat_id = chat_id or job_chat_id or user_id
+    target_msg_id = status_msg_id or job_status_msg_id
+
+    # Clone Completion Resilience (2026-12-07): if a prior worker pass already
+    # synthesized and validated the output audio and parked on DB persistence,
+    # resume directly into the completion sequence with ZERO re-synthesis.
+    _resumed_meta = _load_staged_clone_completion(job_id)
+    if _resumed_meta is not None:
+        logger.info(
+            "Resuming staged completion for voice job %s without re-synthesis.",
+            job_id,
+        )
+        _resumed_chat_id = target_chat_id or _resumed_meta.get("target_chat_id") or user_id
+        _resumed_msg_id = target_msg_id or _resumed_meta.get("target_msg_id")
+        if job_auto_deliver and not _resumed_meta.get("auto_deliver"):
+            _resumed_meta["auto_deliver"] = True
+        _res_ok = False
+        _res_parked = False
+        try:
+            _res_ok, _res_parked = await _complete_synthesized_voice_job(
+                session=session,
+                job=job,
+                bot=bot,
+                job_id=job_id,
+                user_id=user_id,
+                target_chat_id=_resumed_chat_id,
+                target_msg_id=_resumed_msg_id,
+                meta=_resumed_meta,
+                prior_dp_choice_state=_dp_choice_state,
+            )
+            return _res_ok
+        except Exception as _res_exc:
+            if _is_non_retryable_billing_error(_res_exc):
+                await _rollback_preserving_scalars_worker(session)
+                _res_lang = str(_resumed_meta.get("lang") or "my")
+                user_error = _user_facing_worker_error(_res_exc, _res_lang)
+                fail_ts = utc_now()
+                await session.execute(
+                    update(Job)
+                    .where(Job.id == job_id, Job.status != JobStatus.CANCELLED.value)
+                    .values(
+                        status=JobStatus.FAILED.value,
+                        error_message=user_error,
+                        finished_at=fail_ts,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if not settings.is_admin(user_id):
+                    res_ref = await refund_or_release_job(
+                        session, user_id, job_id, reason="JOB_FAILED"
+                    )
+                    if not res_ref.get("found"):
+                        from app.services.ledger import refund_job_seconds
+                        await refund_job_seconds(session, user_id, job_id)
+                await session.commit()
+                _sync_job_scalars(
+                    job,
+                    {
+                        "status": JobStatus.FAILED.value,
+                        "error_message": user_error,
+                        "finished_at": fail_ts,
+                    },
+                )
+                fail_msg = build_voice_failure_message(
+                    _res_lang,
+                    job_id=job_id,
+                    reason=user_error,
+                    refunded=not settings.is_admin(user_id),
+                )
+                await safe_edit_status(bot, _resumed_chat_id, _resumed_msg_id, fail_msg)
+                return False
+            await _park_completion_pending_job(
+                session=session,
+                job=job,
+                job_id=job_id,
+                user_id=user_id,
+                meta=_resumed_meta,
+                prior_dp_choice_state=_dp_choice_state,
+                attempts=1,
+                last_error=_res_exc,
+            )
+            _res_parked = True
+            return False
+        finally:
+            if not _res_parked:
+                try:
+                    from app.services import gpu_runpod as _gpu_cleanup_res
+                    _gpu_cleanup_res.clear_job_rerouted(job_id)
+                except Exception:
+                    pass
+                _vc.cleanup_clone_park_artifacts(job_id, job_source_audio_path)
+
+    temp_dir = settings.storage_root / "temp" / job_id
     temp_dir.mkdir(parents=True, exist_ok=True)
 
-    user = await session.get(User, job.user_id)
+    user = await session.get(User, user_id)
     lang = user.language_code if user else "my"
-    target_chat_id = chat_id or job.chat_id or job.user_id
-    target_msg_id = status_msg_id or job.status_message_id
 
     # Batch DP: park-and-ask state for THIS run. ``parked`` tells the
     # finally block to preserve the job's reference audio (a parked
@@ -2012,6 +3122,9 @@ async def process_single_job(
     # owner's previously recorded choice when this run IS a resume.
     parked = False
     gpu_rerouted = False
+    completion_parked = False
+    synthesis_completed = False
+    _staged_meta: dict[str, Any] | None = None
     _hf_in_flight_acquired = False
     _use_gpu_route = False
     _was_gpu_rerouted = False
@@ -2019,10 +3132,7 @@ async def process_single_job(
     _gpu_cost_usd_final: float | None = None
     _gpu_reported_s_final: float = 0.0
     _gpu_calls_final: int = 0
-    _dp_choice_state = _vc.parse_choice_state(
-        getattr(job, "voice_choice_state", None)
-    )
-    _dp_is_admin = settings.is_admin(job.user_id)
+    _dp_is_admin = settings.is_admin(user_id)
     _dp_paid = bool(
         _dp_is_admin
         or (
@@ -2113,6 +3223,11 @@ async def process_single_job(
             except Exception:
                 pass
 
+        model_name_scalar = str(getattr(model, "name", None) or "Standard")
+        job.status = JobStatus.RUNNING.value
+        job.started_at = utc_now()
+        await session.commit()
+
         tracker = JobProgressTracker(
             bot=bot,
             chat_id=target_chat_id,
@@ -2121,10 +3236,6 @@ async def process_single_job(
             lang=lang,
         )
         await tracker.update_step(1)
-
-        job.status = JobStatus.RUNNING.value
-        job.started_at = utc_now()
-        await session.commit()
 
         # Stage 2: Prepare base audio & Normalize
         await tracker.update_step(2)
@@ -3252,402 +4363,180 @@ async def process_single_job(
         # job instead (the failure path refunds any debit and tells
         # the user why) when the pace is physically implausible.
         implausible = _implausible_audio_reason(
-            clean_text, duration_seconds, job.speed_preset
+            clean_text, duration_seconds, job_speed_preset
         )
         if implausible:
             raise RuntimeError(implausible)
 
-        # Batch AJ (H5): cancel re-check BEFORE billing. A cancel that
-        # landed during synthesis has already flipped the row to
-        # CANCELLED (and the cancel path owns the refund semantics —
-        # nothing has been charged yet, so there is nothing to
-        # refund). Honour it: no charge, no delivery, no SUCCESS.
-        if await _voice_job_cancelled(session, job):
-            logger.info("Voice job %s was cancelled before billing; not charging or delivering.", job.id)
-            if not settings.is_admin(job.user_id):
-                await release_job_reservation(
-                    session,
-                    job.user_id,
-                    str(job.id),
-                    reason="USER_CANCELLED",
-                    note="Voice job cancelled before billing",
-                )
-            await session.commit()
-            return False
+        if not (converted_wav_path.is_file() and converted_wav_path.stat().st_size > 0):
+            raise RuntimeError("Synthesized output audio file is missing or empty")
 
-        # End the clean read-only transaction opened by _voice_job_cancelled
-        # and upload the rendered output BEFORE opening the wallet settlement
-        # transaction so no wallet FOR UPDATE lock or DB transaction is held
-        # across the HTTP upload (and retries).
-        await _end_clean_readonly_txn(session)
-        synced = await sync_output_to_cloud(job.id, converted_wav_path)
-        if not synced and not getattr(settings, "instance_primary", True) and (getattr(settings, "worker_token", "") or "").strip():
-            raise RuntimeError("Failed to upload rendered output to cloud server")
-
-        # Batch AJ (H7): billing comes FIRST before persisting outputs/ or result_path.
-        settled_voice_sec = 0 if used_fallback else duration_seconds
-        if not settings.is_admin(job.user_id):
-            if used_fallback:
-                logger.info(
-                    "Voice job %s delivered via Edge fallback; "
-                    "releasing reserve with zero voice-balance deduction (Batch CH).",
-                    job.id,
-                )
-                await release_job_reservation(
-                    session,
-                    job.user_id,
-                    str(job.id),
-                    reason="EDGE_FALLBACK",
-                    note="Delivered via Edge fallback (no voice deduction)",
-                )
-            else:
-                settle_res = await settle_job_reservation(
-                    session,
-                    user_id=job.user_id,
-                    job_id=str(job.id),
-                    actual_recap_seconds=0,
-                    actual_voice_seconds=duration_seconds,
-                    raise_on_voice_shortfall=True,
-                    note=f"Voice clone generation ({model.name}, {duration_seconds}s)",
-                )
-                if settle_res.get("found"):
-                    settled_voice_sec = int(settle_res.get("settled_voice_seconds") or 0)
-                else:
-                    await consume_seconds(
-                        session=session,
-                        user_id=job.user_id,
-                        seconds_to_consume=duration_seconds,
-                        job_id=str(job.id),
-                        note=f"Voice clone generation ({model.name}, {duration_seconds}s)",
-                    )
-        else:
-            logger.info("Admin voice job %s completed (%ss); skipping balance deduction.", job.id, duration_seconds)
-            session.add(
-                AuditLog(
-                    admin_id=job.user_id,
-                    action="admin.voice_clone",
-                    target_type="job",
-                    target_id=str(job.id),
-                    details_json=json.dumps({
-                        "model": getattr(model, "name", "Standard"),
-                        "duration_seconds": duration_seconds,
-                    }, ensure_ascii=False),
-                )
-            )
-
-        if is_nara and not used_fallback:
-            await record_cost_telemetry(
-                session,
-                job_id=str(job.id),
-                user_id=job.user_id,
-                provider="nara_cpu",
-                model_name=str(getattr(job, "preset_voice", "") or "nara_cpu"),
-                requests_count=1,
-                audio_seconds=float(duration_seconds or 0.0),
-                runtime_seconds=float(_vox_runtime_seconds),
-                usd_override=0.0,
-                cost_basis="local_cpu",
-            )
-        elif _use_gpu_route and not used_fallback:
-            await record_cost_telemetry(
-                session,
-                job_id=str(job.id),
-                user_id=job.user_id,
-                provider="runpod",
-                model_name=str(getattr(model, "name", "VoxCPM") or "VoxCPM"),
-                requests_count=max(1, int(_gpu_calls_final or 1)),
-                audio_seconds=float(duration_seconds or 0.0),
-                runtime_seconds=float(_gpu_reported_s_final),
-                usd_override=float(_gpu_cost_usd_final or 0.0),
-                cost_basis="runpod_reconciled",
-            )
-        else:
-            await record_cost_telemetry(
-                session,
-                job_id=str(job.id),
-                user_id=job.user_id,
-                provider="edge_tts" if used_fallback else "voxcpm",
-                model_name=str(getattr(model, "name", "VoxCPM") or "VoxCPM"),
-                requests_count=1,
-                audio_seconds=float(duration_seconds or 0.0),
-                runtime_seconds=0.0 if used_fallback else float(_vox_runtime_seconds),
-            )
-
-        # Batch CH (Item 2): fallback-delivered jobs consumed no voice minutes.
-        job.seconds_consumed = 0 if used_fallback else settled_voice_sec
-        job.voice_audio_seconds = 0 if used_fallback else int(duration_seconds or 0)
-        job.output_duration_seconds = int(duration_seconds or 0)
-        if used_fallback:
-            job.engine = "edge_fallback"
-        if reference_trimmed:
-            job.reference_trimmed = True
-
-        outputs_dir = settings.storage_root / "outputs"
-        outputs_dir.mkdir(parents=True, exist_ok=True)
-        permanent_wav_path = outputs_dir / f"{job.id}_{out_filename}"
-        if converted_wav_path.resolve() != permanent_wav_path.resolve():
-            shutil.copy2(converted_wav_path, permanent_wav_path)
-        job.result_path = str(permanent_wav_path)
-        out_bytes = int(permanent_wav_path.stat().st_size) if permanent_wav_path.is_file() else 0
-        job.output_size_bytes = out_bytes
-
-        if synced and out_bytes > 0:
-            await record_cost_telemetry(
-                session,
-                job_id=str(job.id),
-                user_id=job.user_id,
-                provider="bandwidth",
-                bytes_transferred=out_bytes,
-            )
-
-        await session.commit()
-
-        # Batch AJ (H5): cancel re-check AFTER the billing commit,
-        # before delivery. A cancel in this window was told the job
-        # was cancelled; the charge above is refunded in full and the
-        # row stays CANCELLED — never delivered, never SUCCESS.
-        if await _voice_job_cancelled(session, job):
-            logger.info("Voice job %s was cancelled after billing; refunding and not delivering.", job.id)
-            res_ref = await refund_or_release_job(
-                session, job.user_id, str(job.id), reason="USER_CANCELLED"
-            )
-            if not res_ref.get("found"):
-                from app.services.ledger import refund_job_seconds
-                await refund_job_seconds(session, job.user_id, str(job.id))
-            job.result_path = None
-            await session.commit()
-            return False
-
-        # End the read-only transaction opened by _voice_job_cancelled BEFORE
-        # Telegram audio upload so a >60 s upload cannot kill the session used
-        # by the post-delivery UPDATE Job SET status=SUCCESS below.
-        await _end_clean_readonly_txn(session)
-
-        # Send completion audio or notification alert to user via Telegram Bot
-        if bot and target_chat_id:
-            caption_model_name = display_name or getattr(model, "name", "Standard")
-            fallback_note = t("worker_fallback_note", lang) if used_fallback else ""
-            trim_note = t("worker_ref_trim_note", lang) if reference_trimmed else ""
-            if getattr(job, "auto_deliver", False):
-                try:
-                    audio_source_path = permanent_wav_path if permanent_wav_path.is_file() else converted_wav_path
-                    if audio_source_path.stat().st_size > _effective_telegram_send_limit_bytes():
-                        # Over the Bot API send cap (hunt #3 B1): a
-                        # send_audio attempt would fail inside Telegram
-                        # and the user heard nothing at all. Tell them
-                        # plainly and route to the Mini App, where the
-                        # file stays downloadable; job still SUCCESS.
-                        from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
-                        app_url = settings.mini_app_url
-                        kb = InlineKeyboardMarkup(inline_keyboard=[
-                            [
-                                InlineKeyboardButton(
-                                    text=t("clone_btn_miniapp_listen", lang),
-                                    web_app=WebAppInfo(url=f"{app_url}?tab=tab-voice")
-                                )
-                            ]
-                        ])
-                        await bot.send_message(
-                            chat_id=target_chat_id,
-                            text=t("clone_audio_too_large_text", lang, job_id=short_job_code(job.id)) + fallback_note + trim_note,
-                            reply_markup=kb,
-                            parse_mode="HTML",
-                        )
-                    else:
-                        # Branded delivery name only — the file on disk
-                        # keeps out_filename (2026-12-07 naming scheme).
-                        _custom_voice_label = await resolve_job_custom_voice_name(session, job)
-                        audio_file = FSInputFile(
-                            str(audio_source_path),
-                            filename=branded_download_filename(
-                                "Voice",
-                                Path(audio_source_path).suffix.lstrip(".") or "wav",
-                                title=voice_filename_label(
-                                    getattr(job, "preset_voice", None),
-                                    custom_voice_name=_custom_voice_label,
-                                ),
-                                job_id=job.id,
-                            ),
-                        )
-                        caption = build_voice_direct_caption(
-                            lang,
-                            model_name=str(caption_model_name),
-                            duration_seconds=duration_seconds,
-                            job_id=job.id,
-                            retention_hours=_voice_retention_hours(),
-                            used_fallback=bool(used_fallback),
-                            reference_trimmed=bool(reference_trimmed),
-                        )
-                        await bot.send_audio(
-                            chat_id=target_chat_id,
-                            audio=audio_file,
-                            caption=caption,
-                            parse_mode="HTML",
-                        )
-                    if target_msg_id:
-                        await safe_edit_status(bot, target_chat_id, target_msg_id, t("status_completed", lang))
-                except Exception as send_err:
-                    logger.warning("Failed to deliver audio via Telegram for job %s: %s", job.id, send_err)
-            else:
-                # Mini App Job: Send push notification alert with 1-button-per-row keyboard
-                try:
-                    app_url = settings.mini_app_url
-                    kb = build_voice_completion_keyboard(lang, job_id=job.id, app_url=app_url)
-                    notify_text = build_voice_completion_message(
-                        lang,
-                        model_name=str(caption_model_name),
-                        duration_seconds=duration_seconds,
-                        job_id=job.id,
-                        retention_hours=_voice_retention_hours(),
-                        used_fallback=bool(used_fallback),
-                        reference_trimmed=bool(reference_trimmed),
-                    )
-                    await bot.send_message(
-                        chat_id=target_chat_id,
-                        text=notify_text,
-                        reply_markup=kb,
-                        parse_mode="HTML",
-                    )
-                except Exception as notify_err:
-                    logger.warning("Could not send completion alert to user %s: %s", target_chat_id, notify_err)
-                # Also flip the job's progress/status card to its completed
-                # state. Without this, bot-submitted jobs kept showing the
-                # step-4 "in progress" stepper forever, so the chat looked
-                # unfinished even though the job had succeeded (the direct
-                # delivery branch above already did this edit).
-                if target_msg_id:
-                    await safe_edit_status(bot, target_chat_id, target_msg_id, t("status_completed", lang))
-
-        # Batch AJ (H5): the SUCCESS write is CONDITIONAL on the row
-        # still being RUNNING — a cancel that landed during delivery
-        # must never be overwritten back to SUCCESS.
-        _succ_res = await session.execute(
-            update(Job)
-            .where(Job.id == job.id, Job.status == JobStatus.RUNNING.value)
-            .values(status=JobStatus.SUCCESS.value, finished_at=utc_now())
-            .execution_options(synchronize_session=False)
+        # Owner rule (2026-12-07): once output audio exists and is valid,
+        # stage it durably outside temp_dir; any subsequent DB or delivery
+        # failure must NEVER mark the job FAILED.
+        synthesis_completed = True
+        eff_preset_voice = _safe_orm_attr(job, "preset_voice", job_preset_voice)
+        eff_engine_val = _safe_orm_attr(job, "engine", job_engine)
+        eff_source_audio_path = _safe_orm_attr(job, "source_audio_path", job_source_audio_path)
+        _staged_meta = _stage_clone_completion(
+            job_id=job_id,
+            user_id=user_id,
+            converted_wav_path=converted_wav_path,
+            out_filename=out_filename,
+            duration_seconds=int(duration_seconds or 0),
+            used_fallback=bool(used_fallback),
+            reference_trimmed=bool(reference_trimmed),
+            is_nara=bool(is_nara),
+            use_gpu_route=bool(_use_gpu_route),
+            vox_runtime_seconds=float(_vox_runtime_seconds),
+            gpu_cost_usd_final=_gpu_cost_usd_final,
+            gpu_reported_s_final=float(_gpu_reported_s_final),
+            gpu_calls_final=int(_gpu_calls_final),
+            model_name=model_name_scalar,
+            display_name=str(display_name or model_name_scalar),
+            lang=lang,
+            preset_voice=eff_preset_voice,
+            source_audio_path=eff_source_audio_path,
+            model_id=job_model_id,
+            engine_value=eff_engine_val,
+            auto_deliver=bool(getattr(job, "auto_deliver", job_auto_deliver)),
+            is_paid=bool(_dp_paid),
+            target_chat_id=target_chat_id,
+            target_msg_id=target_msg_id,
         )
-        if not _succ_res.rowcount:
-            await session.rollback()
-            if await _voice_job_cancelled(session, job):
-                logger.info("Voice job %s was cancelled during delivery; refunding instead of SUCCESS.", job.id)
-                if not settings.is_admin(job.user_id):
-                    res_ref = await refund_or_release_job(
-                        session, job.user_id, str(job.id), reason="USER_CANCELLED"
-                    )
-                    if not res_ref.get("found"):
-                        from app.services.ledger import refund_job_seconds
-                        await refund_job_seconds(session, job.user_id, str(job.id))
-                job.result_path = None
-                await session.commit()
-                return False
-            # Not a cancel (unexpected state): keep the job completable
-            # rather than stranding it — fall back to the plain write.
-            job.status = JobStatus.SUCCESS.value
-            job.finished_at = utc_now()
-            await session.commit()
-        else:
-            await session.commit()
-            job.status = JobStatus.SUCCESS.value
-            job.finished_at = utc_now()
-
-        # Batch DP: a resumed parked job that has now completed —
-        # retire its choice prompt's buttons.
-        if _dp_choice_state is not None:
-            if bot is not None:
-                await _vc.clear_prompt_for_job(bot, job)
-            _done_tier = (
-                _vc.TIER_FREE
-                if _vc.is_free_choice_state(_dp_choice_state)
-                else _vc.TIER_PAID
-            )
-            logger.info(
-                "dp_park_event action=completed_after_park tier=%s kind=clone job=%s user=%s audio_s=%d",
-                _done_tier,
-                job.id,
-                job.user_id,
-                int(duration_seconds or 0),
-            )
-
-        logger.info("Successfully completed voice job %s (duration=%ss)", job.id, duration_seconds)
-        return True
+        ok_done, completion_parked = await _complete_synthesized_voice_job(
+            session=session,
+            job=job,
+            bot=bot,
+            job_id=job_id,
+            user_id=user_id,
+            target_chat_id=target_chat_id,
+            target_msg_id=target_msg_id,
+            meta=_staged_meta,
+            prior_dp_choice_state=_dp_choice_state,
+        )
+        return ok_done
 
     except Exception as exc:
-        # Clear any failed/PendingRollback transaction state before refreshing or refunding.
+        # Owner rule hard guard (2026-12-07): once output audio exists and is
+        # valid, a persistence/delivery exception must NEVER overwrite the job
+        # to FAILED (except deterministic insufficient-balance rejections).
+        if synthesis_completed and not _is_non_retryable_billing_error(exc):
+            if _staged_meta is not None:
+                await _park_completion_pending_job(
+                    session=session,
+                    job=job,
+                    job_id=job_id,
+                    user_id=user_id,
+                    meta=_staged_meta,
+                    prior_dp_choice_state=_dp_choice_state,
+                    attempts=1,
+                    last_error=exc,
+                )
+            else:
+                await _rollback_preserving_scalars_worker(session)
+                logger.error(
+                    "clone_completion_unexpected_error job=%s user=%s err=%s: %s",
+                    job_id,
+                    user_id,
+                    type(exc).__name__,
+                    exc,
+                )
+            completion_parked = True
+            return False
+
+        # Clear any failed/PendingRollback transaction state without leaving ORM
+        # rows expired, and check cancel state via pure scalar SELECT (never refresh).
+        await _rollback_preserving_scalars_worker(session)
+        cur_status = None
         try:
-            await session.rollback()
+            cur_status = (
+                await session.execute(select(Job.status).where(Job.id == job_id))
+            ).scalar_one_or_none()
         except Exception:
-            pass
-        # Batch AJ (H5): a failure racing a cancel must not overwrite
-        # CANCELLED with FAILED either — the cancel path already
-        # refunded and told the user; the refund attempt below stays
-        # (net-aware: it can only return the unrefunded delta).
-        try:
-            await session.refresh(job)
-        except Exception:
-            pass
-        if job.status == JobStatus.CANCELLED.value:
-            if not settings.is_admin(job.user_id):
+            cur_status = _safe_orm_attr(job, "status", None)
+
+        if cur_status == JobStatus.CANCELLED.value:
+            if not settings.is_admin(user_id):
                 try:
                     res_ref = await refund_or_release_job(
-                        session, job.user_id, str(job.id), reason="USER_CANCELLED"
+                        session, user_id, job_id, reason="USER_CANCELLED"
                     )
                     if not res_ref.get("found"):
                         from app.services.ledger import refund_job_seconds
-                        await refund_job_seconds(session, job.user_id, str(job.id))
+                        await refund_job_seconds(session, user_id, job_id)
                     await session.commit()
                 except Exception:
                     pass
+            _sync_job_scalars(job, {"status": JobStatus.CANCELLED.value})
             return False
-        logger.exception("Voice job %s failed: %s", job.id, exc)
+
+        logger.exception("Voice job %s failed: %s", job_id, exc)
         # Store/post only the curated message (audit fix 2026-11-03):
         # the raw exception text is in the log line above; the stored
         # error_message is rendered verbatim by the Mini App and the
         # status card below quotes it to the user.
         user_error = _user_facing_worker_error(exc, lang)
-        job.status = JobStatus.FAILED.value
-        job.error_message = user_error
-        job.finished_at = utc_now()
+        fail_ts = utc_now()
+        await session.execute(
+            update(Job)
+            .where(Job.id == job_id, Job.status != JobStatus.CANCELLED.value)
+            .values(
+                status=JobStatus.FAILED.value,
+                error_message=user_error,
+                finished_at=fail_ts,
+            )
+            .execution_options(synchronize_session=False)
+        )
 
         # Refund or release reservation if any hold/debit occurred for this job
-        if not settings.is_admin(job.user_id):
+        if not settings.is_admin(user_id):
             res_ref = await refund_or_release_job(
-                session, job.user_id, str(job.id), reason="JOB_FAILED"
+                session, user_id, job_id, reason="JOB_FAILED"
             )
             if not res_ref.get("found"):
                 from app.services.ledger import refund_job_seconds
-                await refund_job_seconds(session, job.user_id, str(job.id))
+                await refund_job_seconds(session, user_id, job_id)
 
         await session.commit()
+        _sync_job_scalars(
+            job,
+            {
+                "status": JobStatus.FAILED.value,
+                "error_message": user_error,
+                "finished_at": fail_ts,
+            },
+        )
 
         fail_msg = build_voice_failure_message(
             lang,
-            job_id=str(job.id),
+            job_id=job_id,
             reason=user_error,
-            refunded=not settings.is_admin(job.user_id),
+            refunded=not settings.is_admin(user_id),
         )
         await safe_edit_status(bot, target_chat_id, target_msg_id, fail_msg)
         return False
 
     finally:
         if _hf_in_flight_acquired:
-            _hf_ledger.release_in_flight_gpu(str(job.id))
-        if not (parked or gpu_rerouted):
+            _hf_ledger.release_in_flight_gpu(job_id)
+        if not (parked or gpu_rerouted or completion_parked):
             try:
                 from app.services import gpu_runpod as _gpu_cleanup_mod
 
-                _gpu_cleanup_mod.clear_job_rerouted(str(job.id))
+                _gpu_cleanup_mod.clear_job_rerouted(job_id)
             except Exception:
                 pass
         if tracker:
             await tracker.stop_ticker()
         # Safe cleanup of intermediate files
         shutil.rmtree(temp_dir, ignore_errors=True)
-        if not (parked or gpu_rerouted):
-            _vc.cleanup_clone_park_artifacts(str(job.id), getattr(job, "source_audio_path", None))
-            if getattr(job, "source_audio_path", None):
+        if not (parked or gpu_rerouted or completion_parked):
+            cur_src = _safe_orm_attr(job, "source_audio_path", job_source_audio_path)
+            _vc.cleanup_clone_park_artifacts(job_id, cur_src)
+            if cur_src:
                 try:
-                    p = Path(job.source_audio_path)
+                    p = Path(cur_src)
                     if p.is_file() and ("temp" in str(p) or "dp_refs" in str(p)):
                         p.unlink(missing_ok=True)
                 except Exception:
@@ -3664,7 +4553,11 @@ VOICE_JOB_DEADLINE_SECONDS = 1800
 async def _fail_timed_out_job(job_id: str) -> None:
     """Mark a deadline-killed job FAILED and refund any partial
     charge, in a fresh session (the processing session was cancelled
-    mid-flight and cannot be trusted)."""
+    mid-flight and cannot be trusted).
+
+    Clone Completion Resilience (2026-12-07): if validated synthesized audio
+    is already staged on disk, re-queue for completion instead of failing.
+    """
     try:
         async with AsyncSessionLocal() as session:
             job = await session.get(Job, job_id)
@@ -3673,10 +4566,26 @@ async def _fail_timed_out_job(job_id: str) -> None:
                 JobStatus.RUNNING.value,
             ):
                 return
+            _hf_ledger.release_in_flight_gpu(str(job.id))
+            if has_staged_clone_completion(str(job.id)):
+                cur_vc = _vc.parse_choice_state(getattr(job, "voice_choice_state", None)) or {}
+                cur_vc.setdefault("v", 1)
+                cur_vc["kind"] = _vc.KIND_CLONE
+                cur_vc["park_reason"] = _vc.PARK_REASON_COMPLETION_PENDING
+                cur_vc["completion_pending"] = True
+                cur_vc["worker_host"] = _vc.current_worker_host()
+                job.status = JobStatus.QUEUED.value
+                job.voice_choice_state = _vc.dump_choice_state(cur_vc)
+                await session.commit()
+                logger.warning(
+                    "Timed-out voice job %s already has valid staged completion audio; "
+                    "re-queued for completion instead of failing.",
+                    job_id,
+                )
+                return
             job.status = JobStatus.FAILED.value
             job.error_message = "Voice job timed out (worker deadline exceeded)"
             job.finished_at = utc_now()
-            _hf_ledger.release_in_flight_gpu(str(job.id))
             if not settings.is_admin(job.user_id):
                 res_ref = await refund_or_release_job(
                     session, job.user_id, str(job.id), reason="WORKER_TIMEOUT"

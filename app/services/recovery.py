@@ -78,7 +78,48 @@ async def recover_stale_running_jobs(
 
     recovered_ids: list[str] = []
 
+    from app.services import voice_choice as _vc_rec
+    from app.worker import has_staged_clone_completion
+
     for job_id in candidate_ids:
+        # Clone Completion Resilience (2026-12-07): if a stale RUNNING voice
+        # job already has validated output audio staged on disk, NEVER fail or
+        # refund it — re-queue it as completion_pending so the worker finishes
+        # billing -> SUCCESS -> delivery without re-synthesizing.
+        if has_staged_clone_completion(job_id):
+            cur_vc_raw = (
+                await session.execute(
+                    select(Job.voice_choice_state).where(Job.id == job_id)
+                )
+            ).scalar_one_or_none()
+            cur_vc = _vc_rec.parse_choice_state(cur_vc_raw) or {}
+            cur_vc.setdefault("v", 1)
+            cur_vc["kind"] = _vc_rec.KIND_CLONE
+            cur_vc["park_reason"] = _vc_rec.PARK_REASON_COMPLETION_PENDING
+            cur_vc["completion_pending"] = True
+            cur_vc["worker_host"] = _vc_rec.current_worker_host()
+            requeue_res = await session.execute(
+                update(Job)
+                .where(
+                    Job.id == job_id,
+                    Job.status == JobStatus.RUNNING.value,
+                    Job.started_at <= cutoff,
+                )
+                .values(
+                    status=JobStatus.QUEUED.value,
+                    voice_choice_state=_vc_rec.dump_choice_state(cur_vc),
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if requeue_res.rowcount == 1:
+                await session.commit()
+                logger.warning(
+                    "Stale RUNNING voice job %s has staged completion audio; "
+                    "re-queued for completion instead of failing.",
+                    job_id,
+                )
+            continue
+
         # Step 2: Atomic state transition from RUNNING -> FAILED
         claim_stmt = (
             update(Job)
