@@ -85,22 +85,46 @@ def _claimed_by_other(payment: PaymentRequest, admin_id: int) -> bool:
 #   2. voice  (3 packages: 200, 500, 1000 [+200 bonus = 1200 grant minutes])
 #   3. recap  (3 packages: 30, 60, 180 — 1 Credit = 1 Min Final Output)
 # Database PricingPlan rows win wherever present (admin-editable price/credits/minutes/validity/is_active).
-# validity_days=0 means No Expiry (expires_at=None on wallet grant).
+# Customer-facing validity is 1 / 3 / 6 months per OFFICIAL_VALIDITY_MONTHS below (the schedule the
+# Group/Private AI fact sheet teaches). NOTE: the wallet-grant code still treats validity_days=0 as
+# "expires_at=None"; the seed values below are intentionally NOT changed in this round (billing finding).
 PLAN_CATALOGUE = [
     # A. Combo Packages (Credits BOTH wallets separately)
     {"code": "pkg_starter", "name": "Starter", "category": "combo", "sub_type": "combo", "minutes": 100, "recap_credits": 15, "price_mmk": 14900, "validity_days": 30, "is_topup": False, "badge": ""},
     {"code": "pkg_creator", "name": "Creator", "category": "combo", "sub_type": "combo", "minutes": 200, "recap_credits": 30, "price_mmk": 28500, "validity_days": 30, "is_topup": False, "badge": ""},
     {"code": "pkg_pro", "name": "Pro", "category": "combo", "sub_type": "combo", "minutes": 500, "recap_credits": 60, "price_mmk": 54900, "validity_days": 90, "is_topup": False, "badge": ""},
     {"code": "pkg_business", "name": "Business", "category": "combo", "sub_type": "combo", "minutes": 1000, "recap_credits": 180, "price_mmk": 114900, "validity_days": 0, "is_topup": False, "badge": ""},
-    # B. Voice Clone Minutes (No Expiry)
+    # B. Voice Clone Minutes (200 = 1 month, 500 = 3 months, 1000 = 6 months)
     {"code": "voice_200", "name": "200", "category": "voice", "sub_type": "voice", "minutes": 200, "recap_credits": 0, "price_mmk": 19800, "validity_days": 0, "is_topup": False, "badge": ""},
     {"code": "voice_500", "name": "500", "category": "voice", "sub_type": "voice", "minutes": 500, "recap_credits": 0, "price_mmk": 39500, "validity_days": 0, "is_topup": False, "badge": ""},
     {"code": "voice_1000", "name": "1000", "category": "voice", "sub_type": "voice", "minutes": 1200, "display_minutes": 1000, "recap_credits": 0, "price_mmk": 79200, "validity_days": 0, "is_topup": False, "badge": "bonus_200"},
-    # C. Recap Credits (1 Recap Credit = 1 Minute Final Recap Output; No Expiry)
+    # C. Recap Credits (1 Recap Credit = 1 Minute Final Recap Output; 30 = 1 month, 60 = 3 months, 180 = 6 months)
     {"code": "recap_30", "name": "30", "category": "recap", "sub_type": "recap", "minutes": 0, "recap_credits": 30, "price_mmk": 13500, "validity_days": 0, "is_topup": False, "badge": ""},
     {"code": "recap_60", "name": "60", "category": "recap", "sub_type": "recap", "minutes": 0, "recap_credits": 60, "price_mmk": 25500, "validity_days": 0, "is_topup": False, "badge": ""},
     {"code": "recap_180", "name": "180", "category": "recap", "sub_type": "recap", "minutes": 0, "recap_credits": 180, "price_mmk": 68400, "validity_days": 0, "is_topup": False, "badge": ""},
 ]
+
+# The ONE customer-facing validity schedule (months) for every official plan code. The AI fact sheet
+# (app/services/group_ai_admin.py::build_fact_sheet) renders its validity text from this mapping only.
+OFFICIAL_VALIDITY_MONTHS: dict[str, int] = {
+    "pkg_starter": 1,
+    "pkg_creator": 1,
+    "pkg_pro": 3,
+    "pkg_business": 6,
+    "voice_200": 1,
+    "voice_500": 3,
+    "voice_1000": 6,
+    "recap_30": 1,
+    "recap_60": 3,
+    "recap_180": 6,
+}
+
+
+def official_validity_months(code: str) -> int | None:
+    """Customer-facing validity in months for an official plan code (None if unlisted)."""
+    months = OFFICIAL_VALIDITY_MONTHS.get(str(code or ""))
+    return int(months) if months is not None else None
+
 
 # Legacy retired package codes kept read-only for in-flight historical requests / compatibility.
 LEGACY_PLAN_CATALOGUE = {

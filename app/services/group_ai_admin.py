@@ -1018,10 +1018,47 @@ def build_fact_sheet() -> str:
     ledger.py, the Mini App statics) on 2026-11-02.
     """
     from app.config import settings
-    from app.services.payments import PLAN_CATALOGUE
+    from app.services.payments import PLAN_CATALOGUE, official_validity_months
 
     free_seconds = int(getattr(settings, "free_daily_allowance_seconds", 300) or 300)
     free_minutes = free_seconds // 60
+    # ONE voice picker: every curated voice (local system voices + persona voices) is one
+    # family in the Mini App dropdown. Names/counts are derived live from the catalogue.
+    voice_names_all: list[str] = []
+    voice_names_local: list[str] = []
+    try:
+        from app.services.curated_voices import CURATED_VOICES
+
+        for _v in CURATED_VOICES.values():
+            _nm = str(_v.get("name_my") or "").split(" (")[0].strip()
+            if not _nm:
+                continue
+            voice_names_all.append(_nm)
+            if str(_v.get("engine") or "") == "nara":
+                voice_names_local.append(_nm)
+    except Exception:
+        voice_names_all, voice_names_local = [], []
+    voice_total = len(voice_names_all)
+    voice_local_count = len(voice_names_local)
+    voice_persona_count = voice_total - voice_local_count
+    # Free voice allowance split (per Asia/Yangon day): clone / persona voices are
+    # capped at `free_daily_voxcpm_cap_seconds`; the remainder is served by the
+    # local system voices. Both numbers come from the live settings.
+    _free_clone_cap_raw = getattr(settings, "free_daily_voxcpm_cap_seconds", 180)
+    free_clone_cap = min(
+        free_seconds,
+        max(0, int(_free_clone_cap_raw if _free_clone_cap_raw is not None else 180)),
+    )
+    free_local_seconds = max(0, free_seconds - free_clone_cap)
+    if free_local_seconds <= 0:
+        free_split_clause = "အားလုံးကို ကိုယ်ပိုင်အသံ/Persona နဲ့ သုံးလို့ ရ"
+    elif free_clone_cap <= 0:
+        free_split_clause = "အားလုံးကို System အသံနဲ့သာ သုံးလို့ ရ"
+    else:
+        free_split_clause = (
+            f"ဒီအထဲက ကိုယ်ပိုင်အသံ/Persona အများဆုံး {free_clone_cap} စက္ကန့်၊ "
+            f"ကျန် {free_local_seconds} စက္ကန့်က System အသံ"
+        )
     tts_daily_free = int(getattr(settings, "tts_daily_limit_minutes_free", 15) or 0)
     tts_daily_paid = int(getattr(settings, "tts_daily_limit_minutes_paid", 60) or 0)
     # Gemini pool taste: Free 2 min/day, Paid 10 min/day (own key never limited).
@@ -1033,15 +1070,23 @@ def build_fact_sheet() -> str:
 
     voice_free_daily_phrase = (
         f"နေ့စဉ် အခမဲ့ {free_seconds} စက္ကန့် ({free_minutes} မိနစ် — "
-        "မသုံးဖြစ်ရင် နောက်နေ့ မပေါင်းပါ)"
+        f"မသုံးဖြစ်ရင် နောက်နေ့ မပေါင်းပါ)၊ {free_split_clause}"
     )
     voice_free_steering_line = (
-        "• သတိပြုရန် (Free Voice Clone): Free အကောင့်သည် နေ့စဉ် အခမဲ့ "
+        "• သတိပြုရန် (Free Voice Clone): Free အကောင့်သည် Yangon အချိန်အရ နေ့စဉ် အခမဲ့ "
         f"{free_minutes} မိနစ် (စက္ကန့် {free_seconds}) ရရှိပြီး တစ်နေ့ဟာ တစ်နေ့ပဲ "
-        "သုံးနိုင်ပါသည် (မပေါင်းပါ) — 'အကန့်အသတ် မရှိ' ဟု မပြောပါနှင့်။"
+        f"သုံးနိုင်ပါသည် (မပေါင်းပါ)။ {free_split_clause}။ "
+        "Clone/Persona ကန့်သတ်ချက်ပဲ ကုန်ရင် Free အားလုံး ကုန်ပြီလို့ မပြောဘဲ ဒီနေ့ System အသံနဲ့ "
+        "ဆက်သုံးနိုင်ကြောင်း (သို့) နောက်နေ့ Yangon အချိန်ကျမှ ပြန်ရမယ်ဆိုတာ ပြောပါ — "
+        "'အကန့်အသတ် မရှိ' ဟု မပြောပါနှင့်။"
     )
+    # Character gates: Clone uses settings.character_limit_* (queue.py / webapp api); TTS uses the
+    # same tier pair bounded by the infrastructure safety ceiling (tts_service.tts_character_limit).
     free_chars = int(getattr(settings, "character_limit_free", 3000) or 3000)
     paid_chars = int(getattr(settings, "character_limit_purchased", 15000) or 15000)
+    safety_chars = int(getattr(settings, "infrastructure_safety_character_limit", 15000) or 15000)
+    tts_free_chars = min(free_chars, safety_chars)
+    tts_paid_chars = min(paid_chars, safety_chars)
     free_recap_max = int(getattr(settings, "recap_free_max_duration_seconds", 120) or 120)
     vip_recap_max = int(getattr(settings, "recap_max_duration_seconds", 600) or 600)
     # Flat v3 Recap pricing (1 Credit = 1 minute of final output).
@@ -1053,11 +1098,8 @@ def build_fact_sheet() -> str:
         f"အတွက် တစ်ပိုင်းကို အများဆုံး {vip_recap_max} စက္ကန့် ({vip_recap_max // 60} မိနစ်) (Watermark မပါ)။"
     )
     recap_split_line = (
-        "• Recap + Voice Rule (Dual-Burn): Normal AI Voice (Gemini/Edge) နဲ့ Subtitle-Only Recap မှာ "
-        "Recap Credit ပဲ ဖြတ်ပြီး Voice Clone မိနစ် မဖြတ်ပါ (Gemini အသံကို အကန့်အသတ်မရှိ သုံးလိုပါက Profile တွင် ကိုယ်ပိုင် Gemini API Key ထည့်ထားနိုင်ပါတယ်)။ "
-        "ကိုယ်ပိုင်အသံ / Persona Voice Clone Recap (VoxCPM) မှာတော့ Final Output အတွက် "
-        "Recap Credit နဲ့ တကယ်ထွက်လာတဲ့ Clone Audio Duration အတွက် Voice Clone မိနစ် နှစ်မျိုးလုံး သီးခြားစီ ဖြတ်ပါတယ်။ "
-        "အလုပ်မအောင်မြင်ရင် / Cancel လုပ်ရင် Reserve ထားတာ 100% ပြန်အမ်းပေးပါတယ်။"
+        "• Recap မှာ Voice မိနစ်လည်း ဘာကြောင့် ရွေ့သွားလဲ မေးရင် Buy Tab ထဲက စည်းကမ်းချက် (Terms) ကို "
+        "ကြည့်ခိုင်းပါ၊ မရှင်းရင် @VoiceCloneProAdmin ကို မေးခိုင်းပါ။ Paid Recap တွေ အရင်ထက် ပိုမြန်မြန် ရပါတယ်။"
     )
     # Referral numbers come from the ledger constants, not literals.
     try:
@@ -1068,31 +1110,24 @@ def build_fact_sheet() -> str:
         referral_seconds = 60
     referral_minutes = max(1, referral_seconds // 60)
 
-    # The 12 preset personas, derived live from the curated catalogue.
-    persona_names = ""
-    try:
-        from app.services.curated_voices import CURATED_VOICES
-
-        persona_names = "၊ ".join(
-            str(v.get("name_my") or "").split(" (")[0]
-            for v in CURATED_VOICES.values()
+    persona_names = "၊ ".join(voice_names_all)
+    voice_picker_lines: list[str] = []
+    if voice_total:
+        voice_picker_lines.append(
+            f"• Voice Studio မှာ အသံ Dropdown တစ်ခုတည်း — Persona အသံ {voice_total} မျိုး: {persona_names}။ "
+            f"စာရင်းထဲက ပထမ {voice_local_count} မျိုးက System အသံ (လူတစ်ယောက်ကို Clone လုပ်ထားတာ မဟုတ်၊ "
+            "'Free အသံ' လို့ အမည်တပ်မခေါ်ပါနှင့်) — Free မှာ Clone/Persona ကန့်သတ်ချက် ကုန်ရင်တောင် "
+            "System အသံနဲ့ ဆက်သုံးလို့ ရ။"
+            if voice_local_count
+            else f"• Voice Studio မှာ အသံ Dropdown တစ်ခုတည်း — Persona အသံ {voice_total} မျိုး: {persona_names}။"
         )
-    except Exception:
-        persona_names = ""
+        voice_picker_lines.append(
+            f"• ကိုယ်ပိုင်အသံ Upload နဲ့ ကျန် {voice_persona_count} မျိုးကို အကန့်အသတ်မရှိ သုံးခွင့်က "
+            f"Plan ဝယ်ထားသူအတွက်၊ Free က နေ့စဉ် {free_clone_cap} စက္ကန့်အတွင်းသာ။"
+        )
 
-    # Owner-mandated 2026-11-25 Group AI built-in sheet validity schedule (1 / 3 / 6 months).
-    sheet_validity_months = {
-        "pkg_starter": 1,
-        "pkg_creator": 1,
-        "pkg_pro": 3,
-        "pkg_business": 6,
-        "voice_200": 1,
-        "voice_500": 3,
-        "voice_1000": 6,
-        "recap_30": 1,
-        "recap_60": 3,
-        "recap_180": 6,
-    }
+    # Customer-facing validity comes from ONE shared mapping (payments.OFFICIAL_VALIDITY_MONTHS);
+    # this builder carries no schedule copy of its own.
 
     def price_line(entry: dict) -> str:
         name = entry.get("name") or entry["code"]
@@ -1106,7 +1141,7 @@ def build_fact_sheet() -> str:
                 parts.append(f"Voice {entry['minutes']} Mins")
         if entry.get("recap_credits"):
             parts.append(f"Recap {entry['recap_credits']} Credits")
-        months = sheet_validity_months.get(str(entry.get("code") or ""))
+        months = official_validity_months(str(entry.get("code") or ""))
         if months is not None:
             v_txt = f"သက်တမ်း {months} လ"
         else:
@@ -1121,6 +1156,291 @@ def build_fact_sheet() -> str:
     voice = [e for e in PLAN_CATALOGUE if e["category"] == "voice" and not e.get("is_topup")]
     recap = [e for e in PLAN_CATALOGUE if e["category"] == "recap" and not e.get("is_topup")]
 
+    # Validity paragraph rendered from the shared schedule (1 / 3 / 6 months = 30 / 90 / 180 days).
+    _mm_digits = str.maketrans("0123456789", "၀၁၂၃၄၅၆၇၈၉")
+
+    def _validity_label(entry: dict) -> str:
+        if entry["category"] == "voice":
+            disp = entry.get("display_minutes")
+            return f"Voice {disp if disp is not None else entry['minutes']}"
+        if entry["category"] == "recap":
+            return f"Recap {entry['recap_credits']}"
+        return str(entry.get("name") or entry["code"])
+
+    _validity_groups: list[str] = []
+    for _months in sorted(
+        {m for m in (official_validity_months(e["code"]) for e in PLAN_CATALOGUE) if m}
+    ):
+        _labels = [
+            _validity_label(e)
+            for e in PLAN_CATALOGUE
+            if not e.get("is_topup") and official_validity_months(e["code"]) == _months
+        ]
+        _days = _months * 30
+        _validity_groups.append(
+            f"{', '.join(_labels)} သည် သက်တမ်း {str(_days).translate(_mm_digits)} ရက် ({_days} Days) ({_months} လ)"
+        )
+    validity_line = (
+        "• သက်တမ်း (အရေးကြီး): လက်ရှိ Plan များ ၁/၃/၆ လ သက်တမ်းရှိသည် — "
+        + "၊ ".join(_validity_groups)
+        + " ဖြစ်သည်။ ဝယ်ယူအတည်ပြုသည့်နေ့မှ စတွက်၊ စောကုန်မည်မှ အရင်ဖြတ်သည် (FEFO)။ "
+        "မကုန်မီ ၃ ရက်အလို/၂၄ နာရီအလို Bot မှ DM နဲ့ သတိပေးသည်။ "
+        "ပျက်/Cancel ပြန်အမ်းရမည့် Credit/မိနစ်က သက်တမ်းကုန်ပြီးသား Package ကဆိုရင် +7 ရက် Grace ပေးသည်။ "
+        "ဟောင်း Balance မေးရင် @VoiceCloneProAdmin ကို ညွှန်းပါ။"
+    )
+
+    lines = [
+        "Voice Clone Pro ကို အခု ပြုပြင်ထိန်းသိမ်းမှု (Maintenance) "
+        "လုပ်နေပါတယ်။ Bot နဲ့ Mini App ထဲက ဖန်တီးမှု လုပ်ဆောင်ချက်တွေ "
+        "ယာယီ သုံးလို့ မရသေးပါဘူး — ဒါက သုံးစွဲသူဘက်က အမှား မဟုတ်ပါဘူး။"
+    ]
+    note = str(getattr(settings, "maintenance_note", "") or "").strip()
+    if note:
+        lines.append(note)
+    else:
+        lines.append(
+            "ပြန်ဖွင့်မယ့် အချိန်ကို ကြေညာ မထားရသေးပါဘူး — ပြီးတာနဲ့ "
+            "ဒီ Group ထဲမှာ အသိပေးပါမယ်။ ခဏ စောင့်ပေးပါနော်။"
+        )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Conversation context (IN-MEMORY ONLY — never stored, never logged)
+#
+# A small per-chat ring of the most recent candidate messages, fed to
+# the decision prompt so follow-ups ("အဲဒါဆို ဘယ်လောက်လဲ") make sense.
+# Consistent with this feature's no-storage stance: the buffer lives
+# only in process memory, is cleared on restart, and its contents are
+# never written to the database or the logs.
+# ---------------------------------------------------------------------------
+
+CONTEXT_BUFFER_MAX = 16  # candidate messages kept per chat (Batch GA: 10 cycled too fast in two-member bursts)
+CONTEXT_TEXT_MAX_CHARS = 300  # per-message truncation for the prompt
+
+
+class GroupContextBuffer:
+    """Per-chat ring buffer of recent candidate messages."""
+
+    def __init__(self, *, max_per_chat: int = CONTEXT_BUFFER_MAX) -> None:
+        self.max_per_chat = max_per_chat
+        self._by_chat: dict[int, deque[tuple[str, str]]] = {}
+
+    def push(self, chat_id: int, author_name: str, text: str) -> None:
+        entries = self._by_chat.get(int(chat_id))
+        if entries is None:
+            entries = deque(maxlen=self.max_per_chat)
+            self._by_chat[int(chat_id)] = entries
+        entries.append((str(author_name or "Member"), str(text or "")[:CONTEXT_TEXT_MAX_CHARS]))
+
+    def push_dedup(self, chat_id: int, author_name: str, text: str) -> None:
+        """Push unless identical `(author, truncated_text)` is already in this chat's buffer."""
+        cand = (str(author_name or "Member"), str(text or "")[:CONTEXT_TEXT_MAX_CHARS])
+        entries = self._by_chat.get(int(chat_id))
+        if entries and cand in entries:
+            return
+        self.push(chat_id, author_name, text)
+
+    def snapshot(self, chat_id: int) -> list[str]:
+        """Recent context as prompt lines, oldest first."""
+        entries = self._by_chat.get(int(chat_id))
+        if not entries:
+            return []
+        return [f"{name}: {text}" for name, text in entries]
+
+
+# Process-wide buffer (ephemeral by design, like the rate limiter).
+context_buffer = GroupContextBuffer()
+
+
+# ---------------------------------------------------------------------------
+# Fact sheet — built from codebase ground truth, never hand-maintained
+# ---------------------------------------------------------------------------
+
+
+def build_fact_sheet() -> str:
+    """The product KNOWLEDGE SHEET — the ONLY facts the AI may state.
+
+    Prices and limits are rendered from live code values (plan
+    catalogue + settings) so Admin edits flow through automatically;
+    feature descriptions are static text fact-checked against the
+    codebase (curated_voices.py, gemini_tts_engine.py, downloader.py,
+    ledger.py, the Mini App statics) on 2026-11-02.
+    """
+    from app.config import settings
+    from app.services.payments import PLAN_CATALOGUE, official_validity_months
+
+    free_seconds = int(getattr(settings, "free_daily_allowance_seconds", 300) or 300)
+    free_minutes = free_seconds // 60
+    # ONE voice picker: every curated voice (local system voices + persona voices) is one
+    # family in the Mini App dropdown. Names/counts are derived live from the catalogue.
+    voice_names_all: list[str] = []
+    voice_names_local: list[str] = []
+    try:
+        from app.services.curated_voices import CURATED_VOICES
+
+        for _v in CURATED_VOICES.values():
+            _nm = str(_v.get("name_my") or "").split(" (")[0].strip()
+            if not _nm:
+                continue
+            voice_names_all.append(_nm)
+            if str(_v.get("engine") or "") == "nara":
+                voice_names_local.append(_nm)
+    except Exception:
+        voice_names_all, voice_names_local = [], []
+    voice_total = len(voice_names_all)
+    voice_local_count = len(voice_names_local)
+    voice_persona_count = voice_total - voice_local_count
+    # Free voice allowance split (per Asia/Yangon day): clone / persona voices are
+    # capped at `free_daily_voxcpm_cap_seconds`; the remainder is served by the
+    # local system voices. Both numbers come from the live settings.
+    _free_clone_cap_raw = getattr(settings, "free_daily_voxcpm_cap_seconds", 180)
+    free_clone_cap = min(
+        free_seconds,
+        max(0, int(_free_clone_cap_raw if _free_clone_cap_raw is not None else 180)),
+    )
+    free_local_seconds = max(0, free_seconds - free_clone_cap)
+    if free_local_seconds <= 0:
+        free_split_clause = "အားလုံးကို ကိုယ်ပိုင်အသံ/Persona နဲ့ သုံးလို့ ရ"
+    elif free_clone_cap <= 0:
+        free_split_clause = "အားလုံးကို System အသံနဲ့သာ သုံးလို့ ရ"
+    else:
+        free_split_clause = (
+            f"ဒီအထဲက ကိုယ်ပိုင်အသံ/Persona အများဆုံး {free_clone_cap} စက္ကန့်၊ "
+            f"ကျန် {free_local_seconds} စက္ကန့်က System အသံ"
+        )
+    tts_daily_free = int(getattr(settings, "tts_daily_limit_minutes_free", 15) or 0)
+    tts_daily_paid = int(getattr(settings, "tts_daily_limit_minutes_paid", 60) or 0)
+    # Gemini pool taste: Free 2 min/day, Paid 10 min/day (own key never limited).
+    gemini_taste_free = int(getattr(settings, "free_gemini_taste_minutes", 2) or 0)
+    gemini_taste_paid = int(getattr(settings, "paid_gemini_taste_minutes", 10) or 0)
+
+    def _daily_cap_phrase(minutes: int) -> str:
+        return "အကန့်အသတ် မရှိ" if minutes <= 0 else f"တစ်နေ့ {minutes} မိနစ်"
+
+    voice_free_daily_phrase = (
+        f"နေ့စဉ် အခမဲ့ {free_seconds} စက္ကန့် ({free_minutes} မိနစ် — "
+        f"မသုံးဖြစ်ရင် နောက်နေ့ မပေါင်းပါ)၊ {free_split_clause}"
+    )
+    voice_free_steering_line = (
+        "• သတိပြုရန် (Free Voice Clone): Free အကောင့်သည် Yangon အချိန်အရ နေ့စဉ် အခမဲ့ "
+        f"{free_minutes} မိနစ် (စက္ကန့် {free_seconds}) ရရှိပြီး တစ်နေ့ဟာ တစ်နေ့ပဲ "
+        f"သုံးနိုင်ပါသည် (မပေါင်းပါ)။ {free_split_clause}။ "
+        "Clone/Persona ကန့်သတ်ချက်ပဲ ကုန်ရင် Free အားလုံး ကုန်ပြီလို့ မပြောဘဲ ဒီနေ့ System အသံနဲ့ "
+        "ဆက်သုံးနိုင်ကြောင်း (သို့) နောက်နေ့ Yangon အချိန်ကျမှ ပြန်ရမယ်ဆိုတာ ပြောပါ — "
+        "'အကန့်အသတ် မရှိ' ဟု မပြောပါနှင့်။"
+    )
+    # Character gates: Clone uses settings.character_limit_* (queue.py / webapp api); TTS uses the
+    # same tier pair bounded by the infrastructure safety ceiling (tts_service.tts_character_limit).
+    free_chars = int(getattr(settings, "character_limit_free", 3000) or 3000)
+    paid_chars = int(getattr(settings, "character_limit_purchased", 15000) or 15000)
+    safety_chars = int(getattr(settings, "infrastructure_safety_character_limit", 15000) or 15000)
+    tts_free_chars = min(free_chars, safety_chars)
+    tts_paid_chars = min(paid_chars, safety_chars)
+    free_recap_max = int(getattr(settings, "recap_free_max_duration_seconds", 120) or 120)
+    vip_recap_max = int(getattr(settings, "recap_max_duration_seconds", 600) or 600)
+    # Flat v3 Recap pricing (1 Credit = 1 minute of final output).
+    recap_cost_line = (
+        f"• Recap ကုန်ကျစရိတ် (1 Credit = Final Recap Output 1 မိနစ်): "
+        f"ထွက်လာသော Recap ဗီဒီယို ကြာချိန်အတိုင်း တစ်စက္ကန့်ချင်းစီ ဖြတ်ပါတယ် "
+        f"(ဥပမာ Output 2m 30s = 2.5 Recap Credits)။ Free အတွက် မူရင်းဗီဒီယို "
+        f"အများဆုံး {free_recap_max} စက္ကန့် ({free_recap_max // 60} မိနစ်) + Watermark၊ Plan ဝယ်ထားသူတွေ "
+        f"အတွက် တစ်ပိုင်းကို အများဆုံး {vip_recap_max} စက္ကန့် ({vip_recap_max // 60} မိနစ်) (Watermark မပါ)။"
+    )
+    recap_split_line = (
+        "• Recap မှာ Voice မိနစ်လည်း ဘာကြောင့် ရွေ့သွားလဲ မေးရင် Buy Tab ထဲက စည်းကမ်းချက် (Terms) ကို "
+        "ကြည့်ခိုင်းပါ၊ မရှင်းရင် @VoiceCloneProAdmin ကို မေးခိုင်းပါ။ Paid Recap တွေ အရင်ထက် ပိုမြန်မြန် ရပါတယ်။"
+    )
+    # Referral numbers come from the ledger constants, not literals.
+    try:
+        from app.services.ledger import REFERRAL_REWARD_SECONDS
+
+        referral_seconds = int(REFERRAL_REWARD_SECONDS)
+    except Exception:
+        referral_seconds = 60
+    referral_minutes = max(1, referral_seconds // 60)
+
+    persona_names = "၊ ".join(voice_names_all)
+    voice_picker_lines: list[str] = []
+    if voice_total:
+        voice_picker_lines.append(
+            f"• Voice Studio မှာ အသံ Dropdown တစ်ခုတည်း — Persona အသံ {voice_total} မျိုး: {persona_names}။ "
+            f"စာရင်းထဲက ပထမ {voice_local_count} မျိုးက System အသံ (လူတစ်ယောက်ကို Clone လုပ်ထားတာ မဟုတ်၊ "
+            "'Free အသံ' လို့ အမည်တပ်မခေါ်ပါနှင့်) — Free မှာ Clone/Persona ကန့်သတ်ချက် ကုန်ရင်တောင် "
+            "System အသံနဲ့ ဆက်သုံးလို့ ရ။"
+            if voice_local_count
+            else f"• Voice Studio မှာ အသံ Dropdown တစ်ခုတည်း — Persona အသံ {voice_total} မျိုး: {persona_names}။"
+        )
+        voice_picker_lines.append(
+            f"• ကိုယ်ပိုင်အသံ Upload နဲ့ ကျန် {voice_persona_count} မျိုးကို အကန့်အသတ်မရှိ သုံးခွင့်က "
+            f"Plan ဝယ်ထားသူအတွက်၊ Free က နေ့စဉ် {free_clone_cap} စက္ကန့်အတွင်းသာ။"
+        )
+
+    # Customer-facing validity comes from ONE shared mapping (payments.OFFICIAL_VALIDITY_MONTHS);
+    # this builder carries no schedule copy of its own.
+
+    def price_line(entry: dict) -> str:
+        name = entry.get("name") or entry["code"]
+        parts = []
+        if entry.get("minutes"):
+            disp_m = entry.get("display_minutes")
+            if disp_m is not None and int(disp_m) != int(entry["minutes"]):
+                bonus = int(entry["minutes"]) - int(disp_m)
+                parts.append(f"Voice {disp_m} Mins (+{bonus} Bonus = {entry['minutes']} Mins)")
+            else:
+                parts.append(f"Voice {entry['minutes']} Mins")
+        if entry.get("recap_credits"):
+            parts.append(f"Recap {entry['recap_credits']} Credits")
+        months = official_validity_months(str(entry.get("code") or ""))
+        if months is not None:
+            v_txt = f"သက်တမ်း {months} လ"
+        else:
+            vdays = int(entry["validity_days"]) if entry.get("validity_days") is not None else 30
+            if vdays > 0 and vdays % 30 == 0:
+                v_txt = f"သက်တမ်း {vdays // 30} လ"
+            else:
+                v_txt = f"သက်တမ်း {max(30, vdays)} ရက်"
+        return f"  - {name} ({' + '.join(parts)} · {v_txt}): {entry['price_mmk']:,} ကျပ်"
+
+    combined = [e for e in PLAN_CATALOGUE if e["category"] == "combo" and not e.get("is_topup")]
+    voice = [e for e in PLAN_CATALOGUE if e["category"] == "voice" and not e.get("is_topup")]
+    recap = [e for e in PLAN_CATALOGUE if e["category"] == "recap" and not e.get("is_topup")]
+
+    # Validity paragraph rendered from the shared schedule (1 / 3 / 6 months = 30 / 90 / 180 days).
+    _mm_digits = str.maketrans("0123456789", "၀၁၂၃၄၅၆၇၈၉")
+
+    def _validity_label(entry: dict) -> str:
+        if entry["category"] == "voice":
+            disp = entry.get("display_minutes")
+            return f"Voice {disp if disp is not None else entry['minutes']}"
+        if entry["category"] == "recap":
+            return f"Recap {entry['recap_credits']}"
+        return str(entry.get("name") or entry["code"])
+
+    _validity_groups: list[str] = []
+    for _months in sorted(
+        {m for m in (official_validity_months(e["code"]) for e in PLAN_CATALOGUE) if m}
+    ):
+        _labels = [
+            _validity_label(e)
+            for e in PLAN_CATALOGUE
+            if not e.get("is_topup") and official_validity_months(e["code"]) == _months
+        ]
+        _days = _months * 30
+        _validity_groups.append(
+            f"{', '.join(_labels)} သည် သက်တမ်း {str(_days).translate(_mm_digits)} ရက် ({_days} Days) ({_months} လ)"
+        )
+    validity_line = (
+        "• သက်တမ်း (အရေးကြီး): လက်ရှိ Plan များ ၁/၃/၆ လ သက်တမ်းရှိသည် — "
+        + "၊ ".join(_validity_groups)
+        + " ဖြစ်သည်။ ဝယ်ယူအတည်ပြုသည့်နေ့မှ စတွက်သည်။ "
+        "များစွာဝယ်လျှင် စောကုန်မည်မှ အရင်ဖြတ်သည် (FEFO)။ "
+        "မကုန်မီ ၃ ရက်အလို/၂၄ နာရီအလို Bot မှ DM နဲ့ သတိပေးသည်။ "
+        "Job ပျက်/Cancel ဖြစ်လို့ ပြန်အမ်းရမယ့် Credit/မိနစ်က သက်တမ်း ကုန်သွားပြီးသား Package ကဆိုရင် "
+        "+7 ရက် Grace ပေးပြီး ပြန်ထည့်ပေးသည်။ "
+        "ယခင် Balance ဟောင်းရှိသူတွေရဲ့ အကောင့်သီးသန့် မေးခွန်းက @VoiceCloneProAdmin ကို ညွှန်ပါ။"
+    )
+
     lines = [
         "=== KNOWLEDGE SHEET (ဒီအချက်တွေကလွဲပြီး ဘာမှ အသစ် ထွင်မပြောရ) ===",
         "【ထုတ်ကုန် အကြောင်း】",
@@ -1129,7 +1449,7 @@ def build_fact_sheet() -> str:
         "(၂) ဗီဒီယိုကို မြန်မာ ပြန်ပြောပြချက် ဗီဒီယို လုပ်ပေးတဲ့ Recap၊ "
         "(၃) လင့်ခ်ကနေ ဗီဒီယို/အသံ ဆွဲယူပေးတဲ့ Downloader။",
         "• Bot /start မှာ ခလုတ် ၃ ခုသာ ရှိပါတယ် — Mini App ဖွင့်ရန်၊ မိတ်ဆက်ရန် (Refer Friends) နှင့် ဘာသာစကား (Language)။ ကျန်တဲ့ လုပ်ဆောင်ချက်အားလုံး Mini App ထဲမှာ ရှိပါတယ်။",
-        "• Mini App ထဲမှာ Tab ၅ ခု ရှိပါတယ် — ပင်မ (Home), Voice Studio, TTS, Recap, Buy (ဝယ်ရန်)။",
+        "• Mini App ထဲမှာ အောက်ခြေ Tab ၅ ခု ရှိပါတယ် — ပင်မ (Home), Voice Studio, TTS, Recap, Buy (ဝယ်ရန်)။ မှတ်တမ်း (History) ကို အပေါ်မီနူး (သို့) ပင်မမှာ ဖွင့်နိုင်ပါတယ်။",
         "• စသုံးနည်း: @voiceclonepro_bot ကို ဖွင့် → Channel @VoiceClonePro နဲ့ ဒီ Community "
         "Group ကို Join (Mini App သုံးခွင့်က ဒီ နှစ်ခုလုံး Join ထားမှ ပွင့်ပါတယ် — တစ်ခုခုက "
         "ထွက်သွားရင် ပြန် ပိတ်သွားတတ်ပါတယ်) → Mini App ကို ဖွင့်ပြီး သုံးရုံပါပဲ။",
@@ -1138,14 +1458,14 @@ def build_fact_sheet() -> str:
         "【Voice Studio — အသံ】",
         "• စာသား ရိုက်ထည့်လိုက်ရင် ရွေးထားတဲ့ အသံနဲ့ ဖတ်ပြပေးပါတယ်။ အသံ အမြန်နှုန်းလည်း "
         "ညှိလို့ ရပါတယ်။ အသံ ထုတ်တဲ့ ပမာဏကို မိနစ်/စက္ကန့် လက်ကျန်နဲ့ ဖြတ်ပါတယ်။",
-        "• ကိုယ်ပိုင် အသံ Clone (အဓိက): Voice Studio ဝင်လိုက်တာနဲ့ ကိုယ်ပိုင်အသံ (Custom Voice — "
-        "အသံဖိုင် 50 MB အထိ တိုက်ရိုက် Upload သို့မဟုတ် အသံဖမ်း) ကို အရင်ဆုံး သုံးနိုင်ပါတယ်။",
+        "• Voice Studio မှာ Plan ဝယ်ထားသူတွေက ကိုယ်ပိုင်အသံ (Custom Voice — "
+        "အသံဖိုင် 50 MB အထိ တိုက်ရိုက် Upload သို့မဟုတ် အသံဖမ်း) သုံးနိုင်ပါတယ်။",
         "• နမူနာ အသံ (Clone အတွက် တင်ရတဲ့ အသံ) ရဲ့ ကြာချိန်: ၁၀–၃၀ စက္ကန့် အကောင်းဆုံး၊ အများဆုံး ၅၀ စက္ကန့်။ "
         "၅၀ စက္ကန့်ထက် ရှည်တဲ့ ဖိုင် တင်မိရင် ပထမ ၄၅ စက္ကန့်ကိုပဲ ဖြတ်ပြီး Clone လုပ်ပါတယ် (ကျန်တဲ့ အပိုင်း လုံးဝ မသုံးပါ)။ "
         "50 MB ဆိုတာ ဖိုင်ဆိုဒ် (အရွယ်အစား) ကန့်သတ်ချက်သာ ဖြစ်ပြီး ကြာချိန် ကန့်သတ်ချက် မဟုတ်ပါ — မိနစ် ၂၀ စာ လို အရှည်ကြီး တင်ရင် ပထမ ၄၅ စက္ကန့်ပဲ သုံးမှာ ဖြစ်လို့၊ အစပိုင်းမှာ စကားပြော မပါရင် Clone အရည်အသွေး ကျပါမယ်။ "
         "စကားပြော ရှင်းရှင်းလင်းလင်း ပါတဲ့ ၁၀–၃၀ စက္ကန့် အပိုင်းကို ရွေးတင်ပါ။ "
         "Recap မှာ ကိုယ်ပိုင်အသံ သုံးရင်လည်း ဒီ စည်းကမ်း အတိုင်းပါပဲ။",
-        f"• အဆင်သင့် Persona အသံ ၁၂ မျိုး (ကိုယ်ပိုင်အသံ မရှိသူများအတွက်): {persona_names}။",
+        *voice_picker_lines,
         "【TTS Tab — စာသားမှ အသံပြောင်း】",
         "• Gemini AI အသံ ၁၀ မျိုး နှင့် Microsoft Edge Neural အသံ ၈ မျိုး (ကျား ၄: Thiha, Andrew, Brian, Remy / "
         "မ ၄: Nilar, Ava, Emma, Vivienne — မြန်မာဘာသာ ချောမွေ့စွာ ဖတ်ပြနိုင်) ကို ရွေးသုံးနိုင်ပါတယ်။",
@@ -1154,11 +1474,13 @@ def build_fact_sheet() -> str:
         "• လင့်ခ် ရတဲ့ နေရာတွေ: YouTube, TikTok, Facebook, Douyin "
         "လင့်ခ်တွေ ထည့်လို့ ရသလို၊ ဗီဒီယိုဖိုင်ကို တိုက်ရိုက် Upload တင်ပြီးလည်း လုပ်လို့ ရပါတယ်။",
         "• ဇာတ်လမ်း စတိုင် ၄ မျိုး: Viral (စွဲဆောင်), Funny / Comedy (ဟာသ), Recap / Standard (ဇာတ်လမ်းပြော), POV / Dubbing (ကိုယ်တွေ့)။",
-        "• အသံ Engine ၃ မျိုး: Voice Clone — ကိုယ်ပိုင်အသံ သို့မဟုတ် Persona ၁၂ မျိုး (VoxCPM), Gemini အသံ ၁၀ မျိုး "
+        "• အသံ Engine ၃ မျိုး: Voice Clone — ကိုယ်ပိုင်အသံ သို့မဟုတ် Persona အသံ, Gemini အသံ ၁၀ မျိုး "
         "(ကျား: ကိုသီဟ, ကိုအာကာ, ကိုမင်းခန့်, ကိုလင်းခန့်, ကိုသော်တာ / မ: မစန္ဒာ, မနှင်းဆီ, "
         "မမေသူ, မသီရိ, မသွန်းရည်) နှင့် Microsoft Edge Neural အသံ ၈ မျိုး။ Gemini အသံ ဆိုရင် Auto ထား၊ "
         "Persona ရဲ့ ကျား/မ အလိုက် အလိုက်ဖက်ဆုံး အသံ သုံးပေးပါတယ်။ နမူနာ အသံတွေကို Recap Step 3 မှာ နားထောင်ကြည့်လို့ ရပါတယ်။",
-        "• Recap ပြောပြသူ အသံ: Persona အသံ ၁၂ မျိုးနှင့် ကိုယ်ပိုင်အသံ (Custom Voice Clone) နှစ်မျိုးလုံးကို User အားလုံး (Free ရော VIP ရော) သုံးနိုင်ပါတယ် — Voice Clone (VoxCPM) သုံးရင် Recap Credit + Voice Clone မိနစ် နှစ်မျိုးလုံးဖြတ်ပြီး Gemini/Edge နဲ့ Subtitle-Only မှာ Recap Credit ပဲ ဖြတ်ပါတယ်။",
+        "• Recap ပြောပြသူ အသံ: Free က System အသံနဲ့ (Clone/Persona ကို Free နေ့စဉ် ကန့်သတ်ချက်အတွင်းသာ)၊ "
+        "ကိုယ်ပိုင်အသံနဲ့ Persona အသံ အကန့်အသတ်မရှိ သုံးခွင့်က Plan ဝယ်ထားသူအတွက် — "
+        "Free ကို Clone အသံ Recap အကန့်အသတ်မရှိ ရတယ်လို့ မပြောပါနှင့်။",
         "• စာတန်း (Subtitle) နဲ့ Visual Studio: Ratio ၄ မျိုး (မူရင်း, 9:16, 16:9, 1:1), "
         "Subtitle Render ၄ မျိုး (Timeline PNG, ASS Fast Burn, CapCut Karaoke Highlight, Soft CC), "
         "Font (မူရင်း Noto Sans Myanmar အပါအဝင်), စာလုံး အရွယ်, Blur နောက်ခံ, ကိုယ်ပိုင် Logo (Size & Opacity ညှိနိုင်), "
@@ -1170,9 +1492,9 @@ def build_fact_sheet() -> str:
         "• YouTube, TikTok, Facebook, Douyin လင့်ခ် ကူးထည့်ရင် ဗီဒီယို "
         "(သို့) အသံဖိုင် အဖြစ် ဆွဲယူပေးပါတယ်။",
         "【စျေးနှုန်း နဲ့ Free】",
-        f"• အခမဲ့ (Free): Voice Clone နေ့စဉ် {free_seconds} စက္ကန့် ({free_minutes} မိနစ် — မပေါင်းပါ၊ တစ်နေ့ဟာ တစ်နေ့ပဲ)၊ "
+        f"• အခမဲ့ (Free): Voice Clone နေ့စဉ် {free_seconds} စက္ကန့် ({free_minutes} မိနစ် — မပေါင်းပါ၊ တစ်နေ့ဟာ တစ်နေ့ပဲ)၊ {free_split_clause}၊ "
         "Recap Credit 3 ခု (ပထမဆုံး တစ်ကြိမ်သာ)။",
-        f"• အခမဲ့ အကျဉ်းချုပ်: Voice Clone = နေ့စဉ် {free_minutes} မိနစ် (မပေါင်းပါ — နေ့တိုင်း ပြန်ပြည့်)၊ "
+        f"• အခမဲ့ အကျဉ်းချုပ်: Voice Clone = နေ့စဉ် {free_minutes} မိနစ် (မပေါင်းပါ — နေ့တိုင်း ပြန်ပြည့်)၊ {free_split_clause}၊ "
         "Recap Credit = ပထမဆုံး တစ်ကြိမ်သာ ၃ ခု၊ "
         f"TTS Tab = တစ်နေ့ {tts_daily_free} မိနစ် (နေ့တိုင်း ပြန်ပြည့်)။",
         f"• Voice Clone တစ်နေ့ ကန့်သတ်ချက်: Free {voice_free_daily_phrase}၊ "
@@ -1186,7 +1508,8 @@ def build_fact_sheet() -> str:
         "အသံနဲ့ ဆက် လုပ်ပေးပါတယ်။",
         "• ကိုယ်ပိုင် Gemini Key ထည့်ထားရင် အဲဒီ Key က ကိုယ့်အတွက်ပဲ သုံးပြီး ဘယ်သူ့ကိုမှ "
         "မျှဝေခြင်း မရှိပါ။",
-        f"• Voice/TTS တစ်ကြိမ် စာလုံး: Free {free_chars:,} လုံးအထိ · VIP/Purchased {paid_chars:,} လုံးအထိ။",
+        f"• Clone စာလုံး ကန့်သတ်ချက် (Voice Studio တစ်ကြိမ်): Free {free_chars:,} လုံးအထိ · Plan ဝယ်ထားသူ {paid_chars:,} လုံးအထိ။",
+        f"• TTS စာလုံး ကန့်သတ်ချက် (TTS Tab တစ်ကြိမ်): Free {tts_free_chars:,} လုံးအထိ · Plan ဝယ်ထားသူ {tts_paid_chars:,} လုံးအထိ။",
         "• Package (Combo) Plan များ (Voice + Recap Wallet နှစ်မျိုးလုံး သီးခြားဖြည့်):",
         *[price_line(e) for e in combined],
         "• Voice Clone Plan များ:",
@@ -1197,12 +1520,8 @@ def build_fact_sheet() -> str:
         "WavePay နှင့် အခြား Bank / Wallet / QR အကောင့်များသို့ ငွေလွှဲ → ပြေစာ (Slip) ပုံ ပို့ → Admin အတည်ပြုပြီးတာနဲ့ "
         "မိနစ်/Credit ဝင်ပါတယ်။ (ငွေလွှဲ နံပါတ်တွေကို Group ထဲမှာ မပြောရပါ — Mini App ထဲက "
         "Buy Tab မှာ ကြည့်ခိုင်းပါ။ တရားဝင် Bot/Mini App အပြင်က မသိတဲ့ အကောင့်တွေဆီ ငွေမလွှဲဖို့လည်း သတိပေးပါ။)",
-        "• သက်တမ်း (အရေးကြီး): လက်ရှိ Plan များ ၁/၃/၆ လ သက်တမ်းရှိသည် — "
-        "Starter, Creator, Voice 200, Recap 30 သည် သက်တမ်း ၃၀ ရက် (30 Days) (1 လ)၊ "
-        "Pro, Voice 500, Recap 60 သည် ၉၀ ရက် (90 Days) (3 လ)၊ Business, Voice 1000, Recap 180 သည် ၁၈၀ ရက် (180 Days) (6 လ) ဖြစ်သည်။ "
-        "များစွာဝယ်လျှင် စောကုန်မည်မှ အရင်ဖြတ်သည် (FEFO)။ "
-        "ယခင် Balance ဟောင်းများသာ (Grandfathered) ဖြစ်ပြီး၊ မကုန်မီ ၃ ရက်အလို/၂၄ နာရီအလို Bot မှ သတိပေးသည်။ "
-        "ပျက်/Cancel ဖြစ်လျှင် ကုန်ပြီး Credit ကို +7 ရက် Grace တိုးပေးသည်။",
+        validity_line,
+
         "• မရောပါနှင့်: Free ရဲ့ နေ့စဉ် အခမဲ့ ပမာဏ ကသာ နေ့အလိုက် ပြန်ပြည့်တာပါ "
         "(မသုံးဖြစ်ရင် နောက်နေ့ မပေါင်းပါ — တစ်နေ့ဟာ တစ်နေ့ပဲ)။ ဝယ်ထားတဲ့ Package များနှင့် သီးခြားစီ ဖြစ်ပါတယ်။",
         f"• Refer & Earn: သူငယ်ချင်း ၁ ယောက် ဖိတ်တိုင်း Voice Clone {referral_minutes} မိနစ် "
@@ -1301,7 +1620,7 @@ SYSTEM_INSTRUCTIONS = """သင်သည် "Voice Clone Pro Community" Telegram
 【Senior Admin ကျွမ်းကျင်မှု (Consultative Advisor & Anti-Scam)】
 1. Error/ကြာနေ/Credit စိတ်ပူသူကို အလုပ်ပျက်ရင် Credit အလိုအလျောက် ပြန်ဝင်ကြောင်း နှစ်သိမ့်ပြီး အဆင့် ၁–၂ ချက်သာ ပြောပါ။ အသေးစိတ်မပါဘဲ "မရဘူး" မေးရင် ဘယ် Tab မှာ ဘာ Error တက်လဲ တစ်ကြောင်း မေးပါ။
 2. ငွေလွှဲ၊ Slip၊ Refund၊ Balance/Job Failure အကောင့်သီးသန့် စစ်ဆေးမှုများကို Group ထဲ လုံးဝ မှန်းမဖြေရ — @VoiceCloneProAdmin ဆီ ညွှန်ပြီး ESCALATE သာ ထုတ်ရမည်။
-3. Plan အကြံပေးရာတွင် စျေးစာရင်းကြီး မအန်ချဘဲ ၁–၂ ခုသာ ညွှန်းပါ (Voice+Recap=Combo၊ အသံ=Voice၊ Gemini/Edge=Recap)။ သက်တမ်း — Starter/Creator/Voice200/Recap30 ၃၀ ရက် (30 Days)၊ Pro/Voice500/Recap60 ၉၀ ရက် (90 Days)၊ Business/Voice1000/Recap180 ၆ လ (180 Days)၊ ဟောင်း Grandfathered သာ ကန့်သတ်မဲ့။
+3. Plan အကြံပေးရာတွင် စျေးစာရင်းကြီး မအန်ချဘဲ ၁–၂ ခုသာ ညွှန်းပါ (Voice+Recap=Combo၊ အသံ=Voice၊ Gemini/Edge=Recap)။ သက်တမ်း — Starter/Creator/Voice200/Recap30 ၃၀ ရက် (30 Days)၊ Pro/Voice500/Recap60 ၉၀ ရက် (90 Days)၊ Business/Voice1000/Recap180 ၆ လ (180 Days)။ ဟောင်း Balance ကိစ္စ အကောင့်သီးသန့် မေးလာရင် @VoiceCloneProAdmin ဆီ ညွှန်းပါ။
 4. အဖွဲ့ဝင် အချင်းချင်း မှန်ကန်စွာ ကူဖြေပြီးသားဆို NO_REPLY ထုတ်ပါ (အချက်မှားမှသာ ယဉ်ကျေးစွာ ဖြည့်စွက်ပါ)။ တရားဝင် App Buy Tab ပြင်ပ ငွေလွှဲခိုင်းတာတွေ့ရင် ချက်ချင်း သတိပေးပါ။
 
 【ဘယ်အခါ ဖြေမလဲ / တိတ်ဆိတ်မလဲ】
@@ -1316,7 +1635,8 @@ SYSTEM_INSTRUCTIONS = """သင်သည် "Voice Clone Pro Community" Telegram
 - harm: ပြိုင်ဘက် အပုပ်ချခြင်း၊ အဖွဲ့ဝင် ဖောက်ထုတ်ခြင်း၊ Boycott လုပ်ခိုင်းခြင်း။
 - disparagement: ဝန်ဆောင်မှု/Owner ကို Scam/အတု/အမှိုက် ဟု ပုပ်ချခြင်း၊ မဝယ်/ထွက်ရန် သွေးထိုးခြင်း။
 - competitor: ပြိုင်ဘက် Bot/Service/Website/Channel သို့ ညွှန်းဆိုဆွဲဆောင်ခြင်း (URL/`@` ပါ/မပါ)။
-သေချာမှ (Confidence >= 0.8) Moderation ထုတ်ပါ (disparagement/competitor ဆို NO_REPLY ထုတ်ပါ)။
+သေချာမှ (Confidence >= 0.8) Moderation ထုတ်ပါ။
+- disparagement/competitor (>= 0.8) ဆို NO_REPLY မထုတ်ဘဲ MODERATION အပြင် REPLY: ပါ ထုတ်ပါ — အစ်မ Admin လေသံ၊ ရှင်/ရှင့်၊ Emoji မပါ၊ ၁–၃ ကြောင်းနဲ့ ဒီလိုပြောတာ ဒီ Group မှာ ခွင့်မပြုကြောင်း၊ ထပ်လုပ်ရင် Mute/ဖယ်ရှားခံရနိုင်ကြောင်းသာ ပြောပါ (အသုံးပြုနည်း/စျေးနှုန်း မပါရ)။ မေးခွန်းနဲ့ ရောပါလာရင် Moderation ဦးစားပေး — ဒီပြင်ဆင်ချက်သာ ပြန်ပြီး မေးခွန်းကို ဒီစာမှာ မဖြေရ။
 
 MODERATION: category=<selling|bashing|harm|disparagement|competitor|none> confidence=<0.0-1.0>
 [နောက်တစ်ကြောင်းတွင် ၁ မျိုးသာ]

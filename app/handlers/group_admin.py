@@ -846,6 +846,20 @@ async def handle_group_message(
                     if decision != gai.DECISION_REPLY or not reply_text:
                         return
 
+        # A moderator-correction REPLY (disparagement / competitor) is only valid when the
+        # strike ladder owns the message. The enforced case returned above; when moderation is
+        # switched off or the author is exempt (admin / bot / whitelisted) nothing may be
+        # posted, otherwise the correction would be public with no enforcement behind it.
+        if (
+            decision == gai.DECISION_REPLY
+            and (mod_verdict.get("category") in gai.MODERATOR_DELETE_NOTICE_CATEGORIES)
+            and (not mod_enabled or user_exempt)
+        ):
+            _log_decision(
+                message, user.id, "moderation_ignored", "correction_reply_suppressed_exempt_or_disabled"
+            )
+            return
+
         if decision == gai.DECISION_AI_FAILED:
             consec_fails = gai.rate_limiter.record_ai_failure(user.id)
             if consec_fails >= 2:
