@@ -526,10 +526,10 @@ def test_dedupe_rule_inventory_and_static_baseline_under_9500():
         "ESCALATE",
         # 9. Consultative package advisor
         "Consultative Advisor",
-        # 10. Validity days & Grandfathered balance
+        # 10. Validity days (30 / 90 / 180 days)
         "၃၀ ရက် (30 Days)",
         "၉၀ ရက် (90 Days)",
-        "Grandfathered",
+        "၆ လ (180 Days)",
         # 11 & 12. Peer-help deference & Anti-Scam warning
         "Anti-Scam",
         "အဖွဲ့ဝင် အချင်းချင်း မှန်ကန်စွာ ကူဖြေပြီးသားဆို NO_REPLY",

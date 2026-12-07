@@ -79,13 +79,13 @@ def test_pricing_v3_catalogue_exact_10_plans():
         ("pkg_starter", "Starter", "combo", 100, 15, 14900, 30, "", 100),
         ("pkg_creator", "Creator", "combo", 200, 30, 28500, 30, "", 200),
         ("pkg_pro", "Pro", "combo", 500, 60, 54900, 90, "", 500),
-        ("pkg_business", "Business", "combo", 1000, 180, 114900, 0, "", 1000),
-        ("voice_200", "200", "voice", 200, 0, 19800, 0, "", 200),
-        ("voice_500", "500", "voice", 500, 0, 39500, 0, "", 500),
-        ("voice_1000", "1000", "voice", 1200, 0, 79200, 0, "bonus_200", 1000),
-        ("recap_30", "30", "recap", 0, 30, 13500, 0, "", 0),
-        ("recap_60", "60", "recap", 0, 60, 25500, 0, "", 0),
-        ("recap_180", "180", "recap", 0, 180, 68400, 0, "", 0),
+        ("pkg_business", "Business", "combo", 1000, 180, 114900, 180, "", 1000),
+        ("voice_200", "200", "voice", 200, 0, 19800, 30, "", 200),
+        ("voice_500", "500", "voice", 500, 0, 39500, 90, "", 500),
+        ("voice_1000", "1000", "voice", 1200, 0, 79200, 180, "bonus_200", 1000),
+        ("recap_30", "30", "recap", 0, 30, 13500, 30, "", 0),
+        ("recap_60", "60", "recap", 0, 60, 25500, 90, "", 0),
+        ("recap_180", "180", "recap", 0, 180, 68400, 180, "", 0),
     ]
     assert len(pay_svc.PLAN_CATALOGUE) == 10
     actual = [
@@ -157,16 +157,16 @@ async def test_seed_migration_deactivates_legacy_and_preserves_admin_edits(db_se
     await db_session.commit()
 
     assert [p.code for p in active] == [p["code"] for p in pay_svc.PLAN_CATALOGUE]
-    # Check exact validity_days preserved on seeded rows (0 must NOT become 30)
+    # Check exact 30 / 90 / 180 validity_days preserved on seeded rows
     by_code = {p.code: p for p in active}
     assert by_code["pkg_starter"].validity_days == 30
     assert by_code["pkg_creator"].validity_days == 30
     assert by_code["pkg_pro"].validity_days == 90
-    assert by_code["pkg_business"].validity_days == 0
-    assert by_code["voice_200"].validity_days == 0
-    assert by_code["voice_1000"].validity_days == 0
+    assert by_code["pkg_business"].validity_days == 180
+    assert by_code["voice_200"].validity_days == 30
+    assert by_code["voice_1000"].validity_days == 180
     assert by_code["voice_1000"].minutes == 1200
-    assert by_code["recap_180"].validity_days == 0
+    assert by_code["recap_180"].validity_days == 180
 
     # Legacy rows still exist (not deleted) but are deactivated
     leg1 = (await db_session.execute(select(PricingPlan).where(PricingPlan.code == "combo_creator"))).scalar_one()
@@ -240,23 +240,25 @@ async def test_legacy_pending_payment_approves_with_stamped_amounts(db_session: 
 
 
 @pytest.mark.asyncio
-async def test_validity_0_business_never_expires_and_starter_expires_30d(db_session: AsyncSession):
-    for uid in (8801, 8802):
+async def test_validity_business_180d_starter_30d_and_explicit_zero_never_expires(db_session: AsyncSession):
+    for uid in (8801, 8802, 8804):
         db_session.add(User(id=uid, first_name=f"U{uid}", account_category=AccountCategory.FREE.value))
         db_session.add(MinuteBalance(user_id=uid))
     await db_session.flush()
     await pay_svc._ensure_pricing_plans_seeded(db_session)
     await db_session.commit()
 
-    # Buying pkg_business (validity_days=0)
+    # Buying seeded pkg_business (validity_days=180)
     pay_biz = await pay_svc.create_payment_request(db_session, user_id=8801, package_code="pkg_business")
-    assert pay_biz.validity_days == 0
+    assert pay_biz.validity_days == 180
     ok_b, _, _ = await pay_svc.approve_payment_request(db_session, pay_biz.id, admin_id=1)
     assert ok_b is True
     await db_session.commit()
 
     grant_biz = (await db_session.execute(select(WalletGrant).where(WalletGrant.payment_request_id == pay_biz.id))).scalar_one()
-    assert grant_biz.expires_at is None
+    assert grant_biz.expires_at is not None
+    delta_biz = grant_biz.expires_at.replace(tzinfo=None) - grant_biz.purchased_at.replace(tzinfo=None)
+    assert abs(delta_biz - timedelta(days=180)) < timedelta(seconds=5)
     assert grant_biz.initial_voice_seconds == 1000 * 60
     assert grant_biz.initial_recap_seconds == 180 * 60
 
@@ -273,10 +275,28 @@ async def test_validity_0_business_never_expires_and_starter_expires_30d(db_sess
     delta = grant_st.expires_at.replace(tzinfo=None) - grant_st.purchased_at.replace(tzinfo=None)
     assert abs(delta - timedelta(days=30)) < timedelta(seconds=5)
 
+    # Admin-edited plan with explicit validity_days=0 still grants never-expiring balance (expires_at=None)
+    ok_u, _, _ = await pay_svc.update_pricing_plan_config(
+        db_session, "pkg_business", validity_days=0, admin_id=1
+    )
+    assert ok_u is True
+    await db_session.commit()
+
+    pay_zero = await pay_svc.create_payment_request(db_session, user_id=8804, package_code="pkg_business")
+    assert pay_zero.validity_days == 0
+    ok_z, _, _ = await pay_svc.approve_payment_request(db_session, pay_zero.id, admin_id=1)
+    assert ok_z is True
+    await db_session.commit()
+
+    grant_zero = (await db_session.execute(select(WalletGrant).where(WalletGrant.payment_request_id == pay_zero.id))).scalar_one()
+    assert grant_zero.expires_at is None
+    assert grant_zero.initial_voice_seconds == 1000 * 60
+    assert grant_zero.initial_recap_seconds == 180 * 60
+
 
 @pytest.mark.asyncio
-async def test_submit_payment_slip_stamps_validity_0_and_90(db_session: AsyncSession, tmp_path):
-    """Mini App /api/vip/submit-slip must stamp plan validity_days=0 (not DB default 30)."""
+async def test_submit_payment_slip_stamps_validity_180_90_and_explicit_zero(db_session: AsyncSession, tmp_path):
+    """Mini App /api/vip/submit-slip stamps plan validity_days (180, 90, and explicit 0 — never coerced to 30)."""
     from starlette.datastructures import UploadFile
     from app.webapp.api import submit_payment_slip
 
@@ -291,7 +311,7 @@ async def test_submit_payment_slip_stamps_validity_0_and_90(db_session: AsyncSes
     settings.storage_root = tmp_path
     settings.bot_token = ""
     try:
-        # 1) pkg_business -> validity_days = 0
+        # 1) Seeded pkg_business -> validity_days = 180
         img1 = _make_png_bytes()
         upload1 = UploadFile(filename="slip1.png", file=io.BytesIO(img1))
         await submit_payment_slip(
@@ -306,7 +326,7 @@ async def test_submit_payment_slip_stamps_validity_0_and_90(db_session: AsyncSes
         req_biz = (
             await db_session.execute(select(PaymentRequest).where(PaymentRequest.payment_reference == "REF-BIZ-001"))
         ).scalar_one()
-        assert req_biz.validity_days == 0
+        assert req_biz.validity_days == 180
         assert req_biz.minutes == 1000
         assert req_biz.recap_credits == 180
 
@@ -327,6 +347,30 @@ async def test_submit_payment_slip_stamps_validity_0_and_90(db_session: AsyncSes
             await db_session.execute(select(PaymentRequest).where(PaymentRequest.payment_reference == "REF-PRO-001"))
         ).scalar_one()
         assert req_pro.validity_days == 90
+
+        # 3) Admin-edited explicit validity_days=0 row -> stamped 0 (not DB default 30)
+        ok_u, _, _ = await pay_svc.update_pricing_plan_config(
+            db_session, "voice_200", validity_days=0, admin_id=1
+        )
+        assert ok_u is True
+        await db_session.commit()
+
+        buf3 = io.BytesIO()
+        Image.new("RGB", (8, 8), color=(21, 177, 88)).save(buf3, format="PNG")
+        upload3 = UploadFile(filename="slip3.png", file=io.BytesIO(buf3.getvalue()))
+        await submit_payment_slip(
+            package_code="voice_200",
+            amount_mmk=19800,
+            slip_file=upload3,
+            payment_reference="REF-ZERO-001",
+            user=user,
+            db=db_session,
+            _gate=user,
+        )
+        req_zero = (
+            await db_session.execute(select(PaymentRequest).where(PaymentRequest.payment_reference == "REF-ZERO-001"))
+        ).scalar_one()
+        assert req_zero.validity_days == 0
     finally:
         settings.storage_root = orig_storage
         settings.bot_token = orig_bot_token
@@ -340,7 +384,7 @@ async def test_format_plan_presentation_v3_fields(db_session: AsyncSession):
     plans = await pay_svc.get_active_pricing_plans(db_session)
     by_code = {p.code: p for p in plans}
 
-    # voice_1000: display_minutes=1000 while grant minutes=1200, bonus_200 badge
+    # voice_1000: display_minutes=1000 while grant minutes=1200, bonus_200 badge, 180-day validity
     v1000_my = _format_plan_presentation(by_code["voice_1000"], is_my=True)
     v1000_en = _format_plan_presentation(by_code["voice_1000"], is_my=False)
     assert v1000_my["minutes"] == 1200
@@ -348,9 +392,9 @@ async def test_format_plan_presentation_v3_fields(db_session: AsyncSession):
     assert v1000_my["badge_key"] == "bonus_200"
     assert v1000_my["badge"] == "Bonus +200 မိနစ်"
     assert v1000_en["badge"] == "Bonus +200 min"
-    assert v1000_my["validity_days"] == 0
-    assert v1000_my["validity_label"] == "သက်တမ်းမကုန်"
-    assert v1000_en["validity_label"] == "No Expiry"
+    assert v1000_my["validity_days"] == 180
+    assert v1000_my["validity_label"] == "သက်တမ်း 180 ရက်"
+    assert v1000_en["validity_label"] == "Valid 180 Days"
 
     # voice_200: display_minutes defaults to minutes (200)
     v200_my = _format_plan_presentation(by_code["voice_200"], is_my=True)
@@ -358,7 +402,7 @@ async def test_format_plan_presentation_v3_fields(db_session: AsyncSession):
     assert v200_my["minutes"] == 200
     assert v200_my["badge_key"] == ""
 
-    # pkg_pro (90d) & pkg_starter (30d) & pkg_business (0d)
+    # pkg_pro (90d) & pkg_business (180d)
     pro_my = _format_plan_presentation(by_code["pkg_pro"], is_my=True)
     pro_en = _format_plan_presentation(by_code["pkg_pro"], is_my=False)
     assert pro_my["validity_label"] == "သက်တမ်း 90 ရက်"
@@ -368,8 +412,19 @@ async def test_format_plan_presentation_v3_fields(db_session: AsyncSession):
     assert all("10%" not in f for f in pro_en["features"])
 
     biz_en = _format_plan_presentation(by_code["pkg_business"], is_my=False)
-    assert biz_en["validity_days"] == 0
-    assert biz_en["validity_label"] == "No Expiry"
+    assert biz_en["validity_days"] == 180
+    assert biz_en["validity_label"] == "Valid 180 Days"
+
+    # Explicit validity_days=0 row still formats as "သက်တမ်းမကုန်" / "No Expiry"
+    ok_u, zero_plan, _ = await pay_svc.update_pricing_plan_config(
+        db_session, "pkg_business", validity_days=0, admin_id=1
+    )
+    assert ok_u is True
+    zero_my = _format_plan_presentation(zero_plan, is_my=True)
+    zero_en = _format_plan_presentation(zero_plan, is_my=False)
+    assert zero_my["validity_days"] == 0
+    assert zero_my["validity_label"] == "သက်တမ်းမကုန်"
+    assert zero_en["validity_label"] == "No Expiry"
 
 
 # ── 6. Voice daily cap abolished (default 0) ──────────────────────────────────
