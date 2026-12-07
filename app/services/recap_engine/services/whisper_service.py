@@ -50,6 +50,15 @@ except Exception:  # pragma: no cover - standalone load
 # through the surrounding try/except, never hang the transcription).
 GROQ_PRECOMPRESS_TIMEOUT_SECONDS = 300
 
+# Groq Whisper 413 fix (2026-12-07): Groq enforces a 25 MB upload cap.
+# Files <= 24 MB stay on the single-upload path; larger files are split
+# with ffmpeg's segment muxer (stream copy, no re-encode) targeting
+# ~20 MB per chunk, clamped to [600s, 2400s].
+GROQ_UPLOAD_LIMIT_BYTES = 24 * 1024 * 1024
+GROQ_CHUNK_TARGET_BYTES = 20 * 1024 * 1024
+GROQ_CHUNK_MIN_SECONDS = 600
+GROQ_CHUNK_MAX_SECONDS = 2400
+
 
 class NoUsableSpeechError(RuntimeError):
     """Source downloaded correctly, but Recap cannot obtain usable speech."""
@@ -407,6 +416,173 @@ class WhisperTimestampService:
             return None
         return bool((result.stdout or "").strip())
 
+    @staticmethod
+    def _probe_media_duration(media_path: str) -> Optional[float]:
+        """Return media duration in seconds via ffprobe, or None if unavailable."""
+        ffprobe = shutil.which("ffprobe")
+        if not ffprobe:
+            return None
+        try:
+            result = subprocess.run(
+                [
+                    ffprobe,
+                    "-v", "error",
+                    "-protocol_whitelist", "file,pipe",
+                    "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    media_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except Exception:
+            return None
+        if result.returncode != 0:
+            return None
+        raw = (result.stdout or "").strip()
+        if not raw:
+            return None
+        try:
+            dur = float(raw.splitlines()[0].strip())
+            return dur if dur > 0 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _split_audio_chunks(
+        ff: str,
+        source_path: Path,
+        segment_seconds: float,
+        prefix: str,
+    ) -> list[Path]:
+        """Split an audio file with ffmpeg's segment muxer (stream copy, no re-encode)."""
+        ext = source_path.suffix.lower() or ".mp3"
+        pattern = source_path.parent / f"{prefix}%03d{ext}"
+        seg_arg = (
+            str(int(segment_seconds))
+            if float(segment_seconds).is_integer()
+            else f"{float(segment_seconds):.2f}"
+        )
+        cmd = [
+            ff, "-y", "-hide_banner", "-loglevel", "error",
+            "-protocol_whitelist", "file,pipe",
+            "-i", str(source_path),
+            "-f", "segment",
+            "-segment_time", seg_arg,
+            "-c", "copy",
+            "-reset_timestamps", "1",
+            str(pattern),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=GROQ_PRECOMPRESS_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            _safe_print(f"⚠️ Groq chunk split failed: {exc}")
+            return []
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or "").strip()[:200]
+            _safe_print(f"⚠️ Groq chunk split exited {proc.returncode}: {err_tail}")
+            return []
+        chunks = sorted(
+            p for p in source_path.parent.glob(f"{prefix}*{ext}")
+            if p.is_file() and p.stat().st_size > 0
+        )
+        return chunks
+
+    def _parse_groq_response(
+        self,
+        raw_json: dict[str, Any],
+        *,
+        time_offset: float = 0.0,
+        fallback_duration: Optional[float] = None,
+    ) -> tuple[list[dict[str, Any]], int, str, int]:
+        """Parse one Groq verbose_json response, shifting timestamps by `time_offset`.
+
+        Returns ``(segments, words_total, language, fallback_text_words)``.
+        """
+        raw_segments = raw_json.get("segments") or []
+        if not raw_segments and raw_json.get("text"):
+            dur = float(raw_json.get("duration") or fallback_duration or 1.0)
+            raw_segments = [{"id": 0, "start": 0.0, "end": dur, "text": raw_json.get("text")}]
+
+        top_words = raw_json.get("words") or []
+        segments: list[dict[str, Any]] = []
+        words_total = 0
+        for s_idx, seg in enumerate(raw_segments):
+            text = self._clean_text(str(seg.get("text") or ""))
+            start = float(seg.get("start", 0.0) or 0.0)
+            end = float(seg.get("end", 0.0) or 0.0)
+            if not text or end <= start:
+                continue
+
+            seg_words = seg.get("words") or []
+            no_speech_val = float(seg.get("no_speech_prob") or 0.0)
+            avg_lp_val = float(seg.get("avg_logprob") or 0.0)
+            if no_speech_val >= 0.90 and avg_lp_val <= -1.2 and not seg_words:
+                continue
+            if not seg_words and top_words:
+                seg_words = [
+                    w for w in top_words
+                    if start - 0.05 <= float(w.get("start", 0.0) or 0.0) <= end + 0.05
+                ]
+
+            words = []
+            for word in seg_words:
+                w_text = self._clean_text(word.get("word") or word.get("text") or "")
+                w_start = float(word.get("start", start) or start)
+                w_end = float(word.get("end", w_start) or w_start)
+                if not w_text or w_end <= w_start:
+                    continue
+                words.append({
+                    "start": round(w_start + time_offset, 3),
+                    "end": round(w_end + time_offset, 3),
+                    "text": w_text,
+                })
+            words_total += len(words)
+            segments.append({
+                "id": s_idx,
+                "start": round(start + time_offset, 3),
+                "end": round(end + time_offset, 3),
+                "duration": round(max(0.0, end - start), 3),
+                "text": text,
+                "words": words,
+                "avg_logprob": round(float(seg.get("avg_logprob") or 0.0), 3),
+                "no_speech_prob": round(float(seg.get("no_speech_prob") or 0.0), 3),
+                "compression_ratio": round(float(seg.get("compression_ratio") or 0.0), 3),
+            })
+
+        language = str(raw_json.get("language") or "")
+        fallback_text_words = len((raw_json.get("text") or "").split())
+        return segments, words_total, language, fallback_text_words
+
+    def _build_groq_result(
+        self,
+        *,
+        groq_model: str,
+        language: str,
+        segments: list[dict[str, Any]],
+        word_count: int,
+    ) -> dict[str, Any]:
+        n = max(1, len(segments))
+        return {
+            "backend": "groq-whisper",
+            "model": groq_model,
+            "language": language or self.language or "en",
+            "language_probability": 1.0,
+            "segments": segments,
+            "word_count": word_count,
+            "avg_logprob": round(float(sum(s.get("avg_logprob", 0.0) for s in segments) / n), 3),
+            "avg_no_speech_prob": round(float(sum(s.get("no_speech_prob", 0.0) for s in segments) / n), 3),
+            "compression_ratio": round(float(sum(s.get("compression_ratio", 0.0) for s in segments) / n), 3),
+        }
+
 
     @staticmethod
     def _assess_vad_fallback_quality(result: dict[str, Any]) -> dict[str, Any]:
@@ -502,16 +678,24 @@ class WhisperTimestampService:
         Falls back to None if no keys configured or if all Groq attempts fail.
         """
         raw_keys = os.getenv("GROQ_API_KEYS", "") or os.getenv("GROQ_API_KEY", "")
-        api_keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
-        if not api_keys:
+        raw_api_keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
+        if not raw_api_keys:
             return None
 
         # Audit fix E: rotate the starting key across calls and skip keys
         # in cooldown (a rate-limited key #1 used to cost a 429 round-trip
         # on every transcription).
         groq_health = _key_rotation.health_for("groq") if _key_rotation is not None else None
-        if groq_health is not None:
-            api_keys = groq_health.order(api_keys)
+        local_key_cursor = 0
+
+        def _next_keys() -> list[str]:
+            nonlocal local_key_cursor
+            if groq_health is not None:
+                return groq_health.order(raw_api_keys)
+            n = len(raw_api_keys)
+            start = local_key_cursor % n
+            local_key_cursor += 1
+            return raw_api_keys[start:] + raw_api_keys[:start]
 
         try:
             import requests
@@ -524,6 +708,8 @@ class WhisperTimestampService:
 
         # Pre-compress to lightweight mono 64k MP3 for lightning-fast network upload if file is >8MB or not mp3
         temp_audio: Optional[Path] = None
+        chunk_temp_files: list[Path] = []
+        chunk_temp_prefixes: list[tuple[Path, str]] = []
         ff = shutil.which("ffmpeg")
         if ff and (path.suffix.lower() != ".mp3" or path.stat().st_size > 8 * 1024 * 1024):
             try:
@@ -550,16 +736,25 @@ class WhisperTimestampService:
             groq_model = get_groq_whisper_model()
         except Exception:
             groq_model = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3-turbo")
-        try:
-            for idx, key in enumerate(api_keys, 1):
+
+        def _post_file(target_path: Path, candidate_keys: list[str], *, log_header: bool = True) -> tuple[str, Optional[dict[str, Any]], float]:
+            """POST one audio file across `candidate_keys`.
+
+            Returns ``(status, raw_json, elapsed)`` where ``status`` is one of:
+            - ``"ok"``: HTTP 200 with parsed JSON
+            - ``"too_large"``: HTTP 413 (file fact, not key fact; no key cooldown, no key retry)
+            - ``"failed"``: all candidate keys failed
+            """
+            for idx, key in enumerate(candidate_keys, 1):
                 # Audit fix G: log only the non-reversible key digest —
                 # first-7/last-4 fragments of a real key must never reach logs.
                 key_label = f"key #{_key_rotation.key_id(key)}" if _key_rotation is not None else "key"
                 try:
-                    self._log_msg(f"⚡ [1/4] Groq Cloud Whisper Turbo active ({key_label}, model={groq_model})...")
+                    if log_header:
+                        self._log_msg(f"⚡ [1/4] Groq Cloud Whisper Turbo active ({key_label}, model={groq_model})...")
                     t0 = time.time()
-                    with open(upload_path, "rb") as f:
-                        files = {"file": (upload_path.name, f, "audio/mpeg" if upload_path.suffix == ".mp3" else "audio/wav")}
+                    with open(target_path, "rb") as f:
+                        files = {"file": (target_path.name, f, "audio/mpeg" if target_path.suffix == ".mp3" else "audio/wav")}
                         data: dict[str, Any] = {
                             "model": groq_model,
                             "response_format": "verbose_json",
@@ -577,93 +772,234 @@ class WhisperTimestampService:
                             timeout=90,
                         )
 
+                    elapsed = time.time() - t0
                     if resp.status_code == 200:
                         if groq_health is not None:
                             groq_health.mark_success(key)
-                        raw_json = resp.json()
-                        raw_segments = raw_json.get("segments") or []
-                        if not raw_segments and raw_json.get("text"):
-                            dur = float(raw_json.get("duration") or media_duration or 1.0)
-                            raw_segments = [{"id": 0, "start": 0.0, "end": dur, "text": raw_json.get("text")}]
-
-                        top_words = raw_json.get("words") or []
-                        segments = []
-                        words_total = 0
-                        for s_idx, seg in enumerate(raw_segments):
-                            text = self._clean_text(str(seg.get("text") or ""))
-                            start = float(seg.get("start", 0.0) or 0.0)
-                            end = float(seg.get("end", 0.0) or 0.0)
-                            if not text or end <= start:
-                                continue
-
-                            seg_words = seg.get("words") or []
-                            no_speech_val = float(seg.get("no_speech_prob") or 0.0)
-                            avg_lp_val = float(seg.get("avg_logprob") or 0.0)
-                            if no_speech_val >= 0.90 and avg_lp_val <= -1.2 and not seg_words:
-                                continue
-                            if not seg_words and top_words:
-                                seg_words = [
-                                    w for w in top_words
-                                    if start - 0.05 <= float(w.get("start", 0.0) or 0.0) <= end + 0.05
-                                ]
-
-                            words = []
-                            for word in seg_words:
-                                w_text = self._clean_text(word.get("word") or word.get("text") or "")
-                                w_start = float(word.get("start", start) or start)
-                                w_end = float(word.get("end", w_start) or w_start)
-                                if not w_text or w_end <= w_start:
-                                    continue
-                                words.append({
-                                    "start": round(w_start, 3),
-                                    "end": round(w_end, 3),
-                                    "text": w_text,
-                                })
-                            words_total += len(words)
-                            segments.append({
-                                "id": s_idx,
-                                "start": round(start, 3),
-                                "end": round(end, 3),
-                                "duration": round(max(0.0, end - start), 3),
-                                "text": text,
-                                "words": words,
-                                "avg_logprob": round(float(seg.get("avg_logprob") or 0.0), 3),
-                                "no_speech_prob": round(float(seg.get("no_speech_prob") or 0.0), 3),
-                                "compression_ratio": round(float(seg.get("compression_ratio") or 0.0), 3),
-                            })
-
-                        elapsed = time.time() - t0
-                        self._log_msg(f"⚡ Groq Cloud Whisper succeeded in {elapsed:.2f}s ({len(segments)} segments, {words_total} words)")
-                        return {
-                            "backend": "groq-whisper",
-                            "model": groq_model,
-                            "language": raw_json.get("language") or self.language or "en",
-                            "language_probability": 1.0,
-                            "segments": segments,
-                            "word_count": words_total or len((raw_json.get("text") or "").split()),
-                            "avg_logprob": round(float(sum(s.get("avg_logprob", 0.0) for s in segments) / max(1, len(segments))), 3),
-                            "avg_no_speech_prob": round(float(sum(s.get("no_speech_prob", 0.0) for s in segments) / max(1, len(segments))), 3),
-                            "compression_ratio": round(float(sum(s.get("compression_ratio", 0.0) for s in segments) / max(1, len(segments))), 3),
-                        }
-                    else:
-                        # Audit fix G: auth failures (401/403 — revoked or
-                        # invalid key) cool the key down too, mirroring the
-                        # HF triggers from audit fix E; otherwise a dead key
-                        # stays in rotation and burns an attempt on every call.
-                        if resp.status_code in (429, 401, 403) and groq_health is not None:
-                            groq_health.mark_failure(key)
-                        self._log_msg(f"⚠️ Groq Whisper key {idx} HTTP {resp.status_code}: {resp.text[:200]}")
+                        return "ok", resp.json(), elapsed
+                    if resp.status_code == 413:
+                        # 413 is a file fact, not a key fact: never cool the key
+                        # down and never retry the same oversized payload on other keys.
+                        resp_text = (getattr(resp, "text", None) or "")[:200]
+                        self._log_msg(f"⚠️ Groq Whisper HTTP 413 (payload too large for {target_path.name}): {resp_text}")
+                        return "too_large", None, elapsed
+                    # Audit fix G: auth failures (401/403 — revoked or
+                    # invalid key) cool the key down too, mirroring the
+                    # HF triggers from audit fix E; otherwise a dead key
+                    # stays in rotation and burns an attempt on every call.
+                    if resp.status_code in (429, 401, 403) and groq_health is not None:
+                        groq_health.mark_failure(key)
+                    resp_text = (getattr(resp, "text", None) or "")[:200]
+                    self._log_msg(f"⚠️ Groq Whisper key {idx} HTTP {resp.status_code}: {resp_text}")
                 except Exception as exc:
                     self._log_msg(f"⚠️ Groq Whisper key {idx} failed: {exc}")
+            return "failed", None, 0.0
+
+        try:
+            try:
+                upload_size = upload_path.stat().st_size
+            except OSError:
+                upload_size = 0
+
+            # Small files (<= 24 MB): single-file path unchanged.
+            if upload_size <= GROQ_UPLOAD_LIMIT_BYTES:
+                status, raw_json, elapsed = _post_file(upload_path, _next_keys(), log_header=True)
+                if status == "ok" and raw_json is not None:
+                    segments, words_total, lang, fallback_text_words = self._parse_groq_response(
+                        raw_json,
+                        time_offset=0.0,
+                        fallback_duration=media_duration,
+                    )
+                    self._log_msg(f"⚡ Groq Cloud Whisper succeeded in {elapsed:.2f}s ({len(segments)} segments, {words_total} words)")
+                    return self._build_groq_result(
+                        groq_model=groq_model,
+                        language=lang,
+                        segments=segments,
+                        word_count=words_total or fallback_text_words,
+                    )
+                if status == "too_large":
+                    self._log_msg("↩️ Groq Whisper rejected payload with HTTP 413 — falling back to local Neural Whisper...")
+                    return None
+                self._log_msg("↩️ All Groq keys exhausted or unavailable — falling back to local Neural Whisper...")
+                return None
+
+            # Large files (> 24 MB): split compressed audio into <= ~20 MB chunks via stream copy.
+            if not ff:
+                self._log_msg("⚠️ Groq Whisper payload > 24 MB but ffmpeg is unavailable for chunking — falling back to local Neural Whisper...")
+                return None
+
+            total_duration: Optional[float] = (
+                float(media_duration)
+                if (media_duration is not None and float(media_duration) > 0)
+                else None
+            )
+            if total_duration is None:
+                total_duration = self._probe_media_duration(str(upload_path))
+
+            if total_duration is not None and total_duration > 0:
+                byte_rate = upload_size / total_duration
+                raw_chunk_seconds = (
+                    GROQ_CHUNK_TARGET_BYTES / byte_rate
+                    if byte_rate > 0
+                    else float(GROQ_CHUNK_MAX_SECONDS)
+                )
+                chunk_seconds = int(
+                    max(
+                        GROQ_CHUNK_MIN_SECONDS,
+                        min(GROQ_CHUNK_MAX_SECONDS, raw_chunk_seconds),
+                    )
+                )
+            else:
+                chunk_seconds = GROQ_CHUNK_MIN_SECONDS
+
+            chunk_prefix = f"_groq_chunk_{path.stem}_{int(time.time())}_"
+            chunk_temp_prefixes.append((upload_path.parent, chunk_prefix))
+            chunk_paths = self._split_audio_chunks(ff, upload_path, chunk_seconds, chunk_prefix)
+            chunk_temp_files.extend(chunk_paths)
+            if not chunk_paths:
+                self._log_msg("⚠️ Groq chunk split produced no chunks — falling back to local Neural Whisper...")
+                return None
+
+            self._log_msg(
+                f"⚡ [1/4] Groq Cloud Whisper chunked mode: {upload_size / (1024 * 1024):.1f} MB > 24 MB "
+                f"→ {len(chunk_paths)} chunks ({chunk_seconds}s target, model={groq_model})..."
+            )
+
+            merged_segments: list[dict[str, Any]] = []
+            merged_words_total = 0
+            merged_fallback_text_words = 0
+            merged_language = ""
+            chunk_offset = 0.0
+            t_all = time.time()
+
+            for chunk_idx, chunk_path in enumerate(chunk_paths, 1):
+                est_chunk_dur = float(chunk_seconds)
+                if total_duration is not None and total_duration > 0:
+                    remaining_dur = total_duration - chunk_offset
+                    if remaining_dur > 0:
+                        est_chunk_dur = min(float(chunk_seconds), remaining_dur)
+
+                start_offset = chunk_offset
+                status, raw_json, elapsed = _post_file(chunk_path, _next_keys(), log_header=False)
+
+                if status == "ok" and raw_json is not None:
+                    c_segs, c_words, c_lang, c_fallback_words = self._parse_groq_response(
+                        raw_json,
+                        time_offset=start_offset,
+                        fallback_duration=est_chunk_dur,
+                    )
+                    merged_segments.extend(c_segs)
+                    merged_words_total += c_words
+                    merged_fallback_text_words += c_fallback_words
+                    if not merged_language and c_lang:
+                        merged_language = c_lang
+                    raw_dur = raw_json.get("duration")
+                    try:
+                        actual_dur = float(raw_dur) if raw_dur is not None else 0.0
+                    except (TypeError, ValueError):
+                        actual_dur = 0.0
+                    chunk_offset += actual_dur if actual_dur > 0 else est_chunk_dur
+                    self._log_msg(
+                        f"⚡ Groq chunk {chunk_idx}/{len(chunk_paths)} done in {elapsed:.2f}s "
+                        f"(offset={self._fmt_clock(start_offset)}, +{len(c_segs)} segments)"
+                    )
+                    continue
+
+                if status == "too_large":
+                    # Chunk 413: split this chunk in half ONCE and transcribe the halves.
+                    probed_chunk_dur = self._probe_media_duration(str(chunk_path))
+                    if probed_chunk_dur is not None and probed_chunk_dur > 0 and probed_chunk_dur <= est_chunk_dur * 1.5:
+                        split_source_dur = probed_chunk_dur
+                    else:
+                        split_source_dur = est_chunk_dur
+                    half_seconds = (
+                        float(int(split_source_dur // 2) + 1)
+                        if split_source_dur > 10.0
+                        else max(1.0, round(split_source_dur / 2.0, 2))
+                    )
+                    half_prefix = f"{chunk_prefix}c{chunk_idx:03d}_half_"
+                    chunk_temp_prefixes.append((chunk_path.parent, half_prefix))
+                    sub_chunks = self._split_audio_chunks(ff, chunk_path, half_seconds, half_prefix)
+                    chunk_temp_files.extend(sub_chunks)
+                    if len(sub_chunks) < 2:
+                        self._log_msg(
+                            f"⚠️ Groq chunk {chunk_idx}/{len(chunk_paths)} half-split failed — "
+                            "falling back to local Neural Whisper..."
+                        )
+                        return None
+
+                    est_sub_dur = split_source_dur / len(sub_chunks)
+                    for sub_idx, sub_path in enumerate(sub_chunks, 1):
+                        sub_start_offset = chunk_offset
+                        sub_status, sub_json, sub_elapsed = _post_file(sub_path, _next_keys(), log_header=False)
+                        if sub_status != "ok" or sub_json is None:
+                            self._log_msg(
+                                f"↩️ Groq chunk {chunk_idx}/{len(chunk_paths)} half {sub_idx}/{len(sub_chunks)} "
+                                f"failed ({sub_status}) — falling back to local Neural Whisper..."
+                            )
+                            return None
+                        s_segs, s_words, s_lang, s_fallback_words = self._parse_groq_response(
+                            sub_json,
+                            time_offset=sub_start_offset,
+                            fallback_duration=est_sub_dur,
+                        )
+                        merged_segments.extend(s_segs)
+                        merged_words_total += s_words
+                        merged_fallback_text_words += s_fallback_words
+                        if not merged_language and s_lang:
+                            merged_language = s_lang
+                        sub_raw_dur = sub_json.get("duration")
+                        try:
+                            sub_actual_dur = float(sub_raw_dur) if sub_raw_dur is not None else 0.0
+                        except (TypeError, ValueError):
+                            sub_actual_dur = 0.0
+                        chunk_offset += sub_actual_dur if sub_actual_dur > 0 else est_sub_dur
+                        self._log_msg(
+                            f"⚡ Groq chunk {chunk_idx}/{len(chunk_paths)} half {sub_idx}/{len(sub_chunks)} "
+                            f"done in {sub_elapsed:.2f}s (offset={self._fmt_clock(sub_start_offset)}, +{len(s_segs)} segments)"
+                        )
+                    continue
+
+                # Any chunk failing on all keys -> never return a partial transcript.
+                self._log_msg(
+                    f"↩️ Groq chunk {chunk_idx}/{len(chunk_paths)} failed on all keys — "
+                    "falling back to local Neural Whisper..."
+                )
+                return None
+
+            for new_id, seg in enumerate(merged_segments):
+                seg["id"] = new_id
+
+            total_elapsed = time.time() - t_all
+            self._log_msg(
+                f"⚡ Groq Cloud Whisper chunked succeeded in {total_elapsed:.2f}s "
+                f"({len(chunk_paths)} chunks, {len(merged_segments)} segments, {merged_words_total} words)"
+            )
+            return self._build_groq_result(
+                groq_model=groq_model,
+                language=merged_language,
+                segments=merged_segments,
+                word_count=merged_words_total or merged_fallback_text_words,
+            )
         finally:
+            for chunk_file in chunk_temp_files:
+                try:
+                    if chunk_file.is_file():
+                        chunk_file.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            for cleanup_dir, cleanup_prefix in chunk_temp_prefixes:
+                try:
+                    for leftover in cleanup_dir.glob(f"{cleanup_prefix}*"):
+                        if leftover.is_file():
+                            leftover.unlink(missing_ok=True)
+                except Exception:
+                    pass
             if temp_audio and temp_audio.is_file():
                 try:
                     temp_audio.unlink(missing_ok=True)
                 except Exception:
                     pass
-
-        self._log_msg("↩️ All Groq keys exhausted or unavailable — falling back to local Neural Whisper...")
-        return None
 
     def transcribe(self, media_path: str, media_duration: Optional[float] = None) -> dict[str, Any]:
         path = Path(media_path).resolve()
