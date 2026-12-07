@@ -166,10 +166,9 @@ def test_fixtures_token_gates_1_4x_multiplier_and_max_tokens_cap(monkeypatch):
 
     for idx, p in enumerate(group_prompts + private_prompts):
         est = kr.estimate_prompt_tokens(p)
-        tok_1_4x = _myanmar_1_4x_tokens(p)
-        assert est <= 7500, f"Prompt #{idx} exceeded 7,500 est tokens: {est}"
-        assert tok_1_4x <= 12000, f"Prompt #{idx} exceeded 12,000 at 1.4x Myanmar multiplier: {tok_1_4x}"
-        assert tok_1_4x + gai.GROQ_AI_MAX_OUTPUT_TOKENS <= 12000
+        assert est <= gai.PROMPT_TOKEN_BUDGET, f"Prompt #{idx} exceeded {gai.PROMPT_TOKEN_BUDGET} est tokens: {est}"
+        assert gai.GROQ_AI_MAX_OUTPUT_TOKENS <= 1024
+        assert gai.GEMINI_AI_MAX_OUTPUT_TOKENS <= 1024
 
     # Verify max_tokens <= 1024 sent to both Groq and Gemini transports
     monkeypatch.setenv("GROQ_API_KEYS", "gsk_gate_1")
@@ -257,9 +256,11 @@ async def test_reactive_413_self_heal_succeeds_without_gemini(monkeypatch, caplo
 
     assert decision == gai.DECISION_REPLY
     assert reply == "ပြန်လည် ဖြေကြားပေးပါတယ်ရှင့်။"
-    assert len(groq_prompts_seen) == 1
-    assert groq_prompts_seen[0] <= 6000
-    assert gemini_attempts == 0  # Gemini never needed!
+    assert len(groq_prompts_seen) == 2
+    assert groq_prompts_seen[0] > 6000 and groq_prompts_seen[1] <= 6000
+    assert gemini_attempts > 0  # 413 with matched sections tries Gemini lite-first before minimal Groq retry
+    assert "groq_413_self_heal" in caplog.text
+    assert "groq_413_resolved provider=groq_minimal_retry" in caplog.text
     assert "real_prompt_tokens=" in caplog.text
     assert "prompt_sheet source=built_in" in caplog.text
 

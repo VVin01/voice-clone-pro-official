@@ -314,6 +314,7 @@ def build_private_prompt(
         assemble_fn=_assemble,
         budget_tokens=gai.PROMPT_TOKEN_BUDGET,
         minimal_tier=minimal_tier,
+        surface="private",
     )
 
 

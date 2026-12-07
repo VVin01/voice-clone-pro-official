@@ -136,7 +136,7 @@ GEMINI_STAGE_DEADLINE_SECONDS = 20.0
 GEMINI_HTTP_TIMEOUT_MS = 10_000
 GEMINI_AI_MAX_OUTPUT_TOKENS = 1024
 
-PROMPT_TOKEN_BUDGET = 7500
+PROMPT_TOKEN_BUDGET = 8500
 MINIMAL_PROMPT_TOKEN_BUDGET = 4800
 PROMPT_MESSAGE_MAX_CHARS = 1500
 PROMPT_MESSAGE_HEAD_CHARS = 1100
@@ -1534,35 +1534,140 @@ def extract_core_sheet(sheet: str) -> str:
     return _reassemble_sheet(preamble, kept, footer)
 
 
-def extract_relevant_sheet_sections(sheet: str, query_text: str) -> str:
-    """Retain `【ထုတ်ကုန် အကြောင်း】` + Maintenance + topic-matched `【...】` sections (Option 1)."""
+_CORE_OVERVIEW_MARKER = "ထုတ်ကုန် အကြောင်း"
+_MAINTENANCE_MARKER = "ပြုပြင်ထိန်းသိမ်းမှု"
+_FAQ_MARKER = "မကြာခဏ"
+
+
+def _score_sheet_section_relevance(
+    hdr: str,
+    low_cur: str,
+    low_reply: str,
+    low_hist: str,
+) -> tuple[int, int, int]:
+    """Return `(cur_hits, reply_hits, hist_hits)` for one topic `【...】` header."""
+    for sec_key, cues in _SECTION_TOPIC_CUES:
+        if sec_key in hdr:
+            cur_hits = sum(1 for cue in cues if cue in low_cur)
+            reply_hits = sum(1 for cue in cues if cue in low_reply)
+            hist_hits = sum(1 for cue in cues if cue in low_hist)
+            return cur_hits, reply_hits, hist_hits
+    # Custom non-built-in `【...】` header: match normalized header phrase/tokens.
+    raw_label = _sensitive_normalise(hdr.strip("【】").strip())
+    if raw_label:
+        cur_hits = 1 if raw_label in low_cur else 0
+        reply_hits = 1 if raw_label in low_reply else 0
+        hist_hits = 1 if raw_label in low_hist else 0
+        if cur_hits or reply_hits or hist_hits:
+            return cur_hits, reply_hits, hist_hits
+    return 0, 0, 0
+
+
+def _select_ranked_sheet_sections(
+    sheet: str,
+    *,
+    current_text: str,
+    replied_to_text: str | None = None,
+    history_lines: list[str] | None = None,
+) -> tuple[str, list[dict[str, Any]], str]:
+    """Select and relevance-rank `【...】` sections for one turn.
+
+    Ranking invariants:
+    - Maintenance (`ပြုပြင်ထိန်းသိမ်းမှု`) is pinned (`kind="pinned_maintenance"`).
+    - Overview (`ထုတ်ကုန် အကြောင်း`) is always included initially (`kind="overview"`).
+    - Sections matching the CURRENT message (`cur_hits > 0`, `kind="matched_current"`)
+      ALWAYS strictly outrank sections matched ONLY by replied-to or conversation
+      history (`cur_hits == 0`, `kind="matched_context"`).
+    - Within each tier, higher cue count ranks higher (`cur_hits*100 + reply_hits*15 + hist_hits*3`);
+      tie-breaker preserves earlier document sections over later ones.
+    """
     preamble, sections, footer = _parse_sheet_sections(sheet)
     if not sections:
-        return str(sheet or "")
-    low_q = _sensitive_normalise(query_text)
-    matched_prefixes: set[str] = set()
-    for sec_key, cues in _SECTION_TOPIC_CUES:
-        if any(cue in low_q for cue in cues):
-            matched_prefixes.add(sec_key)
+        return preamble, [], footer
 
-    kept: list[str] = []
-    for hdr, body in sections:
-        if "ထုတ်ကုန် အကြောင်း" in hdr or "ပြုပြင်ထိန်းသိမ်းမှု" in hdr:
-            kept.append(body)
+    low_cur = _sensitive_normalise(current_text)
+    low_reply = _sensitive_normalise(replied_to_text or "")
+    low_hist = _sensitive_normalise("\n".join(history_lines or []))
+
+    scored_entries: list[dict[str, Any]] = []
+    any_topic_matched = False
+    for doc_idx, (hdr, body) in enumerate(sections):
+        if _MAINTENANCE_MARKER in hdr:
+            scored_entries.append({
+                "doc_idx": doc_idx,
+                "hdr": hdr,
+                "body": body,
+                "kind": "pinned_maintenance",
+                "rank_key": (3, 1_000_000, -doc_idx),
+            })
             continue
-        if any(sec_key in hdr for sec_key in matched_prefixes):
-            kept.append(body)
+        if _CORE_OVERVIEW_MARKER in hdr:
+            scored_entries.append({
+                "doc_idx": doc_idx,
+                "hdr": hdr,
+                "body": body,
+                "kind": "overview",
+                "rank_key": (2, 0, -doc_idx),
+            })
             continue
-        if not matched_prefixes and (
-            "မကြာခဏ" in hdr
-            or "Voice Studio" in hdr
-            or "TTS Tab" in hdr
-            or "Downloader" in hdr
-        ):
-            kept.append(body)
-    if not kept:
+        cur_hits, reply_hits, hist_hits = _score_sheet_section_relevance(
+            hdr, low_cur, low_reply, low_hist
+        )
+        if cur_hits > 0 or reply_hits > 0 or hist_hits > 0:
+            any_topic_matched = True
+            has_cur = 1 if cur_hits > 0 else 0
+            score = cur_hits * 100 + reply_hits * 15 + hist_hits * 3
+            scored_entries.append({
+                "doc_idx": doc_idx,
+                "hdr": hdr,
+                "body": body,
+                "kind": "matched_current" if cur_hits > 0 else "matched_context",
+                "rank_key": (has_cur, score, -doc_idx),
+            })
+
+    if not any_topic_matched:
+        for doc_idx, (hdr, body) in enumerate(sections):
+            if _MAINTENANCE_MARKER in hdr or _CORE_OVERVIEW_MARKER in hdr:
+                continue
+            if (
+                _FAQ_MARKER in hdr
+                or "Voice Studio" in hdr
+                or "TTS Tab" in hdr
+                or "Downloader" in hdr
+            ):
+                scored_entries.append({
+                    "doc_idx": doc_idx,
+                    "hdr": hdr,
+                    "body": body,
+                    "kind": "default_fallback",
+                    "rank_key": (0, 0, -doc_idx),
+                })
+
+    scored_entries.sort(key=lambda e: int(e["doc_idx"]))
+    return preamble, scored_entries, footer
+
+
+def _reassemble_ranked_entries(
+    preamble: str,
+    entries: list[dict[str, Any]],
+    footer: str,
+) -> str:
+    ordered = sorted(entries, key=lambda e: int(e["doc_idx"]))
+    return _reassemble_sheet(preamble, [str(e["body"]) for e in ordered], footer)
+
+
+def extract_relevant_sheet_sections(sheet: str, query_text: str) -> str:
+    """Retain `【ထုတ်ကုန် အကြောင်း】` + Maintenance + topic-matched `【...】` sections (Option 1)."""
+    preamble, entries, footer = _select_ranked_sheet_sections(
+        sheet,
+        current_text=query_text,
+    )
+    if not entries:
+        _pre, raw_sections, _foot = _parse_sheet_sections(sheet)
+        if not raw_sections:
+            return str(sheet or "")
         return extract_core_sheet(sheet)
-    return _reassemble_sheet(preamble, kept, footer)
+    return _reassemble_ranked_entries(preamble, entries, footer)
 
 
 def _slice_sheet_to_token_budget(
@@ -1610,27 +1715,43 @@ def fit_prompt_to_budget(
     budget_tokens: int = PROMPT_TOKEN_BUDGET,
     history_max_tokens: int = PROMPT_HISTORY_MAX_TOKENS,
     minimal_tier: bool = False,
+    surface: str = "unknown",
 ) -> str:
-    """Shared prompt budget fitter for Group AI and Private AI (`<= 7,500` est. tokens).
+    """Shared prompt budget fitter for Group AI and Private AI (`<= PROMPT_TOKEN_BUDGET` est. tokens).
 
-    Shedding order:
+    Graceful shedding order (never cliff-edge straight to core-only):
       a. Cap current message at 1,500 chars (head 1,100 + tail 400).
       b. Trim history to `<= 1,200` est. tokens (`replied_to_text` pinned; keep newest turns).
-      c/d (Option 1): If still over `budget_tokens`, retain relevant `【...】` sections
-          before dropping history; then drop oldest history turns down to zero;
-          if still over (oversized custom sheet) or `minimal_tier=True`, fall back to
-          strict Core sheet (`【ထုတ်ကုန် အကြောင်း】` + Maintenance + `【မကြာခဏ ဖြစ်တတ်တာတွေ】`),
-          with a deterministic char-slice backstop so `estimate_prompt_tokens() <= budget_tokens`.
+      c. If full sheet exceeds `budget_tokens`, rank and select relevant `【...】` sections
+         (current-message matches strictly outrank history/reply-only matches).
+      d. If still over `budget_tokens`, shed gracefully one item at a time and log WARNING:
+         1) Drop lowest-relevance history-only / default-fallback sections one at a time.
+         2) Drop oldest history turns one by one down to zero (`replied_to_text` pinned).
+         3) Drop `replied_to_text`.
+         4) Drop lowest-relevance current-matched sections one at a time (dropping
+            `【ထုတ်ကုန် အကြောင်း】` before dropping the single strongest current-matched section).
+         5) Last resort only: strict Core sheet (`【ထုတ်ကုန် အကြောင်း】` + Maintenance +
+            `【မကြာခဏ ဖြစ်တတ်တာတွေ】`) + deterministic char-slice backstop so
+            `estimate_prompt_tokens() <= budget_tokens`.
     """
     capped_msg = cap_prompt_message(message_text)
     if minimal_tier:
         eff_budget = min(int(budget_tokens), MINIMAL_PROMPT_TOKEN_BUDGET)
         core_sheet = extract_core_sheet(sheet)
         cand = assemble_fn(core_sheet, [], None, capped_msg)
-        if _key_rotation.estimate_prompt_tokens(cand) <= eff_budget:
+        cand_tok = _key_rotation.estimate_prompt_tokens(cand)
+        if cand_tok <= eff_budget:
             return cand
         sliced = _slice_sheet_to_token_budget(core_sheet, assemble_fn, capped_msg, eff_budget)
-        return assemble_fn(sliced, [], None, capped_msg)
+        final_min = assemble_fn(sliced, [], None, capped_msg)
+        logger.warning(
+            "group_ai_admin: prompt_budget_shed surface=%s dropped=minimal_core_slice tokens_before=%d tokens_after=%d budget=%d",
+            surface,
+            cand_tok,
+            _key_rotation.estimate_prompt_tokens(final_min),
+            eff_budget,
+        )
+        return final_min
 
     pinned_reply = str(replied_to_text) if replied_to_text else None
     reply_tok = _key_rotation.estimate_prompt_tokens(pinned_reply) if pinned_reply else 0
@@ -1650,39 +1771,107 @@ def fit_prompt_to_budget(
     if _key_rotation.estimate_prompt_tokens(cand) <= budget_tokens:
         return cand
 
-    # Option 1: retain relevant `【...】` sections before wiping history so built-in sheet
-    # fits <= 7,500 while preserving recent conversation context when possible.
-    query_ctx = "\n".join([capped_msg, pinned_reply or "", *kept_hist[-2:]])
-    rel_sheet = extract_relevant_sheet_sections(sheet, query_ctx)
-    if rel_sheet != sheet:
-        cand_rel = assemble_fn(rel_sheet, kept_hist, pinned_reply, capped_msg)
-        if _key_rotation.estimate_prompt_tokens(cand_rel) <= budget_tokens:
-            return cand_rel
-        working_sheet = rel_sheet
+    # Step c: select & rank relevant `【...】` sections (current-question cues outrank history cues).
+    preamble, ranked_entries, footer = _select_ranked_sheet_sections(
+        sheet,
+        current_text=capped_msg,
+        replied_to_text=pinned_reply,
+        history_lines=kept_hist,
+    )
+    if ranked_entries:
+        rel_sheet = _reassemble_ranked_entries(preamble, ranked_entries, footer)
+        working_entries = list(ranked_entries)
     else:
-        working_sheet = sheet
+        rel_sheet = sheet
+        working_entries = []
 
-    # Step c: progressively drop oldest history turns down to zero (keeping pinned_reply first).
+    cand_rel = assemble_fn(rel_sheet, kept_hist, pinned_reply, capped_msg)
+    tokens_before = _key_rotation.estimate_prompt_tokens(cand_rel)
+    if tokens_before <= budget_tokens:
+        return cand_rel
+
+    working_sheet = rel_sheet
+    dropped: list[str] = []
+
+    def _finish_shed(final_prompt: str) -> str:
+        tokens_after = _key_rotation.estimate_prompt_tokens(final_prompt)
+        logger.warning(
+            "group_ai_admin: prompt_budget_shed surface=%s dropped=%s tokens_before=%d tokens_after=%d budget=%d",
+            surface,
+            ",".join(dropped) if dropped else "none",
+            tokens_before,
+            tokens_after,
+            budget_tokens,
+        )
+        return final_prompt
+
+    # Step d.1: shed lowest-relevance history-only / default-fallback sections one at a time.
+    while working_entries:
+        ctx_candidates = [
+            e for e in working_entries if e["kind"] in ("matched_context", "default_fallback")
+        ]
+        if not ctx_candidates:
+            break
+        victim = min(ctx_candidates, key=lambda e: e["rank_key"])
+        working_entries.remove(victim)
+        dropped.append(str(victim["hdr"] or "(section)"))
+        working_sheet = _reassemble_ranked_entries(preamble, working_entries, footer)
+        cand_step = assemble_fn(working_sheet, kept_hist, pinned_reply, capped_msg)
+        if _key_rotation.estimate_prompt_tokens(cand_step) <= budget_tokens:
+            return _finish_shed(cand_step)
+
+    # Step d.2: progressively drop oldest history turns down to zero (keeping pinned_reply first).
+    hist_dropped = 0
     while kept_hist:
         kept_hist.pop(0)
+        hist_dropped += 1
         cand_drop = assemble_fn(working_sheet, kept_hist, pinned_reply, capped_msg)
         if _key_rotation.estimate_prompt_tokens(cand_drop) <= budget_tokens:
-            return cand_drop
+            dropped.append(f"history({hist_dropped})")
+            return _finish_shed(cand_drop)
+    if hist_dropped > 0:
+        dropped.append(f"history({hist_dropped})")
 
+    # Step d.3: drop replied_to_text if still over budget.
     if pinned_reply is not None:
+        dropped.append("replied_to")
+        pinned_reply = None
         cand_no_reply = assemble_fn(working_sheet, [], None, capped_msg)
         if _key_rotation.estimate_prompt_tokens(cand_no_reply) <= budget_tokens:
-            return cand_no_reply
+            return _finish_shed(cand_no_reply)
 
-    # Step d: strict Core sheet fallback + hard slice backstop for oversized custom sheets.
+    # Step d.4: gracefully shed lowest-relevance current-matched sections one at a time.
+    # Never drop a strongly-matched section while a lower-relevance section survives, and
+    # drop generic Overview before giving up on the single strongest current-matched section.
+    while working_entries:
+        cur_candidates = [e for e in working_entries if e["kind"] == "matched_current"]
+        if len(cur_candidates) > 1:
+            victim = min(cur_candidates, key=lambda e: e["rank_key"])
+        else:
+            overview_candidates = [e for e in working_entries if e["kind"] == "overview"]
+            if overview_candidates and cur_candidates:
+                victim = overview_candidates[0]
+            elif cur_candidates:
+                victim = cur_candidates[0]
+            else:
+                break
+        working_entries.remove(victim)
+        dropped.append(str(victim["hdr"] or "(section)"))
+        working_sheet = _reassemble_ranked_entries(preamble, working_entries, footer)
+        cand_step = assemble_fn(working_sheet, [], None, capped_msg)
+        if _key_rotation.estimate_prompt_tokens(cand_step) <= budget_tokens:
+            return _finish_shed(cand_step)
+
+    # Step d.5 (last resort): strict Core sheet fallback + hard char-slice backstop.
+    dropped.append("core_fallback")
     core_sheet = extract_core_sheet(sheet)
-    for r_opt in ([pinned_reply, None] if pinned_reply is not None else [None]):
-        cand_core = assemble_fn(core_sheet, [], r_opt, capped_msg)
-        if _key_rotation.estimate_prompt_tokens(cand_core) <= budget_tokens:
-            return cand_core
+    cand_core = assemble_fn(core_sheet, [], None, capped_msg)
+    if _key_rotation.estimate_prompt_tokens(cand_core) <= budget_tokens:
+        return _finish_shed(cand_core)
 
+    dropped.append("char_slice")
     sliced = _slice_sheet_to_token_budget(core_sheet, assemble_fn, capped_msg, budget_tokens)
-    return assemble_fn(sliced, [], None, capped_msg)
+    return _finish_shed(assemble_fn(sliced, [], None, capped_msg))
 
 
 def build_prompt(
@@ -1778,6 +1967,7 @@ def build_prompt(
         assemble_fn=_assemble,
         budget_tokens=PROMPT_TOKEN_BUDGET,
         minimal_tier=minimal_tier,
+        surface="group",
     )
 
 
@@ -2232,6 +2422,29 @@ def get_last_failure_stage() -> str:
     return _LAST_FAILURE_STAGE
 
 
+def _prompt_has_matched_fact_sections(prompt: str) -> bool:
+    """True when `prompt` carries at least one non-core topic `【...】` fact-sheet section."""
+    text = str(prompt or "")
+    sheet_m = re.search(
+        r"(=== KNOWLEDGE SHEET[^\n]*===.*?=== KNOWLEDGE SHEET END ===)",
+        text,
+        flags=re.DOTALL,
+    )
+    sheet_block = sheet_m.group(1) if sheet_m else text
+    _pre, sections, _foot = _parse_sheet_sections(sheet_block)
+    for hdr, _body in sections:
+        if not hdr:
+            continue
+        if (
+            _CORE_OVERVIEW_MARKER in hdr
+            or _MAINTENANCE_MARKER in hdr
+            or _FAQ_MARKER in hdr
+        ):
+            continue
+        return True
+    return False
+
+
 def _ask_ai_sync(
     prompt: str,
     *,
@@ -2239,10 +2452,12 @@ def _ask_ai_sync(
     groq_requester: Callable[..., Any] | None = None,
     minimal_prompt_fn: Callable[[], str] | None = None,
 ) -> str:
-    """Group & Private AI routing: Groq PRIMARY -> reactive 413 self-heal -> Gemini lite-first FALLBACK."""
+    """Group & Private AI routing: Groq PRIMARY -> 413 Gemini-first (sections preserved) -> last-resort minimal Groq -> Gemini FALLBACK."""
     global _LAST_FAILURE_STAGE
     groq_err: Exception | None = None
+    saw_groq_413 = False
     has_groq = groq_requester is not None or bool(_key_rotation.collect_groq_key_pool())
+    has_gemini = client_factory is not None or bool(collect_gemini_key_pool())
     if has_groq:
         groq_deadline = time.monotonic() + float(GROQ_STAGE_DEADLINE_SECONDS)
         try:
@@ -2253,34 +2468,120 @@ def _ask_ai_sync(
                 deadline_monotonic=groq_deadline,
             )
         except _key_rotation.GroqPromptTooLargeError as oversize_exc:
-            min_prompt = (
-                minimal_prompt_fn()
-                if minimal_prompt_fn is not None
-                else _shrink_assembled_prompt_minimal(prompt)
-            )
+            saw_groq_413 = True
             tok_before = _key_rotation.estimate_prompt_tokens(prompt)
-            tok_after = _key_rotation.estimate_prompt_tokens(min_prompt)
-            logger.warning(
-                "group_ai_admin: groq_413_self_heal tokens_before=%d tokens_after=%d",
-                tok_before,
-                tok_after,
-            )
-            try:
-                return _call_compat_kwargs(
-                    _ask_groq_sync,
-                    min_prompt,
-                    requester=groq_requester,
-                    deadline_monotonic=groq_deadline,
-                    max_attempts=1,
+            has_matched_sections = _prompt_has_matched_fact_sections(prompt)
+            if has_matched_sections:
+                gem_err_after_413: Exception | None = None
+                if has_gemini:
+                    logger.warning(
+                        "group_ai_admin: groq_413_gemini_fallback tokens=%d sections_preserved=True; trying Gemini lite-first with full prompt",
+                        tok_before,
+                    )
+                    gem_deadline = time.monotonic() + float(GEMINI_STAGE_DEADLINE_SECONDS)
+                    try:
+                        raw_gem = _call_compat_kwargs(
+                            _ask_gemini_sync,
+                            prompt,
+                            client_factory=client_factory,
+                            prefer_lite=True,
+                            deadline_monotonic=gem_deadline,
+                        )
+                        logger.info(
+                            "group_ai_admin: groq_413_resolved provider=gemini_fallback tokens=%d sections_preserved=True",
+                            tok_before,
+                        )
+                        return raw_gem
+                    except Exception as gem_exc:
+                        gem_err_after_413 = gem_exc
+                        logger.warning(
+                            "group_ai_admin: Groq 413 Gemini fallback failed (%s: %s); trying last-resort minimal Groq retry",
+                            type(gem_exc).__name__,
+                            gem_exc,
+                        )
+                else:
+                    logger.warning(
+                        "group_ai_admin: groq_413_gemini_unavailable tokens=%d; trying last-resort minimal Groq retry",
+                        tok_before,
+                    )
+
+                min_prompt = (
+                    minimal_prompt_fn()
+                    if minimal_prompt_fn is not None
+                    else _shrink_assembled_prompt_minimal(prompt)
                 )
-            except Exception as retry_exc:
-                groq_err = retry_exc
+                tok_after = _key_rotation.estimate_prompt_tokens(min_prompt)
                 logger.warning(
-                    "group_ai_admin: Groq 413 self-heal retry failed (%s: %s; initial=%s); falling back to Gemini",
-                    type(retry_exc).__name__,
-                    retry_exc,
-                    oversize_exc,
+                    "group_ai_admin: groq_413_self_heal tokens_before=%d tokens_after=%d reason=%s",
+                    tok_before,
+                    tok_after,
+                    "gemini_failed" if gem_err_after_413 is not None else "gemini_unavailable",
                 )
+                retry_deadline = time.monotonic() + float(GROQ_STAGE_DEADLINE_SECONDS)
+                try:
+                    raw_min = _call_compat_kwargs(
+                        _ask_groq_sync,
+                        min_prompt,
+                        requester=groq_requester,
+                        deadline_monotonic=retry_deadline,
+                        max_attempts=1,
+                    )
+                    logger.info(
+                        "group_ai_admin: groq_413_resolved provider=groq_minimal_retry tokens_before=%d tokens_after=%d",
+                        tok_before,
+                        tok_after,
+                    )
+                    return raw_min
+                except Exception as retry_exc:
+                    if gem_err_after_413 is not None:
+                        _LAST_FAILURE_STAGE = (
+                            f"groq_413({type(retry_exc).__name__})->gemini({type(gem_err_after_413).__name__})"
+                        )
+                        raise RuntimeError(
+                            f"group_ai_admin: Groq primary ({retry_exc}; initial={oversize_exc}) "
+                            f"and Gemini fallback ({gem_err_after_413}) both failed"
+                        ) from gem_err_after_413
+                    groq_err = retry_exc
+                    logger.warning(
+                        "group_ai_admin: Groq 413 last-resort minimal retry failed (%s: %s; initial=%s)",
+                        type(retry_exc).__name__,
+                        retry_exc,
+                        oversize_exc,
+                    )
+            else:
+                min_prompt = (
+                    minimal_prompt_fn()
+                    if minimal_prompt_fn is not None
+                    else _shrink_assembled_prompt_minimal(prompt)
+                )
+                tok_after = _key_rotation.estimate_prompt_tokens(min_prompt)
+                logger.warning(
+                    "group_ai_admin: groq_413_self_heal tokens_before=%d tokens_after=%d reason=no_matched_sections",
+                    tok_before,
+                    tok_after,
+                )
+                try:
+                    raw_min = _call_compat_kwargs(
+                        _ask_groq_sync,
+                        min_prompt,
+                        requester=groq_requester,
+                        deadline_monotonic=groq_deadline,
+                        max_attempts=1,
+                    )
+                    logger.info(
+                        "group_ai_admin: groq_413_resolved provider=groq_minimal_retry tokens_before=%d tokens_after=%d",
+                        tok_before,
+                        tok_after,
+                    )
+                    return raw_min
+                except Exception as retry_exc:
+                    groq_err = retry_exc
+                    logger.warning(
+                        "group_ai_admin: Groq 413 self-heal retry failed (%s: %s; initial=%s); falling back to Gemini",
+                        type(retry_exc).__name__,
+                        retry_exc,
+                        oversize_exc,
+                    )
         except Exception as exc:
             groq_err = exc
             logger.warning(
@@ -2291,13 +2592,19 @@ def _ask_ai_sync(
 
     gem_deadline = time.monotonic() + float(GEMINI_STAGE_DEADLINE_SECONDS)
     try:
-        return _call_compat_kwargs(
+        raw_gem = _call_compat_kwargs(
             _ask_gemini_sync,
             prompt,
             client_factory=client_factory,
             prefer_lite=has_groq,
             deadline_monotonic=gem_deadline,
         )
+        if saw_groq_413:
+            logger.info(
+                "group_ai_admin: groq_413_resolved provider=gemini_fallback tokens=%d sections_preserved=True",
+                _key_rotation.estimate_prompt_tokens(prompt),
+            )
+        return raw_gem
     except Exception as gem_exc:
         if groq_err is not None:
             _LAST_FAILURE_STAGE = f"groq({type(groq_err).__name__})->gemini({type(gem_exc).__name__})"
