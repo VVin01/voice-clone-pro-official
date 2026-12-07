@@ -35,7 +35,8 @@ def test_sheet_states_purchased_balances_30_day_validity_and_grandfather():
     assert "သက်တမ်း (အရေးကြီး)" in sheet
     assert "သက်တမ်း ၃၀ ရက် (30 Days)" in sheet
     assert "FEFO" in sheet
-    assert "Grandfathered" in sheet
+    assert "Grandfathered" not in sheet
+    assert "ဟောင်း Balance မေးရင် @VoiceCloneProAdmin ကို ညွှန်းပါ" in sheet
 
 
 def test_sheet_never_claims_a_plan_expiry():

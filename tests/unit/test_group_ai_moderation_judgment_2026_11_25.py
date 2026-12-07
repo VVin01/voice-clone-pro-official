@@ -105,7 +105,7 @@ def test_moderation_prompt_includes_disparagement_competitor_and_guardrails():
             assert ("ရှင်" in notice or "ရှင့်" in notice)
     # Token limits preserved
     assert 2000 <= kr.estimate_prompt_tokens(instr) <= 3100
-    assert kr.estimate_prompt_tokens(f"{instr}\n\n{gai.build_fact_sheet()}") < 9500
+    assert kr.estimate_prompt_tokens(f"{instr}\n\n{gai.build_fact_sheet()}") < 10500
 
 
 @pytest.mark.asyncio

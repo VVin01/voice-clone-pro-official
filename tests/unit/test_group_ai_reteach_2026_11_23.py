@@ -27,7 +27,7 @@ def test_fact_sheet_states_current_product_facts_and_zero_tiered_pricing(monkeyp
     assert "တစ်နေ့ 2 မိနစ်" in sheet and "တစ်နေ့ 10 မိနစ်" in sheet
     assert "1 Credit = Final Recap Output 1 မိနစ်" in sheet
     assert "120 စက္ကန့်" in sheet and "600 စက္ကန့်" in sheet and "Watermark" in sheet
-    assert "Dual-Burn" in sheet and "Profile" in sheet
+    assert "Dual-Burn" not in sheet and "Buy Tab ထဲက စည်းကမ်းချက်" in sheet and "Profile" in sheet
     assert "ခလုတ် ၃ ခုသာ" in sheet and "မိတ်ဆက်ရန်" in sheet
     assert "Buy (ဝယ်ရန်)" in sheet
     assert "ဇာတ်လမ်း စတိုင် ၄ မျိုး" in sheet
@@ -44,7 +44,7 @@ def test_human_persona_and_safety_guardrails_in_group_and_private_ai():
     assert "Emoji လုံးဝ မထည့်ရပါ" in sys_g
     assert "မြန်မာဘာသာ သက်သက်" in sys_g
     assert "၃၀ ရက် (30 Days)" in sys_g
-    assert "Grandfathered" in sys_g
+    assert "Grandfathered" not in sys_g and "ဟောင်း Balance ကိစ္စ" in sys_g
     assert "MODERATION:" in sys_g
 
     # Private AI persona & v3 validity guardrails (no stale blanket 30-day or Top-Up)
@@ -56,4 +56,5 @@ def test_human_persona_and_safety_guardrails_in_group_and_private_ai():
     assert "Top-Up" not in guard_p
     assert "Starter နှင့် Creator Package များသည်" in guard_p
     assert "Pro Package သည် သက်တမ်း ၉၀ ရက် (90 Days)" in guard_p
-    assert "သက်တမ်း မကုန် (No Expiry)" in guard_p
+    assert "သက်တမ်း မကုန် (No Expiry)" not in guard_p
+    assert "Business Package သည် သက်တမ်း ၁၈၀ ရက် (180 Days)" in guard_p

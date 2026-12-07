@@ -557,7 +557,8 @@ def test_guardrail_precedence_in_prompt():
     )
     assert "Credits never expire." in prompt
     assert "၃၀ ရက် (30 Days)" in gai.SYSTEM_INSTRUCTIONS
-    assert "Grandfathered" in gai.SYSTEM_INSTRUCTIONS
+    assert "Grandfathered" not in gai.SYSTEM_INSTRUCTIONS
+    assert "ဟောင်း Balance ကိစ္စ" in gai.SYSTEM_INSTRUCTIONS
     assert "မြန်မာဘာသာ သက်သက်" in gai.SYSTEM_INSTRUCTIONS
     assert "Emoji လုံးဝ မပါရ" in gai.SYSTEM_INSTRUCTIONS
 

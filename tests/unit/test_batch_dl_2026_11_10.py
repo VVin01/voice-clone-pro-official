@@ -17,18 +17,18 @@ paths (group + private) carry it because they share the one builder.
 from app.services import group_ai_admin as gai
 from app.services import private_ai as pai
 
-# Round 13 E3 + Part H: Persona & Own Voice (Custom Voice Clone) Recap is unlocked for ALL users (Free + VIP).
+# Group/Private AI re-teach (2026-12-07): split-aware Recap narrator voices (Free uses system voices;
+# clone/persona only within free daily cap; unrestricted own-voice/persona is a plan feature).
 APPROVED_LINE = (
-    "• Recap ပြောပြသူ အသံ: Persona အသံ ၁၂ မျိုးနှင့် ကိုယ်ပိုင်အသံ (Custom Voice Clone) "
-    "နှစ်မျိုးလုံးကို User အားလုံး (Free ရော VIP ရော) သုံးနိုင်ပါတယ် — "
-    "Voice Clone (VoxCPM) သုံးရင် Recap Credit + Voice Clone မိနစ် နှစ်မျိုးလုံးဖြတ်ပြီး "
-    "Gemini/Edge နဲ့ Subtitle-Only မှာ Recap Credit ပဲ ဖြတ်ပါတယ်။"
+    "• Recap ပြောပြသူ အသံ: Free က System အသံနဲ့ (Clone/Persona ကို Free နေ့စဉ် ကန့်သတ်ချက်အတွင်းသာ)၊ "
+    "ကိုယ်ပိုင်အသံနဲ့ Persona အသံ အကန့်အသတ်မရှိ သုံးခွင့်က Plan ဝယ်ထားသူအတွက် — "
+    "Free ကို Clone အသံ Recap အကန့်အသတ်မရှိ ရတယ်လို့ မပြောပါနှင့်။"
 )
 
 FRAGMENTS = (
-    "ကိုယ်ပိုင်အသံ (Custom Voice Clone)",
-    "Free ရော VIP ရော",
-    "Gemini/Edge",
+    "Recap ပြောပြသူ အသံ",
+    "Free နေ့စဉ် ကန့်သတ်ချက်အတွင်းသာ",
+    "Plan ဝယ်ထားသူအတွက်",
 )
 
 

@@ -495,7 +495,7 @@ def test_fact_sheet_follows_the_switch(ledger, monkeypatch):
 
     sheet = build_fact_sheet()
     assert "1 Credit = Final Recap Output 1" in sheet
-    assert "Normal AI Voice" in sheet
+    assert "Buy Tab ထဲက စည်းကမ်းချက် (Terms)" in sheet
 
 
 def test_help_guide_states_band_rule_both_locales():

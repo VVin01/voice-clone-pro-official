@@ -536,7 +536,7 @@ def test_fact_sheet_knowledge_coverage():
     assert "ကိုသီဟ" in sheet and "မသွန်းရည်" in sheet
     # Recap knowledge: 4 live styles (Viral, Funny, Recap/Standard, POV), engines, 1 Credit = 1 Min rule, watermark.
     assert "POV" in sheet and "Funny" in sheet
-    assert "1 Credit = Final Recap Output 1" in sheet and "Normal AI Voice" in sheet
+    assert "1 Credit = Final Recap Output 1" in sheet and "Buy Tab ထဲက စည်းကမ်းချက်" in sheet
     assert "Watermark" in sheet
     # Limits round + Part H: Refer programme pays 60s Voice Clone per referral, unlimited.
     assert "60 စက္ကန့်" in sheet and "အကန့်အသတ် မရှိ" in sheet

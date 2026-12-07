@@ -39,9 +39,10 @@ FRAGMENTS = (
     "2,000 MB",
 )
 
-# Round 13 + Part H: 5th tab is renamed to Buy (ဝယ်ရန်).
+# Group/Private AI re-teach (2026-12-07): 5 bottom nav tabs plus History pane (menu / Home).
 NEW_TABS_LINE = (
-    "• Mini App ထဲမှာ Tab ၅ ခု ရှိပါတယ် — ပင်မ (Home), Voice Studio, TTS, Recap, Buy (ဝယ်ရန်)။"
+    "• Mini App ထဲမှာ အောက်ခြေ Tab ၅ ခု ရှိပါတယ် — ပင်မ (Home), Voice Studio, TTS, Recap, Buy (ဝယ်ရန်)။ "
+    "မှတ်တမ်း (History) ကို အပေါ်မီနူး (သို့) ပင်မမှာ ဖွင့်နိုင်ပါတယ်။"
 )
 
 
