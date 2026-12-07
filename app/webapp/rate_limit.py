@@ -85,6 +85,7 @@ RATE_LIMITS: dict[str, tuple[int, int]] = {
     "/api/recap/{job_id}/script": (20, 60),
     "/api/recap/upload_voice_ref": (10, 60),
     "/api/recap/upload_sub_font": (10, 60),
+    "/api/recap/estimate": (30, 60),
 }
 
 # GET endpoints are deliberately NOT rate limited (status polling

@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.settings import settings
@@ -60,17 +60,37 @@ def _utc_day():
 _ENC_PREFIX = "enc:v1:"
 
 
-def _byok_fernet():
+def _fernet_from_secret(raw_secret: str):
     from cryptography.fernet import Fernet
 
-    raw_secret = (
-        os.getenv("BYOK_ENCRYPTION_KEY")
-        or getattr(settings, "bot_token", "")
-        or getattr(settings, "expected_db_identity", "")
-        or "voice-clone-pro-byok-key"
-    )
     digest = hashlib.sha256(f"byok-v1:{raw_secret}".encode("utf-8")).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _legacy_byok_secrets() -> list[str]:
+    """Legacy key derivation chain, preserved in order so existing
+    ciphertexts keep decrypting after BYOK_ENCRYPTION_KEY is configured."""
+    candidates = (
+        getattr(settings, "bot_token", "") or "",
+        getattr(settings, "expected_db_identity", "") or "",
+        "voice-clone-pro-byok-key",
+    )
+    seen: list[str] = []
+    for item in candidates:
+        if item and item not in seen:
+            seen.append(item)
+    return seen
+
+
+def _has_primary_byok_env_key() -> bool:
+    return bool((os.getenv("BYOK_ENCRYPTION_KEY") or "").strip())
+
+
+def _byok_fernet():
+    env_key = (os.getenv("BYOK_ENCRYPTION_KEY") or "").strip()
+    if env_key:
+        return _fernet_from_secret(env_key)
+    return _fernet_from_secret(_legacy_byok_secrets()[0])
 
 
 def encrypt_byok_secret(value: str | None) -> str | None:
@@ -89,21 +109,86 @@ def encrypt_byok_secret(value: str | None) -> str | None:
         return s
 
 
-def decrypt_byok_secret(value: str | None) -> str | None:
-    """Decrypt stored BYOK ciphertext, passing legacy plaintext values through."""
+def decrypt_byok_secret_with_status(value: str | None) -> tuple[str | None, bool]:
+    """Decrypt stored BYOK ciphertext, returning ``(plaintext, used_legacy_key)``.
+
+    Tries the primary Fernet key first (``BYOK_ENCRYPTION_KEY`` when set, else
+    the head of the legacy chain). When the primary key fails, falls back across
+    the legacy derivation chain (bot_token -> expected_db_identity -> hardcoded
+    string) so existing stored keys remain readable.
+    """
     if value is None:
-        return None
+        return None, False
     s = str(value).strip()
     if not s:
-        return None
+        return None, False
     if not s.startswith(_ENC_PREFIX):
-        return s
-    token = s[len(_ENC_PREFIX):]
+        return s, False
+    token_bytes = s[len(_ENC_PREFIX):].encode("ascii")
     try:
-        return _byok_fernet().decrypt(token.encode("ascii")).decode("utf-8")
+        return _byok_fernet().decrypt(token_bytes).decode("utf-8"), False
     except Exception:
-        # Fallback: if key material changed cleanly return None rather than ciphertext
-        return None
+        pass
+    has_primary = _has_primary_byok_env_key()
+    for legacy_secret in _legacy_byok_secrets():
+        try:
+            pt = _fernet_from_secret(legacy_secret).decrypt(token_bytes).decode("utf-8")
+            return pt, has_primary
+        except Exception:
+            continue
+    # Fallback: if key material changed cleanly return None rather than ciphertext
+    return None, False
+
+
+def decrypt_byok_secret(value: str | None) -> str | None:
+    """Decrypt stored BYOK ciphertext, passing legacy plaintext values through."""
+    plaintext, _ = decrypt_byok_secret_with_status(value)
+    return plaintext
+
+
+async def maybe_migrate_user_byok_key(session: AsyncSession, user: User | None) -> bool:
+    """Best-effort lazy re-encryption of a user's stored BYOK ciphertext under
+    the primary BYOK_ENCRYPTION_KEY env key when it decrypted via the legacy
+    fallback chain. Never raises."""
+    if not _has_primary_byok_env_key():
+        return False
+    if user is None or getattr(user, "id", None) is None:
+        return False
+    if not (getattr(user, "gemini_api_key", None) or "").strip():
+        return False
+    if not isinstance(session, AsyncSession):
+        return False
+    try:
+        raw_val = (
+            await session.execute(
+                text("SELECT gemini_api_key FROM users WHERE id = :uid"),
+                {"uid": int(user.id)},
+            )
+        ).scalar_one_or_none()
+        if not raw_val:
+            return False
+        plaintext, used_legacy = decrypt_byok_secret_with_status(raw_val)
+        if not plaintext or not used_legacy:
+            return False
+        new_cipher = encrypt_byok_secret(plaintext)
+        if not new_cipher or not new_cipher.startswith(_ENC_PREFIX) or new_cipher == raw_val:
+            return False
+        has_pending_writes = bool(session.new or session.dirty or session.deleted)
+        async with session.begin_nested():
+            await session.execute(
+                text("UPDATE users SET gemini_api_key = :enc WHERE id = :uid"),
+                {"enc": new_cipher, "uid": int(user.id)},
+            )
+        if not has_pending_writes:
+            await session.commit()
+        return True
+    except Exception:
+        logger.debug(
+            "BYOK lazy re-encrypt skipped for user %s",
+            getattr(user, "id", None),
+            exc_info=True,
+        )
+        return False
 
 
 # ── Storage ──────────────────────────────────────────────────────────
@@ -350,11 +435,14 @@ async def resolve_gemini_route(
         if user.account_category == AccountCategory.PURCHASED.value
         else AccountCategory.FREE.value
     )
+    own_key = (user.gemini_api_key or "").strip() or None
+    if own_key:
+        await maybe_migrate_user_byok_key(session, user)
     ctx = GeminiRouteContext(
         user_id=user.id,
         tier=tier,
         is_admin=is_admin,
-        own_key=(user.gemini_api_key or "").strip() or None,
+        own_key=own_key,
         own_key_state=getattr(user, "gemini_key_state", "") or "",
         taste_limit_seconds=taste_limit_seconds(tier),
         budget_limit_requests=free_budget_limit_requests(),

@@ -368,6 +368,8 @@ def _with_protocol_whitelist(cmd: list[str]) -> list[str]:
     if not cmd:
         return cmd
     binary = Path(str(cmd[0])).name.lower()
+    if "-protocol_whitelist" in cmd:
+        return cmd
     if "ffprobe" in binary or "-i" in cmd:
         return [cmd[0], "-protocol_whitelist", MEDIA_PROTOCOL_WHITELIST, *cmd[1:]]
     return cmd
@@ -986,7 +988,7 @@ def probe_duration(ffprobe: str, path: Path) -> float:
     except Exception:
         pass
     result = _run_media(
-        [ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+        [ffprobe, "-protocol_whitelist", MEDIA_PROTOCOL_WHITELIST, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
         timeout=PROBE_TIMEOUT_SECONDS, what="ffprobe duration probe",
     )
     if result.returncode != 0:

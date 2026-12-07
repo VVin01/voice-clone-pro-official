@@ -8031,7 +8031,12 @@ async def get_recap_frame(
             return FileResponse(out_thumb, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
 
         from app.services.downloader import extract_thumbnail_from_media
-        res = extract_thumbnail_from_media(str(actual_path), str(out_thumb), timestamp_sec=seek_sec)
+        res = await asyncio.to_thread(
+            extract_thumbnail_from_media,
+            str(actual_path),
+            str(out_thumb),
+            timestamp_sec=seek_sec,
+        )
         if res and Path(res).is_file():
             return FileResponse(res, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=300"})
 
@@ -15472,8 +15477,9 @@ async def get_tts_gemini_key(
 ):
     """Batch CG: the caller's saved-key state — presence + masked
     view only. The key value NEVER leaves the server."""
-    from app.services.gemini_key_service import masked_key_view
+    from app.services.gemini_key_service import masked_key_view, maybe_migrate_user_byok_key
 
+    await maybe_migrate_user_byok_key(db, user)
     return masked_key_view(user)
 
 
@@ -21277,10 +21283,19 @@ async def estimate_recap_cost(
 
     is_admin_user = settings.is_admin(user.id)
     dur = float(req.duration_seconds or 0.0)
-    if dur <= 0 and req.url and not req.url.startswith(("http://", "https://")) and os.path.isfile(req.url):
+    raw_url = (req.url or "").strip()
+    if dur <= 0 and raw_url and not raw_url.startswith(("http://", "https://")):
         try:
-            from app.services.recap_engine.core import find_ffprobe, probe_duration
-            dur = float(probe_duration(find_ffprobe(), Path(req.url)) or 0.0)
+            resolved = Path(raw_url.strip("\'\"")).resolve()
+            storage_root = settings.storage_root.resolve()
+            allowed = resolved.is_relative_to(storage_root) and resolved.is_file()
+            if allowed and not is_admin_user:
+                owner_id = await _recap_frame_owner_id(db, resolved)
+                allowed = owner_id is not None and owner_id == user.id
+            if allowed:
+                await _end_clean_readonly_txn(db)
+                from app.services.recap_engine.core import find_ffprobe, probe_duration
+                dur = float(await asyncio.to_thread(probe_duration, find_ffprobe(), resolved) or 0.0)
         except Exception:
             dur = 0.0
 
@@ -22639,65 +22654,142 @@ async def revoke_admin_wallet_grant(
     db: AsyncSession = Depends(get_db_session),
 ):
     """Revoke an active WalletGrant and deduct its unused voice/recap seconds safely."""
-    from app.models.schema import WalletGrant
-    from app.services.billing import _sync_vip_tier_after_expiry, _wallet_kind_for, append_wallet_transaction
-    from app.services.ledger import get_minute_balance
-
-    grant = await db.get(WalletGrant, int(grant_id))
-    if grant is None:
-        raise HTTPException(status_code=404, detail="Wallet grant not found")
-    if grant.status != "ACTIVE":
-        raise HTTPException(status_code=400, detail=f"Grant is already {grant.status}")
-
-    user = await db.get(User, grant.user_id)
-    if user is None:
-        raise HTTPException(status_code=404, detail="User not found")
-    bal = await get_minute_balance(db, user.id)
-
-    rem_v = max(0, int(grant.remaining_voice_seconds or 0))
-    rem_r = max(0, int(grant.remaining_recap_seconds or 0))
-    grant.remaining_voice_seconds = 0
-    grant.remaining_recap_seconds = 0
-    grant.status = "REVOKED"
-    grant.expired_at = utc_now()
-
-    ded_v = 0
-    ded_r = 0
-    if rem_v > 0:
-        cur_v = max(0, int(bal.purchased_seconds or 0))
-        ded_v = min(cur_v, rem_v)
-        bal.purchased_seconds = max(0, cur_v - ded_v)
-    if rem_r > 0:
-        cur_r = max(0, int(round(float(user.recap_credits or 0.0) * 60.0)))
-        ded_r = min(cur_r, rem_r)
-        user.recap_credits = round(max(0.0, (cur_r - ded_r) / 60.0), 4)
-
-    await _sync_vip_tier_after_expiry(db, user, bal)
-    await append_wallet_transaction(
-        db,
-        user=user,
-        balance=bal,
-        tx_type="ADMIN_ADJUST",
-        wallet_kind=_wallet_kind_for(ded_r, ded_v),
-        recap_seconds_delta=-ded_r,
-        voice_seconds_delta=-ded_v,
-        reference_id=f"REVOKE:{grant.id}",
-        note=(req.reason or "Admin revoked grant").strip()[:200],
+    from app.models.enums import LedgerDirection, LedgerSource
+    from app.models.schema import MinuteBalance, MinuteLedgerEvent, WalletGrant
+    from app.services.billing import (
+        _sync_vip_tier_after_expiry,
+        _user_wallet_lock,
+        _wallet_kind_for,
+        append_wallet_transaction,
+        get_recap_available_seconds,
+        seconds_to_credits,
+        sync_user_recap_balance,
     )
-    db.add(AuditLog(
-        admin_id=admin.id,
-        action="grant.revoke",
-        target_type="wallet_grant",
-        target_id=str(grant.id),
-        details_json=json.dumps({
-            "user_id": user.id,
-            "source_type": grant.source_type,
-            "revoked_voice_minutes": round(ded_v / 60.0, 2),
-            "revoked_recap_credits": round(ded_r / 60.0, 2),
-            "reason": (req.reason or "").strip()[:200],
-        }),
-    ))
-    await db.commit()
+    from app.services.ledger import get_minute_balance, record_recap_credit_event
+
+    grant_peek = await db.get(WalletGrant, int(grant_id))
+    if grant_peek is None:
+        raise HTTPException(status_code=404, detail="Wallet grant not found")
+    target_user_id = int(grant_peek.user_id)
+
+    async with _user_wallet_lock(target_user_id):
+        grant = (
+            await db.execute(
+                select(WalletGrant)
+                .where(WalletGrant.id == int(grant_id))
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if grant is None:
+            raise HTTPException(status_code=404, detail="Wallet grant not found")
+        if grant.status != "ACTIVE":
+            raise HTTPException(status_code=400, detail=f"Grant is already {grant.status}")
+
+        user = (
+            await db.execute(
+                select(User)
+                .where(User.id == grant.user_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if user is None:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        bal = (
+            await db.execute(
+                select(MinuteBalance)
+                .where(MinuteBalance.user_id == user.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if bal is None:
+            bal = await get_minute_balance(db, user.id)
+
+        now_utc = utc_now()
+        rem_v = max(0, int(grant.remaining_voice_seconds or 0))
+        res_v = max(0, int(grant.reserved_voice_seconds or 0))
+        rem_r = max(0, int(grant.remaining_recap_seconds or 0))
+        res_r = max(0, int(grant.reserved_recap_seconds or 0))
+
+        unres_v = max(0, rem_v - res_v)
+        unres_r = max(0, rem_r - res_r)
+
+        ded_v = 0
+        if unres_v > 0 and bal is not None:
+            free_purch = max(
+                0,
+                int(bal.purchased_seconds or 0) - int(bal.reserved_purchased_seconds or 0),
+            )
+            ded_v = min(unres_v, free_purch)
+            if ded_v > 0:
+                bal.purchased_seconds = max(0, int(bal.purchased_seconds or 0) - ded_v)
+                bal.updated_at = now_utc
+            grant.remaining_voice_seconds = max(res_v, rem_v - unres_v)
+
+        ded_r = 0
+        if unres_r > 0:
+            avail_r = get_recap_available_seconds(user)
+            ded_r = min(unres_r, avail_r)
+            if ded_r > 0:
+                sync_user_recap_balance(user, max(0, avail_r - ded_r))
+            grant.remaining_recap_seconds = max(res_r, rem_r - unres_r)
+
+        grant.status = "REVOKED"
+        grant.expired_at = now_utc
+        grant.updated_at = now_utc
+
+        grant_label = grant.package_code or grant.source_type
+        if ded_v > 0:
+            db.add(
+                MinuteLedgerEvent(
+                    user_id=user.id,
+                    source=LedgerSource.PURCHASE.value,
+                    direction=LedgerDirection.DEBIT.value,
+                    seconds=ded_v,
+                    reference_id=f"REVOKE:{grant.id}",
+                    note=f"Revoked grant #{grant.id} ({grant_label})",
+                )
+            )
+        if ded_r > 0:
+            await record_recap_credit_event(
+                db,
+                user_id=user.id,
+                direction=LedgerDirection.DEBIT.value,
+                credits=max(0.01, seconds_to_credits(ded_r)),
+                seconds=ded_r,
+                reference_id=f"REVOKE:{grant.id}",
+                note=f"Revoked grant #{grant.id} ({grant_label})",
+            )
+
+        await _sync_vip_tier_after_expiry(db, user, bal)
+        await append_wallet_transaction(
+            db,
+            user=user,
+            balance=bal,
+            tx_type="ADMIN_ADJUST",
+            wallet_kind=_wallet_kind_for(ded_r, ded_v),
+            recap_seconds_delta=-ded_r,
+            voice_seconds_delta=-ded_v,
+            reference_id=f"REVOKE:{grant.id}",
+            note=(req.reason or "Admin revoked grant").strip()[:200],
+        )
+        db.add(AuditLog(
+            admin_id=admin.id,
+            action="grant.revoke",
+            target_type="wallet_grant",
+            target_id=str(grant.id),
+            details_json=json.dumps({
+                "user_id": user.id,
+                "source_type": grant.source_type,
+                "revoked_voice_minutes": round(ded_v / 60.0, 2),
+                "revoked_recap_credits": round(ded_r / 60.0, 2),
+                "reason": (req.reason or "").strip()[:200],
+            }),
+        ))
+        await db.commit()
     return {
         "success": True,
         "grant_id": grant.id,
