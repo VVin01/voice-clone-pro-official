@@ -53,8 +53,8 @@ def gemini_voice_display_name(voice: Optional[str]) -> Optional[str]:
     return GEMINI_VOICE_DISPLAY_MY.get(name)
 
 
-def persona_display_name(persona_slug: Optional[str]) -> str:
-    """Short Burmese display name for a curated persona slug."""
+def persona_display_name(persona_slug: Optional[str], *, lang: str = "my") -> str:
+    """Bare display name for a curated persona slug (my or en)."""
     slug = str(persona_slug or "").strip()
     if not slug:
         return ""
@@ -65,12 +65,27 @@ def persona_display_name(persona_slug: Optional[str]) -> str:
     except Exception:
         info = None
     if info:
-        name = str(info.get("name_my") or info.get("name_en") or "").strip()
+        is_en = str(lang or "my").strip().lower().startswith("en")
+        primary_key = "name_en" if is_en else "name_my"
+        fallback_key = "name_my" if is_en else "name_en"
+        name = str(info.get(primary_key) or info.get(fallback_key) or "").strip()
         if name:
             return _GLOSS_RE.sub("", name).strip()
     return slug.capitalize()
 
 
+GEMINI_VOICE_DISPLAY_EN = {
+    "Charon": "Ko Thiha",
+    "Algenib": "Ko Arkar",
+    "Orus": "Ko Min Khant",
+    "Iapetus": "Ko Lin Khant",
+    "Puck": "Ko Thawdar",
+    "Kore": "Ma Sandar",
+    "Leda": "Ma Hninsi",
+    "Sulafat": "Ma May Thu",
+    "Gacrux": "Ma Thiri",
+    "Achernar": "Ma Thun Yee",
+}
 _EDGE_BASE_DISPLAY_MY = {
     "my-MM-ThihaNeural": "ကိုသီဟ",
     "my-MM-NilarNeural": "မနီလာ",
@@ -80,6 +95,16 @@ _EDGE_BASE_DISPLAY_MY = {
     "en-US-AvaMultilingualNeural": "မအေဗာ",
     "en-US-EmmaMultilingualNeural": "မအမ်မာ",
     "fr-FR-VivienneMultilingualNeural": "မဗီဗီယန်",
+}
+_EDGE_BASE_DISPLAY_EN = {
+    "my-MM-ThihaNeural": "Thiha",
+    "my-MM-NilarNeural": "Nilar",
+    "en-US-AndrewMultilingualNeural": "Andrew",
+    "en-US-BrianMultilingualNeural": "Brian",
+    "fr-FR-RemyMultilingualNeural": "Remy",
+    "en-US-AvaMultilingualNeural": "Ava",
+    "en-US-EmmaMultilingualNeural": "Emma",
+    "fr-FR-VivienneMultilingualNeural": "Vivienne",
 }
 _EDGE_SHORT_KEY_TO_NEURAL = {
     "thiha": "my-MM-ThihaNeural",
@@ -92,25 +117,29 @@ _EDGE_SHORT_KEY_TO_NEURAL = {
     "vivienne": "fr-FR-VivienneMultilingualNeural",
 }
 _EDGE_BASE_DISPLAY_MY_LOWER = {k.lower(): v for k, v in _EDGE_BASE_DISPLAY_MY.items()}
+_EDGE_BASE_DISPLAY_EN_LOWER = {k.lower(): v for k, v in _EDGE_BASE_DISPLAY_EN.items()}
 _LEGACY_FEMALE_EDGE_SLUGS = frozenset(
     {"mahnin", "nilar", "mamay", "manadi", "mayoon", "machaw", "mathiri"}
 )
 
 
-def _lookup_edge_display_name(raw_voice: Optional[str]) -> Optional[str]:
+def _lookup_edge_display_name(raw_voice: Optional[str], *, lang: str = "my") -> Optional[str]:
     """Resolve an Edge short key ('andrew') or neural id ('en-US-AndrewMultilingualNeural')
-    to its Burmese display name, or None when unrecognized."""
+    to its display name in the requested language, or None when unrecognized."""
     raw = str(raw_voice or "").strip()
     if not raw:
         return None
-    if raw in _EDGE_BASE_DISPLAY_MY:
-        return _EDGE_BASE_DISPLAY_MY[raw]
+    is_en = str(lang or "my").strip().lower().startswith("en")
+    table = _EDGE_BASE_DISPLAY_EN if is_en else _EDGE_BASE_DISPLAY_MY
+    table_lower = _EDGE_BASE_DISPLAY_EN_LOWER if is_en else _EDGE_BASE_DISPLAY_MY_LOWER
+    if raw in table:
+        return table[raw]
     low = raw.lower()
-    if low in _EDGE_BASE_DISPLAY_MY_LOWER:
-        return _EDGE_BASE_DISPLAY_MY_LOWER[low]
+    if low in table_lower:
+        return table_lower[low]
     neural = _EDGE_SHORT_KEY_TO_NEURAL.get(low)
     if neural:
-        return _EDGE_BASE_DISPLAY_MY[neural]
+        return table[neural]
     return None
 
 
@@ -213,24 +242,36 @@ def recap_voice_display_name(
 _TTS_ENGINE_DISPLAY = {"gemini": "Gemini", "gemini_tts": "Gemini", "edge": "Edge", "edge_tts": "Edge"}
 
 
-def tts_voice_display_name(engine: Optional[str], preset_voice: Optional[str]) -> str:
+def tts_voice_display_name(
+    engine: Optional[str],
+    preset_voice: Optional[str],
+    *,
+    lang: str = "my",
+) -> str:
     """User-facing voice name for a standalone TTS job row.
 
-    Gemini rows resolve through the same Gemini display table the
-    recap path uses; Edge rows map the persisted neural name to its
-    Burmese base name. Unknown values degrade to the raw value so a
-    display never blanks.
+    Gemini rows resolve through the Gemini display table (Burmese or English);
+    Edge rows map the persisted neural name or short key to its display name.
+    Unknown values degrade to the raw value so a display never blanks.
     """
     engine_norm = str(engine or "").strip().lower()
     raw = str(preset_voice or "").strip()
+    is_en = str(lang or "my").strip().lower().startswith("en")
     if engine_norm in ("gemini", "gemini_tts"):
-        display = gemini_voice_display_name(raw)
+        clean_name = raw.removeprefix("gemini:")
+        display = (GEMINI_VOICE_DISPLAY_EN if is_en else GEMINI_VOICE_DISPLAY_MY).get(clean_name)
         if display:
             return display
-        return raw.removeprefix("gemini:") or raw
+        return clean_name or raw
     if engine_norm in ("edge", "edge_tts"):
-        return _lookup_edge_display_name(raw) or (raw or "ကိုသီဟ")
+        default_name = "Thiha" if is_en else "ကိုသီဟ"
+        return _lookup_edge_display_name(raw, lang=lang) or (raw or default_name)
     return raw
+
+
+def tts_voice_display_name_en(engine: Optional[str], preset_voice: Optional[str]) -> str:
+    """English TTS voice display name (matches TTS tab English labels)."""
+    return tts_voice_display_name(engine, preset_voice, lang="en")
 
 
 def tts_engine_display_name(engine: Optional[str]) -> str:

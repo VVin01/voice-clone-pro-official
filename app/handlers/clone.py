@@ -12,7 +12,14 @@ from app.db.session import AsyncSessionLocal
 from app.models.enums import AccountCategory, JobStatus
 from app.models.schema import Job, VoiceModel
 from app.services.audio import CURATED_TTS_VOICES, SPEED_RATES
-from app.services.download_names import branded_download_filename
+import html as _html
+from app.services.download_names import (
+    branded_download_filename,
+    resolve_job_custom_voice_name,
+    short_job_code,
+    tts_filename_label,
+    voice_filename_label,
+)
 from app.services.gate import build_gate_reminder_text, is_gate_configured, verify_user_membership
 from app.services.i18n import t
 from app.services.ledger import get_minute_balance, get_or_create_user
@@ -278,18 +285,61 @@ async def handle_send_audio_callback(callback: CallbackQuery):
                 ])
                 await callback.bot.send_message(
                     chat_id=target_chat_id,
-                    text=t("clone_audio_too_large_text", lang, job_id=job_id),
+                    text=t("clone_audio_too_large_text", lang, job_id=short_job_code(job_id)),
                     reply_markup=kb,
                     parse_mode="HTML",
                 )
             elif res_path and res_path.is_file():
+                from app.models.enums import JobType as _JobType
+                from app.services.voice_display import (
+                    persona_display_name,
+                    tts_engine_display_name,
+                    tts_voice_display_name,
+                )
+
+                _ext = res_path.suffix.lstrip(".") or "wav"
+                if getattr(job, "job_type", None) == _JobType.TTS.value:
+                    _fell_back = bool(getattr(job, "tts_fallback_used", False))
+                    _eff_eng = "edge" if _fell_back else getattr(job, "engine", None)
+                    _eff_voice = (
+                        (getattr(job, "edge_voice", None) or "my-MM-ThihaNeural")
+                        if _fell_back
+                        else getattr(job, "preset_voice", None)
+                    )
+                    _dl_name = branded_download_filename(
+                        "TTS",
+                        _ext,
+                        title=tts_filename_label(_eff_eng, _eff_voice),
+                        job_id=job_id,
+                    )
+                    _cap = t(
+                        "tts_delivery_caption",
+                        lang,
+                        engine=_html.escape(tts_engine_display_name(_eff_eng)),
+                        voice=_html.escape(tts_voice_display_name(_eff_eng, _eff_voice, lang=lang)),
+                    )
+                else:
+                    _custom_name = await resolve_job_custom_voice_name(session, job)
+                    _pv = getattr(job, "preset_voice", None)
+                    _dl_name = branded_download_filename(
+                        "Voice",
+                        _ext,
+                        title=voice_filename_label(_pv, custom_voice_name=_custom_name),
+                        job_id=job_id,
+                    )
+                    _cap_voice = (
+                        persona_display_name(_pv, lang=lang)
+                        if _pv
+                        else (_custom_name or ("ကိုယ်ပိုင်အသံ" if lang == "my" else "Custom Voice"))
+                    )
+                    _cap = t("clone_caption_voice", lang, voice_name=_html.escape(_cap_voice))
                 await send_cached_telegram_media(
                     callback.bot,
                     media_kind="audio",
                     chat_id=target_chat_id,
                     file_path=res_path,
-                    filename=branded_download_filename("Voice", res_path.suffix.lstrip(".") or "wav", title=getattr(job, "preset_voice", None), job_id=job_id),
-                    caption=t("clone_caption_voice", lang, job_id=job_id),
+                    filename=_dl_name,
+                    caption=_cap,
                     parse_mode="HTML",
                 )
             else:
@@ -312,7 +362,7 @@ async def handle_send_audio_callback(callback: CallbackQuery):
                 ])
                 await callback.bot.send_message(
                     chat_id=target_chat_id,
-                    text=t("clone_audio_file_missing_text", lang, job_id=job_id),
+                    text=t("clone_audio_file_missing_text", lang, job_id=short_job_code(job_id)),
                     reply_markup=kb,
                     parse_mode="HTML",
                 )
@@ -345,7 +395,7 @@ async def _send_recap_extra_missing(callback: CallbackQuery, lang: str, job_id: 
     ])
     await callback.bot.send_message(
         chat_id=callback.from_user.id,
-        text=t("clone_recap_file_missing_text", lang, job_id=job_id),
+        text=t("clone_recap_file_missing_text", lang, job_id=short_job_code(job_id)),
         reply_markup=kb,
         parse_mode="HTML",
     )
@@ -444,7 +494,7 @@ async def _deliver_recap_extra(callback: CallbackQuery, file_type: str) -> None:
                             "Subtitles", "srt", title=recap_title, job_id=job_id
                         ),
                     ),
-                    caption=t("clone_caption_subtitles", lang),
+                    caption=t("clone_caption_subtitles", lang, title=_html.escape(recap_title or ("စာတန်းထိုး" if lang == "my" else "Subtitles"))),
                     parse_mode="HTML",
                 )
             elif file_type == "audio":
@@ -465,7 +515,7 @@ async def _deliver_recap_extra(callback: CallbackQuery, file_type: str) -> None:
                     ])
                     await callback.bot.send_message(
                         chat_id=target_chat_id,
-                        text=t("clone_recap_large_app_text", lang, job_id=job_id),
+                        text=t("clone_recap_large_app_text", lang, job_id=short_job_code(job_id)),
                         reply_markup=kb,
                         parse_mode="HTML",
                     )
@@ -479,7 +529,7 @@ async def _deliver_recap_extra(callback: CallbackQuery, file_type: str) -> None:
                         "RecapAudio", file_path.suffix.lstrip(".") or "mp3",
                         title=recap_title, job_id=job_id,
                     ),
-                    caption=t("clone_caption_recap_audio", lang),
+                    caption=t("clone_caption_recap_audio", lang, title=_html.escape(recap_title or ("Recap အသံ" if lang == "my" else "Recap Audio"))),
                     parse_mode="HTML",
                 )
             else:  # script
@@ -488,11 +538,11 @@ async def _deliver_recap_extra(callback: CallbackQuery, file_type: str) -> None:
                     document=FSInputFile(
                         str(file_path),
                         filename=branded_download_filename(
-                            "RecapScript", file_path.suffix.lstrip(".") or "txt",
+                            "Script", file_path.suffix.lstrip(".") or "txt",
                             title=recap_title, job_id=job_id,
                         ),
                     ),
-                    caption=t("clone_caption_recap_script", lang),
+                    caption=t("clone_caption_recap_script", lang, title=_html.escape(recap_title or ("ဇာတ်ညွှန်း" if lang == "my" else "Script"))),
                     parse_mode="HTML",
                 )
     except Exception as e:
@@ -620,7 +670,7 @@ async def handle_send_recap_callback(callback: CallbackQuery):
                         chat_id=target_chat_id,
                         file_path=video_path,
                         filename=branded_download_filename("Recap", "mp4", title=recap_title, job_id=job_id),
-                        caption=t("clone_caption_recap", lang, job_id=job_id),
+                        caption=t("clone_caption_recap", lang, title=_html.escape(recap_title or "Recap")),
                         parse_mode="HTML",
                     )
                 elif has_parts:
@@ -646,7 +696,7 @@ async def handle_send_recap_callback(callback: CallbackQuery):
                     ])
                     await callback.bot.send_message(
                         chat_id=target_chat_id,
-                        text=t("clone_recap_large_app_text", lang, job_id=job_id),
+                        text=t("clone_recap_large_app_text", lang, job_id=short_job_code(job_id)),
                         reply_markup=kb,
                         parse_mode="HTML",
                     )
@@ -667,7 +717,7 @@ async def handle_send_recap_callback(callback: CallbackQuery):
                 ])
                 await callback.bot.send_message(
                     chat_id=target_chat_id,
-                    text=t("clone_recap_file_missing_text", lang, job_id=job_id),
+                    text=t("clone_recap_file_missing_text", lang, job_id=short_job_code(job_id)),
                     reply_markup=kb,
                     parse_mode="HTML",
                 )

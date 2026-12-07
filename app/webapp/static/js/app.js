@@ -2928,6 +2928,20 @@ async function fetchAuthBlobUrl(url) {
     } catch (e) { return null; }
 }
 
+function _parseContentDispositionFilename(res) {
+    try {
+        const cd = res && res.headers && res.headers.get ? res.headers.get("content-disposition") : "";
+        if (!cd) return "";
+        const star = cd.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+        if (star && star[1]) return decodeURIComponent(star[1].trim().replace(/^["']|["']$/g, ""));
+        const plain = cd.match(/filename\s*=\s*"([^"]+)"/i) || cd.match(/filename\s*=\s*([^;\r\n]+)/i);
+        if (plain && plain[1]) return plain[1].trim().replace(/^["']|["']$/g, "");
+    } catch (e) {}
+    return "";
+}
+
+let _lastDownloadServerFilename = "";
+
 async function fetchAuthBlobUrlWithProgress(url, onProgress) {
     if (!url) return null;
     if (!url.startsWith("/api/")) return url;
@@ -2935,6 +2949,7 @@ async function fetchAuthBlobUrlWithProgress(url, onProgress) {
         const res = await fetch(url, { headers: getAuthHeaders(false) });
         if (isAuthFailure(res)) return null;
         if (!res.ok) return null;
+        _lastDownloadServerFilename = _parseContentDispositionFilename(res);
         const blob = await _streamedResponseBlob(res, onProgress);
         return URL.createObjectURL(blob);
     } catch (e) { return null; }
@@ -3012,30 +3027,62 @@ function clearAuthMediaSource(el) {
     try { el.load(); } catch (e) {}
 }
 
-// Premium branded download names (2026-11-03): mirrors the server-side
+// Premium branded download names (2026-12-07): mirrors the server-side
 // scheme in app/services/download_names.py —
-// VoiceClonePro_<Kind>_<Label>.<ext>, where Label is the sanitized
-// content title when the item carries one, else the job tag (last 6
-// alphanumeric chars of the job id). Used as the save-as fallback name;
-// the server's Content-Disposition carries the same branded name.
+// Voice Clone Pro - <Label> - <CODE>.<ext> (spaces + " - ", no underscores).
+// Used as the save-as fallback name; the server's Content-Disposition carries
+// the same branded name.
+function shortJobCode(jobId) {
+    const raw = String(jobId || "").trim();
+    if (!raw) return "";
+    const m = raw.match(/^rc_\d+_([A-Za-z0-9]+)$/i);
+    if (m) return m[1].toUpperCase();
+    const alnum = raw.replace(/[^A-Za-z0-9]/g, "");
+    return alnum ? alnum.slice(0, 5).toUpperCase() : "";
+}
+
 function brandedDlName(kind, ext, label, jobId, part) {
+    const brand = "Voice Clone Pro";
+    const kindClean = String(kind || "").replace(/[^A-Za-z0-9]/g, "") || "File";
+    const kindLow = kindClean.toLowerCase();
+    const extClean = String(ext || "").toLowerCase().replace(/^\./, "").replace(/[^a-z0-9]/g, "") || "bin";
     let clean = String(label || "").normalize("NFC").trim();
     if (/^https?:\/\//i.test(clean)) clean = "";
     clean = clean
-        .replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, " ")
-        .replace(/\s+/g, "_")
-        .replace(/_+/g, "_")
-        .replace(/^_+|_+$/g, "");
-    if (!clean) {
-        const tag = String(jobId || "").replace(/[^A-Za-z0-9]/g, "");
-        clean = tag ? tag.slice(-6) : "File";
+        .replace(/_/g, " ")
+        .replace(/[^\p{L}\p{M}\p{N}\s-]/gu, "")
+        .replace(/\s+/g, " ")
+        .replace(/^[- ]+|[- ]+$/g, "");
+    const rawId = String(jobId || "").trim();
+    const rcM = rawId ? rawId.match(/^rc_\d+_([A-Za-z0-9]+)$/i) : null;
+    const alnumId = rawId ? rawId.replace(/[^A-Za-z0-9]/g, "") : "";
+    const code = rcM ? rcM[1].toUpperCase() : (alnumId ? alnumId.slice(0, 5).toUpperCase() : "");
+    const codeSeg = code ? ` - ${code}` : "";
+    const partSuffix = part ? ` - Part ${String(part).padStart(2, "0")}` : "";
+    const auxMap = { script: "Script", recapscript: "Script", subtitles: "Subtitles", recapaudio: "Audio" };
+    if (kindLow === "recap" || Object.prototype.hasOwnProperty.call(auxMap, kindLow)) {
+        const auxSeg = auxMap[kindLow] ? ` - ${auxMap[kindLow]}` : "";
+        const prefix = `${brand} - Recap`;
+        const suffix = `${auxSeg}${codeSeg}${partSuffix}.${extClean}`;
+        if (clean) {
+            const budget = Math.max(0, 90 - prefix.length - 3 - suffix.length);
+            if (budget > 0) {
+                let cut = clean.length > budget
+                    ? (clean.slice(0, budget).replace(/[- ]+$/g, "") || clean.slice(0, budget).trim())
+                    : clean;
+                if (cut) return `${prefix} - ${cut}${suffix}`;
+            }
+        }
+        return `${prefix}${suffix}`;
     }
-    const partSuffix = part ? `_Part${String(part).padStart(2, "0")}` : "";
-    const fixedLen = "VoiceClonePro_".length + kind.length + 1 + partSuffix.length + 1 + ext.length;
-    if (clean.length + fixedLen > 90) {
-        clean = clean.slice(0, Math.max(0, 90 - fixedLen)).replace(/_+$/g, "") || clean.slice(0, Math.max(0, 90 - fixedLen));
-    }
-    return `VoiceClonePro_${kind}_${clean}${partSuffix}.${ext}`;
+    const effLabel = clean || kindClean || "File";
+    const prefix = `${brand} - `;
+    const suffix = `${codeSeg}${partSuffix}.${extClean}`;
+    const budget = Math.max(0, 90 - prefix.length - suffix.length);
+    const cut = (budget > 0 && effLabel.length > budget)
+        ? (effLabel.slice(0, budget).replace(/[- ]+$/g, "") || effLabel.slice(0, budget).trim())
+        : effLabel;
+    return `${prefix}${cut}${suffix}`;
 }
 
 // Over-50MB delivery rule (2026-11-03): when the server reports the
@@ -3113,11 +3160,13 @@ async function downloadAuthFile(url, filename, el) {
                 return;
             }
         }
+        _lastDownloadServerFilename = "";
         const objUrl = await fetchAuthBlobUrlWithProgress(url, onProgress);
         if (!objUrl) throw new Error("Download failed");
         const a = document.createElement("a");
         a.href = objUrl;
-        if (filename) a.download = filename;
+        const resolvedName = _lastDownloadServerFilename || filename;
+        if (resolvedName) a.download = resolvedName;
         document.body.appendChild(a);
         a.click();
         a.remove();

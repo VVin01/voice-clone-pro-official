@@ -206,7 +206,7 @@ def test_failure_dm_text_full_shape_with_refund():
         credits_refunded=2,
     )
     assert "Cool Movie" in text
-    assert "rc_k_x" in text
+    assert "RCKX" in text
     assert "လင့်ခ် ဖွင့်လို့ မရပါ" in text
     assert t("recap_failure_refund_note", "my", credits=2) in text
     # Not an upload job: no upload hint.

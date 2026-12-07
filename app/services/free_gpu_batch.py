@@ -53,7 +53,12 @@ from app.services import free_gpu_overflow as _free_gpu
 from app.services import gpu_runpod as _gpu_mod
 from app.services import voice_choice as _vc
 from app.services.audio import concat_wav_files, get_output_filename, get_wav_duration_seconds
-from app.services.download_names import branded_download_filename
+from app.services.download_names import (
+    branded_download_filename,
+    resolve_job_custom_voice_name,
+    short_job_code,
+    voice_filename_label,
+)
 from app.services.dynamic_settings import (
     refresh_dynamic_settings_if_changed,
     set_dynamic_setting,
@@ -536,17 +541,21 @@ async def _finalize_completed_free_gpu_job(
                             )
                             await bot.send_message(
                                 chat_id=target_chat_id,
-                                text=t("clone_audio_too_large_text", staged.lang, job_id=job.id) + trim_note,
+                                text=t("clone_audio_too_large_text", staged.lang, job_id=short_job_code(job.id)) + trim_note,
                                 reply_markup=kb,
                                 parse_mode="HTML",
                             )
                         else:
+                            _custom_voice_label = await resolve_job_custom_voice_name(session, job)
                             audio_file = FSInputFile(
                                 str(audio_src),
                                 filename=branded_download_filename(
                                     "Voice",
                                     Path(audio_src).suffix.lstrip(".") or "wav",
-                                    title=staged.display_name,
+                                    title=voice_filename_label(
+                                        staged.preset_voice,
+                                        custom_voice_name=_custom_voice_label,
+                                    ),
                                     job_id=job.id,
                                 ),
                             )
@@ -695,7 +704,7 @@ async def _stage_one_job_on_cpu(
 
             p_info = get_curated_voice(preset_voice)
             if p_info:
-                display_name = f"VoxCPM ({p_info.get('name_my' if lang == 'my' else 'name_en')})"
+                display_name = str(p_info.get("name_my" if lang == "my" else "name_en") or p_info["id"])
         except Exception:
             pass
 

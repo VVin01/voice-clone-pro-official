@@ -29,7 +29,12 @@ from app.services.audio import (
     is_wav_edge_clipped,
     normalize_audio_to_wav,
 )
-from app.services.download_names import branded_download_filename
+from app.services.download_names import (
+    branded_download_filename,
+    resolve_job_custom_voice_name,
+    short_job_code,
+    voice_filename_label,
+)
 from app.services.i18n import t
 from app.services.billing import (
     record_cost_telemetry,
@@ -159,7 +164,7 @@ def build_voice_completion_message(
         lang,
         model_name=html.escape(str(model_name or "")),
         duration=_format_voice_delivery_duration(duration_seconds),
-        job_id=job_id,
+        job_id=short_job_code(job_id),
         retention_hours=_format_voice_retention_hours(retention_hours, lang),
     )
     if used_fallback:
@@ -185,7 +190,7 @@ def build_voice_direct_caption(
         lang,
         model_name=html.escape(str(model_name or "")),
         duration=_format_voice_delivery_duration(duration_seconds),
-        job_id=job_id,
+        job_id=short_job_code(job_id),
         retention_hours=_format_voice_retention_hours(retention_hours, lang),
     )
     if used_fallback:
@@ -227,7 +232,7 @@ def build_voice_failure_message(
     return t(
         key,
         lang,
-        job_id=job_id,
+        job_id=short_job_code(job_id),
         reason=html.escape(str(reason or "").strip()),
     )
 
@@ -2104,10 +2109,7 @@ async def process_single_job(
                 from app.services.curated_voices import get_curated_voice
                 p_info = p_info_meta or get_curated_voice(job.preset_voice)
                 if p_info:
-                    if is_nara:
-                        display_name = str(p_info.get("name_my" if lang == "my" else "name_en") or p_info["id"])
-                    else:
-                        display_name = f"VoxCPM ({p_info.get('name_my' if lang == 'my' else 'name_en')})"
+                    display_name = str(p_info.get("name_my" if lang == "my" else "name_en") or p_info["id"])
             except Exception:
                 pass
 
@@ -3447,19 +3449,23 @@ async def process_single_job(
                         ])
                         await bot.send_message(
                             chat_id=target_chat_id,
-                            text=t("clone_audio_too_large_text", lang, job_id=job.id) + fallback_note + trim_note,
+                            text=t("clone_audio_too_large_text", lang, job_id=short_job_code(job.id)) + fallback_note + trim_note,
                             reply_markup=kb,
                             parse_mode="HTML",
                         )
                     else:
                         # Branded delivery name only — the file on disk
-                        # keeps out_filename (2026-11-03 naming scheme).
+                        # keeps out_filename (2026-12-07 naming scheme).
+                        _custom_voice_label = await resolve_job_custom_voice_name(session, job)
                         audio_file = FSInputFile(
                             str(audio_source_path),
                             filename=branded_download_filename(
                                 "Voice",
                                 Path(audio_source_path).suffix.lstrip(".") or "wav",
-                                title=caption_model_name,
+                                title=voice_filename_label(
+                                    getattr(job, "preset_voice", None),
+                                    custom_voice_name=_custom_voice_label,
+                                ),
                                 job_id=job.id,
                             ),
                         )

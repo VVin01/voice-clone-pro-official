@@ -163,8 +163,8 @@ def test_bb1_gemini_branch_twin(tmp_path, monkeypatch):
 
 def test_bb5_branded_filename_shape():
     name = branded_download_filename("TTS", "wav", job_id="d07508e7f9d442cf")
-    assert name == "VoiceClonePro_TTS_d442cf.wav"
-    assert "branded_download_filename(\"TTS\", \"wav\", job_id=job.id)" in TTS_SRC
+    assert name == "Voice Clone Pro - TTS - D0750.wav"
+    assert 'branded_download_filename(\n            "TTS",\n            "wav",' in TTS_SRC
     assert "branded_download_filename(\"TTS\", job.id)" not in TTS_SRC
 
 
@@ -203,7 +203,8 @@ async def test_bb5_delivery_sends_a_branded_wav_name(tmp_path, monkeypatch):
     await tts_service._deliver_tts_to_chat(job, out)
 
     name = sent["audio"].filename
-    assert name.startswith("VoiceClonePro_TTS_")
+    assert name.startswith("Voice Clone Pro - ")
+    assert "D0750" in name
     assert name.endswith(".wav")
     assert sent["audio"].path == str(out)
     assert sent["chat_id"] == 4242

@@ -101,7 +101,8 @@ def test_curated_catalog_16_free_first_opacity_and_zero_user_visible_nara_brandi
         assert len(voices_my) == expected_len
         assert len(voices_en) == expected_len
         for row in voices_my + voices_en:
-            assert set(row.keys()) >= {"id", "gender", "name", "description", "badge", "avatar", "sample_audio_url", "tier_required"}
+            assert set(row.keys()) >= {"id", "gender", "name", "description", "avatar", "sample_audio_url", "tier_required"}
+            assert "badge" not in row
             assert "engine" not in row
             assert "provider" not in row
             assert "nara_voice" not in row

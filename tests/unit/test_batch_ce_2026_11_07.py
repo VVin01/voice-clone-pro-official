@@ -386,8 +386,8 @@ async def test_ce_fallback_caption_names_edge_and_carries_the_note(
     caption = _FakeBot.sent[0]["caption"]
     # The engine line names the used engine + twin voice, never Gemini
     # (the note line itself mentions Gemini — it explains the switch).
-    assert "Edge · မနီလာ" in caption
-    assert "Gemini ·" not in caption
+    assert "Voice Clone Pro · Edge မနီလာ" in caption
+    assert "Voice Clone Pro · Gemini" not in caption
     assert t("tts_fallback_note", "my") in caption
 
 

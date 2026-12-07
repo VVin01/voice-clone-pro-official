@@ -369,15 +369,15 @@ def _sent_file_path(call_kwargs):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "kind,send_method,caption_key,brand",
+    "kind,send_method,caption_key,brand,fallback_title",
     [
-        ("srt", "send_document", "clone_caption_subtitles", "Subtitles"),
-        ("audio", "send_audio", "clone_caption_recap_audio", "RecapAudio"),
-        ("script", "send_document", "clone_caption_recap_script", "RecapScript"),
+        ("srt", "send_document", "clone_caption_subtitles", "Subtitles", "စာတန်းထိုး"),
+        ("audio", "send_audio", "clone_caption_recap_audio", "Audio", "Recap အသံ"),
+        ("script", "send_document", "clone_caption_recap_script", "Script", "ဇာတ်ညွှန်း"),
     ],
 )
 async def test_ap_extra_handler_sends_exactly_its_file(
-    db_session, tmp_path, monkeypatch, kind, send_method, caption_key, brand
+    db_session, tmp_path, monkeypatch, kind, send_method, caption_key, brand, fallback_title
 ):
     monkeypatch.setattr(settings, "storage_root", tmp_path)
     job_id = await _seed_recap_job(db_session)
@@ -398,11 +398,11 @@ async def test_ap_extra_handler_sends_exactly_its_file(
     send.assert_awaited_once()
     kwargs = send.call_args.kwargs
     assert _sent_file_path(kwargs) == str(paths[kind])
-    assert kwargs["caption"] == t(caption_key, "my")
+    assert kwargs["caption"] == t(caption_key, "my", title=fallback_title)
     sent_name = getattr(
         kwargs.get("document") or kwargs.get("audio"), "filename", ""
     )
-    assert sent_name.startswith(f"VoiceClonePro_{brand}_")
+    assert sent_name.startswith("Voice Clone Pro - Recap - ") and f" - {brand} - " in sent_name
     # Nothing else was delivered: no other file sends, no messages.
     for other in ("send_document", "send_audio", "send_video"):
         if other != send_method:
@@ -455,7 +455,9 @@ async def test_ap_extra_handler_missing_file_answers_honestly(
     cb.bot.send_audio.assert_not_called()
     cb.bot.send_message.assert_awaited_once()
     kwargs = cb.bot.send_message.call_args.kwargs
-    assert kwargs["text"] == t("clone_recap_file_missing_text", "my", job_id=job_id)
+    from app.services.download_names import short_job_code
+
+    assert kwargs["text"] == t("clone_recap_file_missing_text", "my", job_id=short_job_code(job_id))
     kb = kwargs["reply_markup"]
     urls = [
         btn.web_app.url

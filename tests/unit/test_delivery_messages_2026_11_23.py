@@ -19,7 +19,7 @@ def test_recap_completion_message_and_one_per_row_keyboard_my_and_en():
     assert "🎬 Inception" in msg_my
     assert "🎙️ အသံ: ကိုမင်း" in msg_my
     assert "⏱ 03:05 · MP4 (မြန်မာ အသံ + စာတန်းထိုး)" in msg_my
-    assert "🆔 Task: <code>#rc_12345</code>" in msg_my
+    assert "🆔 ကုဒ်: <code>RC123</code>" in msg_my
     assert "ဖိုင်များကို ၂၄ နာရီ သိမ်းထားပေးပါတယ် — အချိန်မီ Download ရယူထားပါ။" in msg_my
     assert "━━━━" not in msg_my
 
@@ -35,7 +35,7 @@ def test_recap_completion_message_and_one_per_row_keyboard_my_and_en():
     assert "🎬 Inception" in msg_en
     assert "🎙️ Voice: Ko Min" in msg_en
     assert "⏱ 03:05 · MP4 (Myanmar narration + subtitles)" in msg_en
-    assert "🆔 Task: <code>#rc_12345</code>" in msg_en
+    assert "🆔 Code: <code>RC123</code>" in msg_en
     assert "Files are kept for 24 hours — please download in time." in msg_en
 
     # Full 5-file keyboard: strictly 1 button per full-width row in exact order
@@ -94,7 +94,7 @@ def test_voice_clone_completion_and_failure_builders():
     assert "🎉 <b>အသံ ဖန်တီးပြီးပါပြီ!</b>" in msg_my
     assert "🎙️ အသံ: ကိုမင်း" in msg_my
     assert "⏱ 00:42" in msg_my
-    assert "🆔 Task: <code>#vc_999</code>" in msg_my
+    assert "🆔 ကုဒ်: <code>VC999</code>" in msg_my
     assert "ဖိုင်များကို ၂၄ နာရီ သိမ်းထားပေးပါတယ်" in msg_my
     assert "━━━━" not in msg_my
 
@@ -108,7 +108,7 @@ def test_voice_clone_completion_and_failure_builders():
     assert "🎉 <b>Your audio is ready!</b>" in cap_en
     assert "🎙️ Voice: Ko Min" in cap_en
     assert "⏱ 00:42" in cap_en
-    assert "🆔 Task: <code>#vc_999</code>" in cap_en
+    assert "🆔 Code: <code>VC999</code>" in cap_en
 
     kb = worker_mod.build_voice_completion_keyboard(
         "my", job_id="vc_999", app_url="https://app.example.com"
@@ -137,11 +137,8 @@ def test_tts_completion_caption_keyboard_and_profile_key_hint():
         fell_back=True,
         taste_blocked=True,
     )
-    assert "🎉 <b>အသံ ဖန်တီးပြီးပါပြီ!</b>" in cap_my
-    assert "🎙️ အသံ: Gemini TTS · ကိုသီဟ" in cap_my
-    assert "⏱ 01:15" in cap_my
-    assert "🆔 Task: <code>#tts_456</code>" in cap_my
-    assert "ဖိုင်များကို ၂၄ နာရီ သိမ်းထားပေးပါတယ်" in cap_my
+    assert "🎙 Voice Clone Pro · Gemini TTS ကိုသီဟ" in cap_my
+    assert "tts_456" not in cap_my
     assert "Profile" in cap_my
     assert "TTS Tab" not in cap_my
 
@@ -154,9 +151,8 @@ def test_tts_completion_caption_keyboard_and_profile_key_hint():
         retention_hours=24,
         key_broken=True,
     )
-    assert "🎉 <b>Your audio is ready!</b>" in cap_en
-    assert "🎙️ Voice: Edge TTS · Ko Thiha" in cap_en
-    assert "⏱ 00:30" in cap_en
+    assert "🎙 Voice Clone Pro · Edge TTS Ko Thiha" in cap_en
+    assert "tts_457" not in cap_en
     assert "in Profile" in cap_en
     assert "TTS tab" not in cap_en
 
@@ -176,7 +172,7 @@ def test_recap_failure_dm_aligned_pattern_no_heavy_divider():
     )
     assert "❌ <b>Recap ဖန်တီးမှု မအောင်မြင်ပါ</b>" in dm_my
     assert "🎬 Test Film" in dm_my
-    assert "🆔 Task: <code>#rc_fail_1</code>" in dm_my
+    assert "🆔 ကုဒ်: <code>RCFAI</code>" in dm_my
     assert "⚠️ အကြောင်းရင်း: Source blocked" in dm_my
     assert "2 Credit" in dm_my
     assert "Mini App တွင် ပြန်စမ်းကြည့်နိုင်ပါသည်" in dm_my

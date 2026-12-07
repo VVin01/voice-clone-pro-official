@@ -383,30 +383,30 @@ from app.services.download_names import (  # noqa: E402
 
 def test_branded_names_per_kind():
     assert branded_download_filename(
-        "Recap", "mp4", title="Some Movie", job_id="rc_x"
-    ) == "VoiceClonePro_Recap_Some_Movie.mp4"
+        "Recap", "mp4", title="Some Movie", job_id="rc_1796593018_8f7590"
+    ) == "Voice Clone Pro - Recap - Some Movie - 8F7590.mp4"
     assert branded_download_filename(
-        "Recap", "mp4", title="Some Movie", job_id="rc_x", part=2
-    ) == "VoiceClonePro_Recap_Some_Movie_Part02.mp4"
+        "Recap", "mp4", title="Some Movie", job_id="rc_1796593018_8f7590", part=2
+    ) == "Voice Clone Pro - Recap - Some Movie - 8F7590 - Part 02.mp4"
     assert branded_download_filename(
-        "RecapAudio", ".mp3", title="Some Movie", job_id="rc_x"
-    ) == "VoiceClonePro_RecapAudio_Some_Movie.mp3"
+        "RecapAudio", ".mp3", title="Some Movie", job_id="rc_1796593018_8f7590"
+    ) == "Voice Clone Pro - Recap - Some Movie - Audio - 8F7590.mp3"
     assert branded_download_filename(
-        "Subtitles", "srt", title="Some Movie", job_id="rc_x"
-    ) == "VoiceClonePro_Subtitles_Some_Movie.srt"
+        "Subtitles", "srt", title="Some Movie", job_id="rc_1796593018_8f7590"
+    ) == "Voice Clone Pro - Recap - Some Movie - Subtitles - 8F7590.srt"
     assert branded_download_filename(
-        "Script", "txt", title="Some Movie", job_id="rc_x"
-    ) == "VoiceClonePro_Script_Some_Movie.txt"
+        "Script", "txt", title="Some Movie", job_id="rc_1796593018_8f7590"
+    ) == "Voice Clone Pro - Recap - Some Movie - Script - 8F7590.txt"
     assert branded_download_filename(
-        "Voice", "wav", title="komin", job_id="job_x"
-    ) == "VoiceClonePro_Voice_komin.wav"
+        "Voice", "wav", title="Ko Min", job_id="7dd098ed-e20a-4ab3-a103-90fa0afc1078"
+    ) == "Voice Clone Pro - Ko Min - 7DD09.wav"
 
 
 def test_branded_name_sanitizes_label():
     # Path separators, punctuation and control chars are dropped;
-    # whitespace collapses to single underscores.
+    # whitespace collapses to single spaces.
     assert sanitize_filename_label('a/b\\c:d*e?f"g<h>i|j') == "abcdefghij"
-    assert sanitize_filename_label("  My   Movie:\tPart 2! \x00") == "My_Movie_Part_2"
+    assert sanitize_filename_label("  My   Movie:\tPart 2! \x00") == "My Movie Part 2"
     assert sanitize_filename_label("../../etc/passwd") == "etcpasswd"
     assert sanitize_filename_label("") == ""
     assert sanitize_filename_label(None) == ""
@@ -416,22 +416,23 @@ def test_branded_name_sanitizes_label():
 
 
 def test_branded_name_fallback_and_cap():
-    # No usable title -> job tag (last 6 alphanumerics of the job id).
-    assert job_tag("rc_1793abcd1234") == "cd1234"
+    # Short codes: recap trailing segment UPPERCASE; UUID first 5 alnum UPPERCASE.
+    assert job_tag("rc_1796593018_8f7590") == "8F7590"
+    assert job_tag("7dd098ed-e20a-4ab3-a103-90fa0afc1078") == "7DD09"
     assert branded_download_filename(
-        "Recap", "mp4", title=None, job_id="rc_1793abcd1234"
-    ) == "VoiceClonePro_Recap_cd1234.mp4"
+        "Recap", "mp4", title=None, job_id="rc_1796593018_8f7590"
+    ) == "Voice Clone Pro - Recap - 8F7590.mp4"
     assert branded_download_filename(
-        "Recap", "mp4", title="!!!", job_id="rc_1793abcd1234"
-    ) == "VoiceClonePro_Recap_cd1234.mp4"
+        "Recap", "mp4", title="!!!", job_id="rc_1796593018_8f7590"
+    ) == "Voice Clone Pro - Recap - 8F7590.mp4"
     # Nothing at all -> neutral placeholder, still branded.
-    assert branded_download_filename("Voice", "wav") == "VoiceClonePro_Voice_File.wav"
+    assert branded_download_filename("Voice", "wav") == "Voice Clone Pro - Voice.wav"
     # Length cap: whole filename never exceeds ~90 chars, ext preserved.
     name = branded_download_filename(
         "Recap", "mp4", title="Long " * 60, job_id="rc_x", part=12
     )
-    assert len(name) <= 90 and name.endswith("_Part12.mp4")
-    assert name.startswith("VoiceClonePro_Recap_Long")
+    assert len(name) <= 90 and name.endswith(" - Part 12.mp4")
+    assert name.startswith("Voice Clone Pro - Recap - Long")
 
 
 @pytest.mark.asyncio
@@ -450,7 +451,7 @@ async def test_download_endpoint_uses_branded_content_disposition(db_session, tm
         assert res.status_code == 200
         # No title anywhere for this synthetic job -> job-tag fallback
         # (JOB_ID "rc_dl_token_1" -> tag "token1").
-        assert 'filename="VoiceClonePro_Recap_token1.mp4"' in (
+        assert "Voice%20Clone%20Pro%20-%20Recap%20-%20RCDLT.mp4" in (
             res.headers["content-disposition"]
         )
 
@@ -459,7 +460,7 @@ async def test_download_endpoint_uses_branded_content_disposition(db_session, tm
         res2 = await api_mod.download_recap_file(
             JOB_ID, "video", request=request, user=None, t=token, db=db_session
         )
-        assert 'filename="VoiceClonePro_Recap_Khin_Wint_Wah_Love_Story.mp4"' in (
+        assert "Voice%20Clone%20Pro%20-%20Recap%20-%20Khin%20Wint%20Wah%20Love%20Story%20-%20RCDLT.mp4" in (
             res2.headers["content-disposition"]
         )
     finally:

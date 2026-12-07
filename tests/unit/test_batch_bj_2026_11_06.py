@@ -311,7 +311,7 @@ async def test_bj_audio_endpoint_accepts_valid_token_without_header(db_session, 
     assert isinstance(res, FileResponse)
     assert res.status_code == 200
     assert res.headers["content-disposition"].startswith("attachment")
-    assert "VoiceClonePro_Voice_komin.wav" in res.headers["content-disposition"]
+    assert "Voice%20Clone%20Pro%20-%20Ko%20Min%20-%20JOBBJ.wav" in res.headers["content-disposition"]
 
     # The /stream/ form of the same route + scope stays inline.
     res2 = await api_mod.download_job_audio(

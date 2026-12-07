@@ -45,7 +45,13 @@ from app.services.dynamic_settings import get_dynamic_setting
 from app.services.i18n import t
 from app.services.models import get_authorized_model, get_available_models_for_user, is_displayable_model
 from app.services.myanmar_text import convert_zawgyi_to_unicode, normalize_myanmar_intake_text
-from app.services.download_names import branded_download_filename
+from app.services.download_names import (
+    branded_download_filename,
+    resolve_job_custom_voice_name,
+    short_job_code,
+    tts_filename_label,
+    voice_filename_label,
+)
 from app.services.curated_voices import list_curated_voices, get_curated_voice
 from app.services import hf_pool_ledger as _hf_ledger
 from app.services import recap_eta
@@ -6600,6 +6606,22 @@ async def download_job_audio(
 
     is_stream = "/stream/" in request.url.path
     disposition = "inline" if is_stream else "attachment"
+    _is_tts_dl = job.job_type == JobType.TTS.value
+    if _is_tts_dl:
+        _fell_back = bool(getattr(job, "tts_fallback_used", False))
+        _eff_eng = "edge" if _fell_back else getattr(job, "engine", None)
+        _eff_voice = (
+            (getattr(job, "edge_voice", None) or "my-MM-ThihaNeural")
+            if _fell_back
+            else getattr(job, "preset_voice", None)
+        )
+        _dl_title = tts_filename_label(_eff_eng, _eff_voice)
+    else:
+        _custom_voice_name = await resolve_job_custom_voice_name(db, job)
+        _dl_title = voice_filename_label(
+            getattr(job, "preset_voice", None),
+            custom_voice_name=_custom_voice_name,
+        )
     await _end_clean_readonly_txn(db)
 
     return FileResponse(
@@ -6607,8 +6629,8 @@ async def download_job_audio(
         media_type=media_type,
         filename=branded_download_filename(
             # Batch AW: TTS-tab downloads carry the TTS brand segment.
-            "TTS" if job.job_type == JobType.TTS.value else "Voice",
-            (ext or ".wav").lstrip("."), title=job.preset_voice, job_id=job.id
+            "TTS" if _is_tts_dl else "Voice",
+            (ext or ".wav").lstrip("."), title=_dl_title, job_id=job.id
         ),
         content_disposition_type=disposition,
     )
@@ -8372,8 +8394,8 @@ def _build_clean_recap_script_file(
             return None
 
         header = (
-            f"🎬 Pro Movie Recap Script ({story_style.upper()})\n"
-            f"🆔 Task: #{job_id}\n"
+            f"🎬 Voice Clone Pro · Recap Script ({story_style.upper()})\n"
+            f"🆔 Code: {short_job_code(job_id)}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         )
         full_paragraph = " ".join(plain_sentences)
@@ -9925,7 +9947,7 @@ def build_recap_completion_message(
         clean_title=html.escape(str(clean_title or "Movie Recap")[:60]),
         voice_name=html.escape(str(voice_name or "")),
         duration=_format_delivery_duration(duration_seconds),
-        job_id=job_id,
+        job_id=short_job_code(job_id),
     )
     if voice_note_kind == "partial_fallback":
         fallback_count = int((voice_note_params or {}).get("count") or fallback_count or 1)
@@ -10039,7 +10061,7 @@ def _build_recap_failure_dm_text(
         lang,
         clean_title=clean_title,
         reason=html.escape(reason_text),
-        job_id=job_id,
+        job_id=short_job_code(job_id),
     )
     if float(credits_refunded or 0) > 0:
         cr_num = round(float(credits_refunded), 2)
@@ -14704,16 +14726,40 @@ async def send_voice_to_telegram(
 
     bot = create_telegram_bot(token=settings.bot_token)
     try:
-        # Batch AW: a TTS job's on-demand send carries the TTS brand
-        # and caption; voice-clone jobs keep theirs.
-        _is_tts_job = db_job.job_type == JobType.TTS.value
-        caption = (
-            f"🎧 <b>TTS အသံ</b>\n"
-            f"✨ <i>Mini App TTS Tab ကနေ ဖန်တီးထားတဲ့ အသံဖိုင်ပါ။</i>"
-        ) if _is_tts_job else (
-            f"🎙️ <b>AI Myanmar Voice Clone</b>\n"
-            f"✨ <i>Mini App ကနေ ဖန်တီးထားတဲ့ အသံဖိုင်ပါ။</i>"
+        # Unified delivery captions & filenames (2026-12-07).
+        from app.services.voice_display import (
+            persona_display_name,
+            tts_engine_display_name,
+            tts_voice_display_name,
         )
+
+        _is_tts_job = db_job.job_type == JobType.TTS.value
+        _u_lang = getattr(user, "language_code", None) or "my"
+        if _is_tts_job:
+            _fell_back = bool(getattr(db_job, "tts_fallback_used", False))
+            _eff_eng = "edge" if _fell_back else getattr(db_job, "engine", None)
+            _eff_voice = (
+                (getattr(db_job, "edge_voice", None) or "my-MM-ThihaNeural")
+                if _fell_back
+                else getattr(db_job, "preset_voice", None)
+            )
+            caption = t(
+                "tts_delivery_caption",
+                _u_lang,
+                engine=html.escape(tts_engine_display_name(_eff_eng)),
+                voice=html.escape(tts_voice_display_name(_eff_eng, _eff_voice, lang=_u_lang)),
+            )
+            _send_title = tts_filename_label(_eff_eng, _eff_voice)
+        else:
+            _custom_voice_name = await resolve_job_custom_voice_name(db, db_job)
+            _pv = getattr(db_job, "preset_voice", None)
+            _cap_voice = (
+                persona_display_name(_pv, lang=_u_lang)
+                if _pv
+                else (_custom_voice_name or ("ကိုယ်ပိုင်အသံ" if _u_lang == "my" else "Custom Voice"))
+            )
+            caption = t("clone_caption_voice", _u_lang, voice_name=html.escape(_cap_voice))
+            _send_title = voice_filename_label(_pv, custom_voice_name=_custom_voice_name)
         await send_cached_telegram_media(
             bot,
             media_kind="audio",
@@ -14721,7 +14767,7 @@ async def send_voice_to_telegram(
             file_path=audio_path,
             filename=branded_download_filename(
                 "TTS" if _is_tts_job else "Voice", audio_path.suffix.lstrip(".") or "wav",
-                title=db_job.preset_voice, job_id=job_id,
+                title=_send_title, job_id=job_id,
             ),
             caption=caption,
             parse_mode="HTML",
@@ -14903,6 +14949,14 @@ def _job_display_names(
             from app.services.voice_display import own_voice_display_name
 
             return own_voice_display_name(), None
+        return None, None
+    _pv_slug = getattr(job, "preset_voice", None)
+    if _pv_slug:
+        from app.services.curated_voices import get_curated_voice
+        from app.services.voice_display import persona_display_name
+
+        if get_curated_voice(_pv_slug) is not None:
+            return persona_display_name(_pv_slug) or None, None
     return None, None
 
 
@@ -15328,6 +15382,20 @@ async def delete_history_item(
     return {"success": True}
 
 
+def _admin_job_id_filter(raw_query: str):
+    """Build SQLAlchemy WHERE clause matching a job ID by:
+    1. Case-insensitive prefix (covers plain prefix & uppercase UUID short codes like ``7DD09``).
+    2. Case-insensitive recap trailing-segment prefix (``rc_%_<code_lower>%``, e.g. ``8F7590`` -> ``rc_1796593018_8f7590``).
+    """
+    q_low = raw_query.strip().lower()
+    # Escape LIKE wildcards in user input so literal % / _ don't widen the match
+    q_esc = q_low.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return (
+        func.lower(Job.id).like(f"{q_esc}%", escape="\\")
+        | func.lower(Job.id).like(f"rc\\_%\\_{q_esc}%", escape="\\")
+    )
+
+
 @api_router.get("/admin/history")
 async def get_admin_global_history(
     timeframe: str = "24h",
@@ -15367,7 +15435,7 @@ async def get_admin_global_history(
         stmt = stmt.where(Job.user_id == user_id)
 
     if job_id and job_id.strip():
-        stmt = stmt.where(Job.id.like(f"{job_id.strip()}%"))
+        stmt = stmt.where(_admin_job_id_filter(job_id))
 
     if timeframe == "24h":
         stmt = stmt.where(Job.created_at >= now_utc - timedelta(hours=24))
@@ -18096,7 +18164,7 @@ async def get_admin_queue(
         query = query.where(Job.created_at >= datetime.now(timezone.utc) - timedelta(days=7))
 
     if job_id and job_id.strip():
-        query = query.where(Job.id.like(f"{job_id.strip()}%"))
+        query = query.where(_admin_job_id_filter(job_id))
 
     if job_type == "RECAP":
         query = query.where((Job.job_type == JobType.RECAP.value) | Job.id.startswith("rc_") | (Job.engine == "recap"))

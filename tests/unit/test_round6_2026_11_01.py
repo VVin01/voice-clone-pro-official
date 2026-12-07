@@ -336,8 +336,8 @@ def test_e9_persona_display_names_unified():
     assert "ကိုဖုန်း" not in INDEX_HTML and "ကိုဖုန်း" not in CURATED_PY
     # Recap tidy-up: the persona <select> is gone (all 12 voices are
     # cards now); the unified display names live on the voice cards.
-    assert "ကိုအောင် (Ko Aung)" in INDEX_HTML
-    assert "ကိုဘုန်း (Ko Phone)" in INDEX_HTML
+    assert ">ကိုအောင်<" in INDEX_HTML
+    assert ">ကိုဘုန်း<" in INDEX_HTML
 
 
 def test_e10_burmese_table_translated():

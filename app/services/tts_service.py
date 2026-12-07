@@ -38,7 +38,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config.settings import settings
 from app.models.enums import AccountCategory, JobStatus, JobType, LedgerDirection, LedgerSource, UserStatus
 from app.models.schema import Job, MinuteLedgerEvent, User
-from app.services.download_names import branded_download_filename
+from app.services.download_names import (
+    branded_download_filename,
+    short_job_code,
+    tts_filename_label,
+)
 from app.services.ledger import (
     draw_tts_referral_seconds,
     get_minute_balance,
@@ -846,7 +850,7 @@ def build_tts_completion_caption(
         engine=_html.escape(str(engine_name or "")),
         voice=_html.escape(str(voice_name or "")),
         duration=_format_tts_delivery_duration(duration_seconds),
-        job_id=job_id,
+        job_id=short_job_code(job_id),
         retention_hours=_format_tts_retention_hours(retention_hours, lang),
     )
     if fell_back:
@@ -909,7 +913,6 @@ async def _deliver_tts_to_chat(job: Job, out_path: Path) -> None:
             )
             return
 
-        filename = branded_download_filename("TTS", "wav", job_id=job.id)
         lang = "my"
         is_purchased = False
         clone_balance_minutes: Optional[float] = None
@@ -938,11 +941,23 @@ async def _deliver_tts_to_chat(job: Job, out_path: Path) -> None:
         caption_engine = tts_engine_display_name(getattr(job, "engine", None))
         caption_voice = tts_voice_display_name(getattr(job, "engine", None), getattr(job, "preset_voice", None))
         fell_back = bool(getattr(job, "tts_fallback_used", False))
+        eff_engine_raw = "edge" if fell_back else getattr(job, "engine", None)
+        eff_voice_raw = (
+            (getattr(job, "edge_voice", None) or EDGE_TTS_VOICES["thiha"])
+            if fell_back
+            else getattr(job, "preset_voice", None)
+        )
         if fell_back:
             caption_engine = tts_engine_display_name("edge")
-            caption_voice = tts_voice_display_name(
-                "edge", getattr(job, "edge_voice", None) or EDGE_TTS_VOICES["thiha"]
-            )
+            caption_voice = tts_voice_display_name("edge", eff_voice_raw, lang=lang)
+        elif str(lang or "my").strip().lower().startswith("en"):
+            caption_voice = tts_voice_display_name(eff_engine_raw, eff_voice_raw, lang=lang)
+        filename = branded_download_filename(
+            "TTS",
+            "wav",
+            title=tts_filename_label(eff_engine_raw, eff_voice_raw),
+            job_id=job.id,
+        )
         ret_days = max(1, int(getattr(settings, "media_retention_days", 1) or 1))
         dur_sec = getattr(job, "duration_seconds", None) or getattr(job, "seconds_consumed", None)
         caption = build_tts_completion_caption(
