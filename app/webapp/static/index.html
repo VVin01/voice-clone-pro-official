@@ -96,9 +96,17 @@
                     var manual = localStorage.getItem("vcp_lang_manual") === "1";
                     var stored = localStorage.getItem("studio_lang");
                     if (manual && (stored === "en" || stored === "my")) return stored;
+                    if (stored === "en" || stored === "my") return stored;
+                    try {
+                        var rawMe = localStorage.getItem("vcp_user_me_cache");
+                        if (rawMe) {
+                            var parsedMe = JSON.parse(rawMe);
+                            var cachedLang = parsedMe && parsedMe.profile && parsedMe.profile.language_code;
+                            if (cachedLang === "en" || cachedLang === "my") return cachedLang;
+                        }
+                    } catch (e2) {}
                     var tgLang = detectTelegramLang();
                     if (tgLang === "en" || tgLang === "my") return tgLang;
-                    if (stored === "en" || stored === "my") return stored;
                 } catch (e) {}
                 return "my";
             }
@@ -124,6 +132,13 @@
                 document.documentElement.setAttribute("data-lang", lang);
                 document.addEventListener("DOMContentLoaded", function () {
                     applyThemeDom(window.__vcpResolveInitialTheme ? window.__vcpResolveInitialTheme() : theme);
+                    var resolvedLang = window.__vcpResolveInitialLang ? window.__vcpResolveInitialLang() : lang;
+                    document.documentElement.lang = resolvedLang;
+                    document.documentElement.setAttribute("data-lang", resolvedLang);
+                    if (document.body) {
+                        document.body.classList.toggle("lang-my", resolvedLang === "my");
+                        document.body.classList.toggle("lang-en", resolvedLang === "en");
+                    }
                 });
             } catch (e) {}
         })();

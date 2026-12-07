@@ -1351,6 +1351,20 @@ def _recap_median_of(durations) -> Optional[float]:
     return float(vals[len(vals) // 2])
 
 
+def _recap_row_narration_route(job) -> Optional[str]:
+    """Infer persisted narration_route ('nara' | 'gpu' | None) for a Job row."""
+    state = _load_persisted_recap_state(job)
+    if not state:
+        return None
+    explicit = str(state.get("narration_route") or "").strip().lower()
+    if explicit in ("nara", "gpu"):
+        return explicit
+    prov = str(state.get("actual_tts_provider") or "").strip().lower()
+    if prov == "nara":
+        return "nara"
+    return None
+
+
 def _recap_row_shape(job) -> tuple:
     """(engine_class, duration_seconds) for a completed Job row, from
     its persisted recap state. Either may be None when the row
@@ -1393,7 +1407,13 @@ async def _recap_median_buckets() -> dict:
         cached = _RECAP_ETA_MEDIAN_CACHE.get("medians")
         if cached is not None:
             return cached
-    medians: dict = {"buckets": {}, "engines": {}, "global": None}
+    medians: dict = {
+        "buckets": {},
+        "engines": {},
+        "route_buckets": {},
+        "route_engines": {},
+        "global": None,
+    }
     try:
         from app.db.session import AsyncSessionLocal
 
@@ -1435,22 +1455,41 @@ async def _recap_median_buckets() -> dict:
             )
         bucket_rows: dict = {}
         engine_rows: dict = {}
+        route_bucket_rows: dict = {}
+        route_engine_rows: dict = {}
         for job, d in usable:
             engine, duration = _recap_row_shape(job)
+            route = _recap_row_narration_route(job)
             if engine is not None:
                 engine_rows.setdefault(engine, []).append(d)
+                if route:
+                    route_engine_rows.setdefault((engine, route), []).append(d)
                 if duration:
                     band = recap_eta.duration_band(duration)
                     bucket_rows.setdefault((engine, band), []).append(d)
+                    if route:
+                        route_bucket_rows.setdefault((engine, route, band), []).append(d)
         medians["engines"] = {
             k: (_recap_median_of(v), len(v)) for k, v in engine_rows.items()
         }
         medians["buckets"] = {
             k: (_recap_median_of(v), len(v)) for k, v in bucket_rows.items()
         }
+        medians["route_engines"] = {
+            k: (_recap_median_of(v), len(v)) for k, v in route_engine_rows.items()
+        }
+        medians["route_buckets"] = {
+            k: (_recap_median_of(v), len(v)) for k, v in route_bucket_rows.items()
+        }
     except Exception as exc:
         logger.warning(f"Could not compute recap duration medians: {exc}")
-        medians = {"buckets": {}, "engines": {}, "global": None}
+        medians = {
+            "buckets": {},
+            "engines": {},
+            "route_buckets": {},
+            "route_engines": {},
+            "global": None,
+        }
     _RECAP_ETA_MEDIAN_CACHE.update(
         {
             "at": now,
@@ -1472,22 +1511,44 @@ def _recap_resolve_total_range(
     quality: str,
     *,
     require_samples: bool,
+    narration_route: Optional[str] = None,
 ) -> Optional[tuple]:
     """Resolve a job shape's TOTAL duration range.
 
-    Returns (low, high, point, source) or None. Priority: the shape's
-    own bucket median -> its engine median -> the global median (each
-    gated by its sample threshold, surfaced with the calibrated
-    spread; the point is the median itself). With require_samples
+    Returns (low, high, point, source) or None. Priority: when an
+    accelerated narration_route ('nara' | 'gpu') is known, prefer
+    route-conditioned bucket/engine medians so slow legacy HF VoxCPM
+    samples cannot inflate fast local/GPU estimates; otherwise fall
+    through bucket -> engine -> global medians. With require_samples
     False and no trusted median, the calibrated stage model
-    (app.services.recap_eta) supplies the range — the cold-start
-    basis for the pre-submit surfaces. With require_samples True and
-    no trusted median there is NO estimate (Batch L's rule, kept for
-    the in-job status surfaces).
+    (app.services.recap_eta) supplies the range.
     """
     eng = recap_eta.engine_class(engine)
     band = recap_eta.duration_band(duration_seconds)
     thresholds = recap_eta.MEDIAN_THRESHOLDS
+    route = str(narration_route or "").strip().lower() or None
+    if route in ("nara", "gpu"):
+        r_bucket = (medians.get("route_buckets") or {}).get((eng, route, band))
+        if r_bucket and r_bucket[1] >= thresholds["bucket"]:
+            low, high = recap_eta.spread_range(r_bucket[0])
+            return (low, high, float(r_bucket[0]), "route_bucket")
+        r_engine = (medians.get("route_engines") or {}).get((eng, route))
+        if r_engine and r_engine[1] >= thresholds["engine"]:
+            low, high = recap_eta.spread_range(r_engine[0])
+            return (low, high, float(r_engine[0]), "route_engine")
+        if require_samples:
+            return None
+        try:
+            d = float(duration_seconds or 0)
+        except (TypeError, ValueError):
+            d = 0.0
+        if d <= 0:
+            return None
+        low, high = recap_eta.total_range(
+            eng, d, recap_eta.estimate_segments(d), quality, narration_route=route
+        )
+        return (low, high, (low + high) / 2.0, "calibration")
+
     bucket = (medians.get("buckets") or {}).get((eng, band))
     if bucket and bucket[1] >= thresholds["bucket"]:
         low, high = recap_eta.spread_range(bucket[0])
@@ -1853,7 +1914,53 @@ async def _recap_db_queue_position(job) -> Optional[int]:
         return None
 
 
-async def _recap_submit_eta_range(engine, duration_seconds, quality) -> Optional[list]:
+def _resolve_recap_eta_narration_route(
+    tts_engine: str,
+    *,
+    user: Optional[User] = None,
+    voice_slug: Optional[str] = None,
+    own_voice: bool = False,
+) -> Optional[str]:
+    """Resolve the active narration route ('nara' | 'gpu' | None) for ETA estimation."""
+    if recap_eta.engine_class(tts_engine) != "voxcpm":
+        return None
+    is_admin = bool(user is not None and settings.is_admin(user.id))
+    is_vip = bool(
+        user is not None and getattr(user, "account_category", None) == AccountCategory.PURCHASED.value
+    )
+    uid = int(user.id) if user is not None and getattr(user, "id", None) is not None else 0
+    slug = str(voice_slug or "").strip()
+    if not own_voice:
+        if slug:
+            p_info = get_curated_voice(slug)
+            if (
+                p_info is not None
+                and p_info.get("engine") == "nara"
+                and is_nara_enabled_for_user(uid, is_vip=is_vip, is_admin=is_admin)
+                and is_nara_voice_enabled(slug)
+            ):
+                return "nara"
+        elif is_nara_enabled_for_user(uid, is_vip=is_vip, is_admin=is_admin):
+            # When Nara mode is enabled for this user and no voice_slug was supplied,
+            # assume local Nara pace only if Nara is globally active for all users.
+            if nara_tts_mode() == "all":
+                return "nara"
+    if _recap_full_gpu_active_for_user(
+        is_paid=bool(is_vip or is_admin),
+        is_admin=is_admin,
+        user_id=uid,
+    ):
+        return "gpu"
+    return None
+
+
+async def _recap_submit_eta_range(
+    engine,
+    duration_seconds,
+    quality,
+    *,
+    narration_route: Optional[str] = None,
+) -> Optional[list]:
     """Batch CB Item 3: the pre-submit TOTAL range for a job shape —
     the shape's bucket/engine/global median with its spread when a
     trusted median exists, else the calibrated stage model
@@ -1867,7 +1974,12 @@ async def _recap_submit_eta_range(engine, duration_seconds, quality) -> Optional
         return None
     medians = await _recap_median_buckets()
     totals = _recap_resolve_total_range(
-        medians, engine, d, quality, require_samples=False
+        medians,
+        engine,
+        d,
+        quality,
+        require_samples=False,
+        narration_route=narration_route,
     )
     if totals is None:
         return None
@@ -10100,10 +10212,17 @@ def build_recap_completion_message(
     reference_trimmed: bool = False,
     gemini_taste_blocked: bool = False,
     gemini_key_broken: bool = False,
+    burn_subtitles: bool = True,
+    has_srt: bool = True,
 ) -> str:
     """Build the compact Recap job-completion bot message (Part F + 2B-2)."""
+    notify_key = (
+        "recap_notify_text"
+        if burn_subtitles
+        else ("recap_notify_text_no_burn_srt" if has_srt else "recap_notify_text_no_burn")
+    )
     text = t(
-        "recap_notify_text",
+        notify_key,
         lang,
         clean_title=html.escape(str(clean_title or "Movie Recap")[:60]),
         voice_name=html.escape(str(voice_name or "")),
@@ -10873,6 +10992,9 @@ async def _execute_recap_background_job(
                             recap_cfg_dict["voice_seconds_settled"] = int(_leg_res["settled_seconds"])
                             recap_cfg_dict["voice_seconds_refunded"] = int(_leg_res["refunded_seconds"])
 
+                    # Record narration_route so future ETA medians bucket fast routes separately
+                    if entry.get("narration_route"):
+                        recap_cfg_dict["narration_route"] = entry["narration_route"]
                     # Record Job.recap_credits_charged & settled config
                     _final_cfg_json = json.dumps(recap_cfg_dict, ensure_ascii=False)
                     await session.execute(
@@ -11172,6 +11294,8 @@ async def _execute_recap_background_job(
                     reference_trimmed=bool(entry.get("reference_trimmed")),
                     gemini_taste_blocked=bool(entry.get("gemini_taste_blocked")),
                     gemini_key_broken=bool(entry.get("gemini_key_broken")),
+                    burn_subtitles=bool(getattr(req, "burn_subtitles", True)),
+                    has_srt=has_srt,
                 )
                 bot_inst = create_telegram_bot(token=settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
                 try:
@@ -14073,6 +14197,7 @@ async def create_recap_job(
         req.tts_engine,
         checked_duration or req.duration_seconds,
         req.render_quality,
+        narration_route=("nara" if _submit_is_nara else ("gpu" if _submit_full_gpu else None)),
     )
     _snap_final = await get_wallet_snapshot(db, user.id)
     response = {
@@ -14124,19 +14249,26 @@ async def get_recap_eta_estimate(
     duration_seconds: float = 0,
     tts_engine: str = "voxcpm",
     render_quality: str = "standard",
+    voice_slug: Optional[str] = None,
+    own_voice: bool = False,
     user: User = Depends(get_current_user),
 ):
     """Batch CB Item 3: the Step-4 wizard's honest estimate. The
-    client already knows duration / engine / quality before submit;
+    client already knows duration / engine / quality / voice before submit;
     this returns the server-computed total range for that shape
-    (shape median when trusted samples exist, else the calibrated
+    (route/shape median when trusted samples exist, else the calibrated
     stage model), or null when there is no basis for a number.
     Unknown engine/quality values degrade to the product defaults —
     this is a display hint, never a gate."""
     quality = str(render_quality or "standard").strip().lower()
     if quality not in recap_eta.QUALITY_FACTOR or not settings.is_admin(user.id):
         quality = "standard"
-    eta_range = await _recap_submit_eta_range(tts_engine, duration_seconds, quality)
+    route = _resolve_recap_eta_narration_route(
+        tts_engine, user=user, voice_slug=voice_slug, own_voice=bool(own_voice)
+    )
+    eta_range = await _recap_submit_eta_range(
+        tts_engine, duration_seconds, quality, narration_route=route
+    )
     return {"eta_range_seconds": eta_range}
 
 
@@ -15946,7 +16078,24 @@ async def get_user_history(
             "credits_charged": (
                 (_hist_entry or {}).get("credits_charged")
                 if (_hist_entry or {}).get("credits_charged") is not None
-                else (_hist_state or {}).get("credits_charged")
+                else (
+                    (_hist_state or {}).get("credits_charged")
+                    if (_hist_state or {}).get("credits_charged") is not None
+                    else (
+                        round(float(getattr(j, "recap_credits_charged", 0) or 0.0), 4)
+                        if getattr(j, "recap_credits_charged", None) is not None
+                        else None
+                    )
+                )
+            ) if is_recap else None,
+            "voice_seconds_charged": (
+                int((_hist_entry or {}).get("voice_seconds_settled"))
+                if (_hist_entry or {}).get("voice_seconds_settled") is not None
+                else (
+                    int((_hist_state or {}).get("voice_seconds_settled"))
+                    if (_hist_state or {}).get("voice_seconds_settled") is not None
+                    else 0
+                )
             ) if is_recap else None,
             "credit_refunded": bool(
                 (_hist_entry or {}).get("credit_refunded")
@@ -16137,22 +16286,32 @@ async def get_admin_global_history(
 
     now_utc = datetime.now(timezone.utc)
     input_preview_col = func.substr(Job.input_text, 1, 120).label("input_preview")
+    _scope_filters = []
+    if user_id is not None:
+        _scope_filters.append(Job.user_id == user_id)
+
+    if job_id and job_id.strip():
+        _scope_filters.append(_admin_job_id_filter(job_id))
+
+    if timeframe == "24h":
+        _scope_filters.append(Job.created_at >= now_utc - timedelta(hours=24))
+    elif timeframe == "7d":
+        _scope_filters.append(Job.created_at >= now_utc - timedelta(days=7))
+
+    if job_type == "RECAP":
+        _scope_filters.append((Job.job_type == JobType.RECAP.value) | Job.id.startswith("rc_") | (Job.engine == "recap"))
+    elif job_type == "TTS":
+        _scope_filters.append((Job.job_type == "TTS") | (Job.engine.in_(("gemini_tts", "edge_tts", "tts"))))
+    elif job_type == "VOICE_CLONE":
+        _scope_filters.append((Job.job_type != JobType.RECAP.value) & (Job.job_type != "TTS") & (~Job.id.startswith("rc_")) & (Job.engine != "recap"))
+
     stmt = (
         select(Job, User.username, User.first_name, input_preview_col)
         .options(defer(Job.final_script), defer(Job.recap_config), defer(Job.input_text))
         .outerjoin(User, Job.user_id == User.id)
     )
-
-    if user_id is not None:
-        stmt = stmt.where(Job.user_id == user_id)
-
-    if job_id and job_id.strip():
-        stmt = stmt.where(_admin_job_id_filter(job_id))
-
-    if timeframe == "24h":
-        stmt = stmt.where(Job.created_at >= now_utc - timedelta(hours=24))
-    elif timeframe == "7d":
-        stmt = stmt.where(Job.created_at >= now_utc - timedelta(days=7))
+    for _flt in _scope_filters:
+        stmt = stmt.where(_flt)
 
     _st_norm = (status or "all").strip().lower()
     if _st_norm == "active":
@@ -16168,13 +16327,6 @@ async def get_admin_global_history(
         stmt = stmt.where(Job.status.in_((JobStatus.FAILED.value, JobStatus.CANCELLED.value)))
     elif _st_norm != "all":
         stmt = stmt.where(Job.status == status.upper())
-
-    if job_type == "RECAP":
-        stmt = stmt.where((Job.job_type == JobType.RECAP.value) | Job.id.startswith("rc_") | (Job.engine == "recap"))
-    elif job_type == "TTS":
-        stmt = stmt.where((Job.job_type == "TTS") | (Job.engine.in_(("gemini_tts", "edge_tts", "tts"))))
-    elif job_type == "VOICE_CLONE":
-        stmt = stmt.where((Job.job_type != JobType.RECAP.value) & (Job.job_type != "TTS") & (~Job.id.startswith("rc_")) & (Job.engine != "recap"))
 
     stmt = stmt.order_by(Job.created_at.desc()).limit(min(300, max(10, limit)))
     res = await db.execute(stmt)
@@ -16278,25 +16430,25 @@ async def get_admin_global_history(
             "is_expired": is_expired,
         })
 
-    _active_counts = {
-        JobStatus.PENDING.value: 0,
-        JobStatus.QUEUED.value: 0,
-        JobStatus.RUNNING.value: 0,
-        JobStatus.WAITING_CHOICE.value: 0,
-    }
-    _agg_rows = (
-        await db.execute(
-            select(Job.status, func.count(Job.id))
-            .where(Job.status.in_(tuple(_active_counts.keys())))
-            .group_by(Job.status)
-        )
-    ).all()
+    # Unified status counts over the exact same non-status filter scope
+    # (timeframe, job_type, user_id, job_id) so All / Active / Done / Failed
+    # are always mutually consistent and never disagree across query windows.
+    _cnt_stmt = select(Job.status, func.count(Job.id))
+    for _flt in _scope_filters:
+        _cnt_stmt = _cnt_stmt.where(_flt)
+    _agg_rows = (await db.execute(_cnt_stmt.group_by(Job.status))).all()
+    _status_counts: dict[str, int] = {}
     for _st, _cnt in _agg_rows:
-        _active_counts[str(_st)] = int(_cnt or 0)
-    _q_cnt = _active_counts[JobStatus.QUEUED.value]
-    _r_cnt = _active_counts[JobStatus.RUNNING.value]
-    _w_cnt = _active_counts[JobStatus.WAITING_CHOICE.value]
-    _p_cnt = _active_counts[JobStatus.PENDING.value]
+        _status_counts[str(_st or "")] = int(_cnt or 0)
+    _p_cnt = _status_counts.get(JobStatus.PENDING.value, 0)
+    _q_cnt = _status_counts.get(JobStatus.QUEUED.value, 0)
+    _r_cnt = _status_counts.get(JobStatus.RUNNING.value, 0)
+    _w_cnt = _status_counts.get(JobStatus.WAITING_CHOICE.value, 0)
+    _active_cnt = _p_cnt + _q_cnt + _r_cnt + _w_cnt
+    _succ_cnt = _status_counts.get(JobStatus.SUCCESS.value, 0)
+    _fail_cnt = _status_counts.get(JobStatus.FAILED.value, 0)
+    _canc_cnt = _status_counts.get(JobStatus.CANCELLED.value, 0)
+    _window_total = sum(_status_counts.values())
     worker_info = await _get_laptop_worker_status(db)
 
     return {
@@ -16311,9 +16463,11 @@ async def get_admin_global_history(
             "queued": _q_cnt,
             "running": _r_cnt,
             "waiting_choice": _w_cnt,
-            "active": _p_cnt + _q_cnt + _r_cnt + _w_cnt,
-            "success": total_success,
-            "failed": total_failed,
+            "active": _active_cnt,
+            "success": _succ_cnt,
+            "failed": _fail_cnt,
+            "cancelled": _canc_cnt,
+            "window_total": _window_total,
             "total_listed": len(out),
         },
         "worker": worker_info,
@@ -17338,7 +17492,8 @@ async def get_admin_overview(
     try:
         dialect = db.bind.dialect.name if db.bind is not None else ""
         if dialect == "postgresql":
-            db_size_bytes = (await db.execute(text("SELECT pg_database_size(current_database())"))).scalar()
+            async with db.begin_nested():
+                db_size_bytes = (await db.execute(text("SELECT pg_database_size(current_database())"))).scalar()
         elif dialect == "sqlite":
             import os as _os
             url = str(db.bind.url)
@@ -17381,9 +17536,10 @@ async def get_admin_overview(
 
     recent_actions = []
     try:
-        rows = (await db.execute(
-            select(AuditLog).order_by(AuditLog.created_at.desc()).limit(8)
-        )).scalars().all()
+        async with db.begin_nested():
+            rows = (await db.execute(
+                select(AuditLog).order_by(AuditLog.created_at.desc()).limit(8)
+            )).scalars().all()
         recent_actions = [
             {
                 "action": r.action,
@@ -17396,6 +17552,35 @@ async def get_admin_overview(
         ]
     except Exception:
         recent_actions = []
+
+    local_cpu_tts_snap = get_nara_telemetry_snapshot()
+    try:
+        from app.models.schema import JobCostTelemetry as _OvJCT
+
+        async with db.begin_nested():
+            nara_ov_rows = (
+                await db.execute(
+                    select(
+                        _OvJCT.requests_count,
+                        _OvJCT.audio_seconds,
+                    ).where(
+                        _OvJCT.provider == "nara_cpu",
+                        _OvJCT.created_at >= _today_start_utc,
+                    )
+                )
+            ).all()
+        nara_db_reqs = sum(int(r or 0) for r, _ in nara_ov_rows)
+        nara_db_aud = sum(float(a or 0.0) for _, a in nara_ov_rows)
+        td_snap = local_cpu_tts_snap.get("today")
+        if isinstance(td_snap, dict):
+            if nara_db_reqs > int(td_snap.get("requests") or 0):
+                td_snap["requests"] = nara_db_reqs
+            if nara_db_aud > float(td_snap.get("audio_seconds") or 0.0):
+                td_snap["audio_seconds"] = round(nara_db_aud, 1)
+            if int(td_snap.get("jobs_total") or 0) == 0 and nara_db_reqs > 0:
+                td_snap["jobs_total"] = len(nara_ov_rows)
+    except Exception:
+        pass
 
     worker_info = await _get_laptop_worker_status(db)
     worker_status_label = str(
@@ -17441,7 +17626,7 @@ async def get_admin_overview(
         "storage_bytes": storage_bytes,
         "disk": disk_info,
         "local_bot_api": get_local_bot_api_status(),
-        "local_cpu_tts": get_nara_telemetry_snapshot(),
+        "local_cpu_tts": local_cpu_tts_snap,
         "bandwidth_shield": get_bandwidth_shield_stats(),
         "recent_admin_actions": recent_actions,
     }

@@ -131,7 +131,11 @@ NARRATION_TYPICAL_PACE = {
 }
 
 # Per-segment video-part encode (sync stage), seconds.
+# Legacy serial HF path (2026-11-05 report) runs 5-9 s/seg; the modern
+# pipelined Nara/GPU paths overlap narration with fast parallel cuts
+# (~1.0-3.0 s/seg net wall time).
 PART_ENCODE_PER_SEGMENT = (5.0, 9.0)
+PART_ENCODE_PER_SEGMENT_FAST = (1.0, 3.0)
 
 # Final overlay/mux encode cost grows with output length and with
 # the render-quality encoder preset (core RENDER_QUALITIES).
@@ -222,19 +226,32 @@ def stage_costs(
     except (TypeError, ValueError):
         d = 0.0
     n = max(1, int(segments or 1))
-    planning = (15.0 + 1.2 * n, 25.0 + 2.6 * n)
     pace = NARRATION_PACE[pace_key]
     qf = QUALITY_FACTOR.get(str(quality or "standard").strip().lower(), 1.0)
-    final_lo = (20.0 + 0.22 * d) * qf
-    final_hi = (40.0 + 0.42 * d) * qf
+    if pace_key in ("nara", "voxcpm_gpu"):
+        # Modern pipelined Nara / RunPod GPU route: batched wave planning,
+        # pipelined fast video cuts, and compact mux/overlay tail.
+        download = (8.0 + 0.03 * d, 20.0 + 0.10 * d)
+        transcribe = (5.0 + 0.02 * d, 12.0 + 0.05 * d)
+        planning = (12.0 + 0.35 * n, 25.0 + 1.1 * n)
+        part_enc = PART_ENCODE_PER_SEGMENT_FAST
+        final_lo = (15.0 + 0.08 * d) * qf
+        final_hi = (35.0 + 0.25 * d) * qf
+    else:
+        download = (8.0 + 0.06 * d, 20.0 + 0.20 * d)
+        transcribe = (5.0 + 0.03 * d, 12.0 + 0.08 * d)
+        planning = (15.0 + 1.2 * n, 25.0 + 2.6 * n)
+        part_enc = PART_ENCODE_PER_SEGMENT
+        final_lo = (20.0 + 0.22 * d) * qf
+        final_hi = (40.0 + 0.42 * d) * qf
     return {
-        "download": (8.0 + 0.06 * d, 20.0 + 0.20 * d),
-        "transcribe": (5.0 + 0.03 * d, 12.0 + 0.08 * d),
+        "download": download,
+        "transcribe": transcribe,
         "context": (planning[0] / 3.0, planning[1] / 3.0),
         "translate": (planning[0] / 3.0, planning[1] / 3.0),
         "plan": (planning[0] / 3.0, planning[1] / 3.0),
         "tts": (pace[0] * n, pace[1] * n),
-        "sync": (PART_ENCODE_PER_SEGMENT[0] * n, PART_ENCODE_PER_SEGMENT[1] * n),
+        "sync": (part_enc[0] * n, part_enc[1] * n),
         "png": (final_lo * 0.12, final_hi * 0.12),
         "overlay": (final_lo * 0.55, final_hi * 0.55),
         "mux": (final_lo * 0.18, final_hi * 0.18),

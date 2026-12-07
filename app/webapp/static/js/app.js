@@ -4032,14 +4032,21 @@ async function loadUserProfile() {
             updateReferUI(data);
         }
 
-        // Sync language with user profile ONLY if the user has never manually toggled in-app
-        // and Telegram did not provide an explicit session language_code (V19 precedence).
+        // Sync language with server-persisted user profile when localStorage has no
+        // explicit manual choice yet. Server data.language_code (saved via /api/user/language)
+        // takes precedence over Telegram client language_code so reopening in a fresh WebView
+        // preserves the user's chosen Mini App language instead of resetting to English.
         const hasManualLang = (() => { try { return localStorage.getItem("vcp_lang_manual") === "1"; } catch (e) { return false; } })();
+        const storedLang = (() => { try { const s = localStorage.getItem("studio_lang"); return (s === "my" || s === "en") ? s : null; } catch (e) { return null; } })();
         const tgLang = (typeof window !== "undefined" && typeof window.__vcpDetectTelegramLang === "function") ? window.__vcpDetectTelegramLang() : null;
-        if (!hasManualLang) {
-            const preferred = tgLang || data.language_code;
-            if ((preferred === "my" || preferred === "en") && preferred !== currentLang) {
-                setLanguage(preferred, { skipPersist: true });
+        if (!hasManualLang && !storedLang) {
+            const serverLang = (data.language_code === "my" || data.language_code === "en") ? data.language_code : null;
+            const preferred = serverLang || tgLang;
+            if (preferred === "my" || preferred === "en") {
+                try { localStorage.setItem("studio_lang", preferred); } catch (e) {}
+                if (preferred !== currentLang) {
+                    setLanguage(preferred, { skipPersist: true, persistLocal: true });
+                }
             }
         }
 
@@ -7322,12 +7329,17 @@ async function refreshRecapStep4Eta() {
     }
     const engine = state.recapTtsEngine || "voxcpm";
     const quality = (state.user && state.user.is_admin) ? (state.recapRenderQuality || "standard") : "standard";
-    const key = `${dur}|${engine}|${quality}|${currentLang}`;
+    const ownVoice = Boolean(engine === "voxcpm" && state.recapVoiceRefId);
+    const voiceSlug = (engine === "voxcpm" && !ownVoice) ? String(state.recapVoice || "") : "";
+    const key = `${dur}|${engine}|${quality}|${voiceSlug}|${ownVoice ? 1 : 0}|${currentLang}`;
     if (key === recapStep4EtaKey) return;
     recapStep4EtaKey = key;
     const seq = ++recapStep4EtaSeq;
     try {
-        const res = await fetch(`/api/recap/eta-estimate?duration_seconds=${encodeURIComponent(dur)}&tts_engine=${encodeURIComponent(engine)}&render_quality=${encodeURIComponent(quality)}`, { headers: getAuthHeaders() });
+        const qs = `duration_seconds=${encodeURIComponent(dur)}&tts_engine=${encodeURIComponent(engine)}&render_quality=${encodeURIComponent(quality)}`
+            + (voiceSlug ? `&voice_slug=${encodeURIComponent(voiceSlug)}` : "")
+            + (ownVoice ? "&own_voice=true" : "");
+        const res = await fetch(`/api/recap/eta-estimate?${qs}`, { headers: getAuthHeaders() });
         if (!res.ok) throw new Error("eta " + res.status);
         const data = await res.json();
         if (seq !== recapStep4EtaSeq) return; // a newer shape won
@@ -14146,11 +14158,36 @@ function hubHistoryDetailHtml(j) {
     const ageText = (() => { try { if (!j.created_at) return j.time_ago || ""; const r = String(j.created_at).trim(); const ms = Date.parse(/Z$|[+-]\d{2}:?\d{2}$/i.test(r) ? r : r + "Z"); if (Number.isNaN(ms)) return j.time_ago || ""; const d = Math.max(0, Math.floor((Date.now() - ms) / 1000)); return d < 60 ? t("time_ago_just_now") : d < 3600 ? tf("time_ago_m", { n: Math.floor(d / 60) }) : d < 86400 ? tf("time_ago_h", { n: Math.floor(d / 3600) }) : tf("time_ago_d", { n: Math.floor(d / 86400) }); } catch (e) { return j.time_ago || ""; } })();
     const safeId = escapeHtml(String(j.id || ""));
     let inner = `<div class="hub-sheet-head"><div class="hub-sheet-head-left"><div class="hub-sheet-icon-tile">${typeSvg}</div><div class="hub-sheet-head-text"><div id="hub-sheet-title" class="hub-sheet-title">${escapeHtml(snippet)}</div><div class="hub-sheet-meta">${escapeHtml([durText, ageText].filter(Boolean).join(" · "))}</div></div></div><button type="button" class="hub-sheet-close-btn" onclick="closeHistorySheet()" aria-label="${escapeHtml(t("hist_sheet_close_aria"))}">${svgClose}</button></div>`;
-    if (exp.expiresSoon && !exp.expired && j.status === "SUCCESS") inner += `<div class="history-item-body hub-expires-soon-banner">${escapeHtml(tf("hist_expires_soon_banner", { time: exp.timeText }))}</div>`;
+    if (exp.expiresSoon && !exp.expired && j.status === "SUCCESS") {
+        inner += `<div class="history-item-body hub-expires-soon-banner">${escapeHtml(tf("hist_expires_soon_banner", { time: exp.timeText }))}</div>`;
+    } else if (j.status === "SUCCESS" && !exp.expired) {
+        const sheetRetentionHtml = (typeof computeRetentionBadgeHtml === "function") ? computeRetentionBadgeHtml(j) : "";
+        if (sheetRetentionHtml) inner += `<div class="hub-sheet-expiry-row">${sheetRetentionHtml}</div>`;
+    }
     if (j.fallback_used) inner += `<div class="history-item-body hub-fallback-note">${escapeHtml(isRecap ? tf("recap_fallback_note", { count: (j.fallback_segments || []).length || 1 }) : t("voice_fallback_notice"))}</div>`;
     if (!isRecap && j.reference_trimmed) inner += `<div class="history-item-body hub-fallback-note">${escapeHtml(t("voice_ref_trim_notice"))}</div>`;
     if (isRecap && j.parts_count && j.parts_count > 1) inner += `<div class="history-item-body hub-sheet-note">${escapeHtml(tf("recap_segmented_cost", { parts: j.parts_count, credits: (j.credits_charged ?? j.parts_count) }))}</div>`;
-    if (isRecap && j.status === "SUCCESS" && !(j.parts_count > 1) && typeof j.credits_charged === "number" && j.credits_charged > 0) inner += `<div class="history-item-body hub-sheet-note">${escapeHtml(tf("recap_cost_charged_line", { credits: j.credits_charged }))}</div>`;
+    if (isRecap && j.status === "SUCCESS") {
+        const settledCr = (typeof j.credits_charged === "number" && Number.isFinite(j.credits_charged) && j.credits_charged > 0) ? j.credits_charged : 0;
+        const settledVoiceSec = (typeof j.voice_seconds_charged === "number" && Number.isFinite(j.voice_seconds_charged) && j.voice_seconds_charged > 0) ? Math.round(j.voice_seconds_charged) : 0;
+        if (settledCr > 0 || settledVoiceSec > 0) {
+            const crFmt = Number.isInteger(settledCr) ? String(settledCr) : String(Math.round(settledCr * 100) / 100);
+            const fmtVoiceSec = (sec) => {
+                const whole = Math.round(sec);
+                if (whole < 60) return tf("hist_duration_sec", { sec: whole });
+                const m = Math.floor(whole / 60);
+                const r = whole % 60;
+                return r > 0 ? tf("hist_duration_min_sec", { min: m, sec: r }) : tf("hist_duration_min", { min: m });
+            };
+            const rows = [];
+            if (settledCr > 0) {
+                const crLbl = stripE(tf("recap_cost_charged_line", { credits: "" })).replace(/[:：\s]+$/, "") || t("hist_sheet_receipt_credits");
+                rows.push(`<div class="hub-sheet-receipt-row"><span>${escapeHtml(crLbl)}</span><strong>${escapeHtml(crFmt)} Cr</strong></div>`);
+            }
+            if (settledVoiceSec > 0) rows.push(`<div class="hub-sheet-receipt-row"><span>${escapeHtml(t("hist_sheet_receipt_voice"))}</span><strong>${escapeHtml(fmtVoiceSec(settledVoiceSec))}</strong></div>`);
+            inner += `<div class="hub-sheet-receipt"><div class="hub-sheet-receipt-title">${escapeHtml(t("hist_sheet_receipt_title"))}</div>${rows.join("")}</div>`;
+        }
+    }
     if (isRecap && j.status === "FAILED" && j.credit_refunded) inner += `<div class="history-item-body hub-sheet-note">${escapeHtml(tf("recap_refunded_line", { credits: j.credits_refunded || j.credits_charged || 1 }))}</div>`;
     if (isRecap && j.recap_settings) {
         const s = j.recap_settings, parts = [];

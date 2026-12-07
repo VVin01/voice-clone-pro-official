@@ -1950,6 +1950,9 @@ const translations = {
         hist_sheet_close_aria: "ပိတ်မည်",
         hist_sheet_play_aria: "ဖွင့်မည် / ရပ်မည်",
         hist_sheet_tg_short: "Telegram",
+        hist_sheet_receipt_title: "ကုန်ကျစရိတ် ပြေစာ",
+        hist_sheet_receipt_credits: "Recap Credit",
+        hist_sheet_receipt_voice: "Voice မိနစ်",
     },
     en: {
         // App Top Bar & Brand
@@ -3895,6 +3898,9 @@ const translations = {
         hist_sheet_close_aria: "Close",
         hist_sheet_play_aria: "Play / Pause",
         hist_sheet_tg_short: "Telegram",
+        hist_sheet_receipt_title: "Billing receipt",
+        hist_sheet_receipt_credits: "Recap credits",
+        hist_sheet_receipt_voice: "Voice time",
     }
 };
 
@@ -3930,9 +3936,22 @@ if (typeof window !== "undefined") window.stripPanelEmoji = stripPanelEmoji;
 function setLanguage(lang, opts) {
     if (lang !== "my" && lang !== "en") lang = "my";
     currentLang = lang;
-    localStorage.setItem("studio_lang", lang);
-    if (opts && opts.manual === true) {
+    const isExplicit = !(opts && opts.skipPersist) || Boolean(opts && opts.manual === true);
+    if (isExplicit || (opts && opts.persistLocal === true)) {
+        try { localStorage.setItem("studio_lang", lang); } catch (e) {}
+    }
+    if (isExplicit) {
         try { localStorage.setItem("vcp_lang_manual", "1"); } catch (e) {}
+        try {
+            const rawMe = localStorage.getItem("vcp_user_me_cache");
+            if (rawMe) {
+                const parsedMe = JSON.parse(rawMe);
+                if (parsedMe && parsedMe.profile) {
+                    parsedMe.profile.language_code = lang;
+                    localStorage.setItem("vcp_user_me_cache", JSON.stringify(parsedMe));
+                }
+            }
+        } catch (e) {}
     }
     // Language class drives Myanmar-safe typography (tall glyph stacks
     // need ~1.9 line-height in toasts/alerts; Latin stays compact).

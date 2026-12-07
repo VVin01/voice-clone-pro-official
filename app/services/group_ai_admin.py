@@ -1217,7 +1217,9 @@ def build_fact_sheet() -> str:
         "【TTS Tab — စာသားမှ အသံပြောင်း】",
         "• Gemini AI အသံ ၁၀ မျိုး နှင့် Microsoft Edge Neural အသံ ၈ မျိုး (ကျား ၄: Thiha, Andrew, Brian, Remy / "
         "မ ၄: Nilar, Ava, Emma, Vivienne — မြန်မာဘာသာ ချောမွေ့စွာ ဖတ်ပြနိုင်) ကို ရွေးသုံးနိုင်ပါတယ်။",
-        "• TTS Tab မှာ နေ့စဉ် TTS ခွင့်ပြုချက်ကို သုံးပြီး Voice Clone မိနစ်နဲ့ Recap Credit လုံးဝ မဖြတ်ပါဘူး။",
+        f"• TTS Tab နေ့စဉ် ခွင့်ပြုချက်: Free {_daily_cap_phrase(tts_daily_free)} (နေ့တိုင်း ပြန်ပြည့်) · "
+        f"Plan ဝယ်ထားသူ {_daily_cap_phrase(tts_daily_paid)}။ "
+        "Voice Clone မိနစ်နဲ့ Recap Credit လုံးဝ မဖြတ်ပါဘူး။",
         "【Recap — ဗီဒီယို ပြန်ပြောပြချက်】",
         "• လင့်ခ် ရတဲ့ နေရာတွေ: YouTube, TikTok, Facebook, Douyin "
         "လင့်ခ်တွေ ထည့်လို့ ရသလို၊ ဗီဒီယိုဖိုင်ကို တိုက်ရိုက် Upload တင်ပြီးလည်း လုပ်လို့ ရပါတယ်။",
@@ -1446,7 +1448,10 @@ _SECTION_TOPIC_CUES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
     (
         "TTS Tab",
-        ("tts", "edge", "nilar", "thiha", "စာသားမှ", "neural"),
+        (
+            "tts", "tts tab", "edge", "nilar", "thiha", "စာသားမှ", "အသံပြောင်း",
+            "neural", "tts free", "free tts",
+        ),
     ),
     (
         "Downloader",

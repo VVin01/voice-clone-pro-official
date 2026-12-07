@@ -8193,3 +8193,84 @@ html[lang="my"] .hub-sheet-title {
         animation: none !important;
     }
 }
+/* ── Minor Defects Round (2026-12-07): Recap full speed pills + History sheet expiry/receipt ── */
+#tab-recap #recap-speed-picker.recap-speed-grid,
+html[data-theme] body #tab-recap #recap-speed-picker.recap-speed-grid,
+html[lang="my"][data-theme] body #tab-recap #recap-speed-picker.recap-speed-grid {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    align-items: stretch !important;
+    gap: 6px !important;
+    padding: 6px !important;
+    border-radius: 16px !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+}
+#tab-recap #recap-speed-picker.recap-speed-grid .speed-seg,
+html[data-theme] body #tab-recap #recap-speed-picker.recap-speed-grid .speed-seg,
+html[lang="my"][data-theme] body #tab-recap #recap-speed-picker.recap-speed-grid .speed-seg {
+    flex: 1 1 auto !important;
+    min-width: max-content !important;
+    width: auto !important;
+    min-height: 42px !important;
+    padding: 7px 11px 10px !important;
+    border-radius: 999px !important;
+    font-size: 12px !important;
+    line-height: 1.88 !important;
+    white-space: nowrap !important;
+    overflow: visible !important;
+}
+#tab-recap #recap-speed-picker.recap-speed-grid .speed-seg .seg-short,
+html[data-theme] body #tab-recap #recap-speed-picker .speed-seg:not(.active) .seg-short,
+html[data-theme] body #tab-recap #recap-speed-picker .speed-seg.active .seg-short {
+    display: none !important;
+}
+#tab-recap #recap-speed-picker.recap-speed-grid .speed-seg .seg-full,
+html[data-theme] body #tab-recap #recap-speed-picker .speed-seg:not(.active) .seg-full,
+html[data-theme] body #tab-recap #recap-speed-picker .speed-seg.active .seg-full,
+html[lang="my"][data-theme] body #tab-recap #recap-speed-picker .speed-seg .seg-full {
+    display: inline-block !important;
+    line-height: 1.88 !important;
+    padding-top: 1px !important;
+    padding-bottom: 2px !important;
+    white-space: nowrap !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+}
+.hub-sheet-expiry-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+.hub-sheet-receipt {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--st-text, #fafafa) 5.5%, transparent);
+    border: 1px solid var(--st-bd-strong, rgba(255, 255, 255, 0.12));
+}
+.hub-sheet-receipt-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--st-text-3, #92929e);
+    line-height: 1.6;
+}
+.hub-sheet-receipt-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--st-text-2, #b8b8c2);
+    line-height: 1.65;
+}
+.hub-sheet-receipt-row strong {
+    color: var(--st-text, #fafafa);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+

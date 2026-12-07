@@ -266,7 +266,8 @@ function showAdminSection(name) {
     window.scrollTo({ top: 0, behavior: "smooth" });
 
     if (name === "overview") {
-        if (!window._lastAdminOverview) {
+        const ovEl = document.getElementById("adm-screen-overview");
+        if (!window._lastAdminOverview || (ovEl && ovEl.getAttribute("data-adm-loading") === "1")) {
             loadAdminData();
         } else {
             const aDet = document.getElementById("adm-analytics-card");
@@ -843,6 +844,10 @@ async function loadAdminData() {
     const admOverviewError = () => {
         const ovScr = document.getElementById("adm-screen-overview");
         if (ovScr && ovScr.removeAttribute) ovScr.removeAttribute("data-adm-loading");
+        const triageTitleEl = document.getElementById("adm-triage-title");
+        if (triageTitleEl && !window._lastAdminOverview) {
+            triageTitleEl.innerText = t("admin_load_error");
+        }
         const host = document.getElementById("adm-overview-error");
         if (host) admStateError(host, "loadAdminData()");
     };
@@ -853,7 +858,7 @@ async function loadAdminData() {
     const aDet = document.getElementById("adm-analytics-card");
     if (aDet && aDet.open) loadAdminAnalytics(30);
     try {
-        const resStats = await fetchWithTimeout("/api/admin/overview", { headers: getAuthHeaders() });
+        const resStats = await fetchWithTimeout("/api/admin/overview", { headers: getAuthHeaders() }, 20000);
         if (resStats.ok) {
             admOverviewClear();
             renderAdminOverview(await resStats.json());
@@ -5411,7 +5416,8 @@ function renderAdminLocalCpuTts(lt) {
         "adm-local-tts-breaker-val",
         breakerOpen ? _admL("ခေတ္တပိတ်", "Open") : _admL("ကောင်းမွန်", "Closed")
     );
-    const errTxt = lt.last_error ? String(lt.last_error).slice(0, 40) : `mode ${mode}`;
+    const rawErr = br.last_error || lt.last_error;
+    const errTxt = rawErr ? String(rawErr).slice(0, 40) : `mode ${mode}`;
     setTxt("adm-local-tts-breaker-sub", errTxt);
     const p50 = Math.round(Number(td.warm_latency_p50_ms || 0));
     const p95 = Math.round(Number(td.warm_latency_p95_ms || 0));

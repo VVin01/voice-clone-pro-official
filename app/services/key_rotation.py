@@ -1444,7 +1444,8 @@ def collect_gemini_key_pool(env: Mapping[str, str] | None = None) -> list[tuple[
 GROQ_TEXT_PROVIDER = "groq_text"
 GROQ_TEXT_MODEL = "qwen/qwen3.8-27b"
 GROQ_TEXT_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_FREE_TPM_CAP = 12000
+# Verified from live Groq response headers for qwen/qwen3.8-27b free tier (8,000 TPM).
+GROQ_FREE_TPM_CAP = 8000
 _GROQ_TEXT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -1452,7 +1453,7 @@ _GROQ_TEXT_USER_AGENT = (
 
 
 class GroqPromptTooLargeError(RuntimeError):
-    """Raised when a prompt exceeds Groq's per-minute token cap (~12K TPM)."""
+    """Raised when a prompt exceeds Groq's per-minute token cap (8K TPM)."""
 
 
 def estimate_prompt_tokens(prompt: str) -> int:
