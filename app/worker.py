@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 import time
 from typing import Any
 import wave
@@ -1322,6 +1323,16 @@ async def _complete_synthesized_voice_job(
                 _cleanup_staged_clone_completion(job_id)
                 return False, False
 
+            if db_status == JobStatus.FAILED.value:
+                logger.warning(
+                    "clone_worker_aborted job=%s reason=already_failed_before_completion db_status=FAILED slice=0/0",
+                    job_id,
+                )
+                await _end_clean_readonly_txn(session)
+                _sync_job_scalars(job, {"status": JobStatus.FAILED.value})
+                _cleanup_staged_clone_completion(job_id)
+                return False, False
+
             if db_status == JobStatus.SUCCESS.value:
                 meta["billed"] = True
                 meta["success_committed"] = True
@@ -1372,6 +1383,16 @@ async def _complete_synthesized_voice_job(
                             await refund_job_seconds(session, user_id, job_id)
                     await session.commit()
                     _sync_job_scalars(job, {"status": JobStatus.CANCELLED.value})
+                    _cleanup_staged_clone_completion(job_id)
+                    return False, False
+
+                if post_sync_status == JobStatus.FAILED.value:
+                    logger.warning(
+                        "clone_worker_aborted job=%s reason=already_failed_after_sync db_status=FAILED slice=0/0",
+                        job_id,
+                    )
+                    await _end_clean_readonly_txn(session)
+                    _sync_job_scalars(job, {"status": JobStatus.FAILED.value})
                     _cleanup_staged_clone_completion(job_id)
                     return False, False
 
@@ -1701,31 +1722,173 @@ async def _complete_synthesized_voice_job(
     return True, False
 
 
-async def _probe_job_cancelled_fresh(job_id: str) -> bool:
+CLONE_STALE_INACTIVITY_S: float = 600.0
+CLONE_SLICE_INACTIVITY_S: float = 600.0
+_CLONE_ABORT_CLEANUP_GRACE_S: float = 5.0
+_TERMINAL_JOB_STATUSES = frozenset(
+    {
+        JobStatus.CANCELLED.value,
+        JobStatus.FAILED.value,
+        JobStatus.SUCCESS.value,
+    }
+)
+
+_ACTIVE_CLONE_LOCK = threading.Lock()
+_ACTIVE_CLONE_LEASES: dict[str, float] = {}
+
+
+class _CloneSliceInactivityTimeoutError(RuntimeError):
+    """Raised when a clone job makes zero slice progress past ``CLONE_SLICE_INACTIVITY_S``.
+
+    Deliberately NOT a ``TimeoutError`` so it cannot be confused with HF ZeroGPU
+    ``TimeoutError`` congestion exceptions (in Python 3.11+, ``asyncio.TimeoutError is TimeoutError``).
+    """
+
+
+class _CloneEscalateToGpuSignal(RuntimeError):
+    """Phase C1 Trigger 2: raised inside `_synthesize_voxcpm_voice_job` when a Paid
+    HF clone job hits a degradation streak (2 consecutive legacy-fallback slices, or
+    >=8 quota refusals / >=45 s refusal wall on a single slice) with slices remaining.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        completed_slices: int = 0,
+        total_slices: int = 0,
+    ) -> None:
+        self.reason = str(reason or "degradation_streak")
+        self.completed_slices = int(completed_slices or 0)
+        self.total_slices = int(total_slices or 0)
+        super().__init__(f"clone_escalate_gpu[{self.reason}]")
+
+
+class _CloneJobAbortedError(RuntimeError):
+    """Raised inside ``_synthesize_voxcpm_voice_job`` when the job is aborted
+    (deadline ``abort_event`` or terminal DB status ``CANCELLED`` / ``FAILED`` / ``SUCCESS``).
+
+    Deliberately NOT a ``TimeoutError`` and contains zero HF congestion markers.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        db_status: str | None = None,
+        slice_idx: int = 0,
+        slices_total: int = 0,
+    ) -> None:
+        self.reason = str(reason or "aborted")
+        self.db_status = str(db_status) if db_status else None
+        self.slice_idx = int(slice_idx or 0)
+        self.slices_total = int(slices_total or 0)
+        super().__init__(f"clone_worker_aborted[{self.reason}]")
+
+
+def register_active_clone_job(job_id: str, *, now_ts: float | None = None) -> None:
+    ts = time.time() if now_ts is None else float(now_ts)
+    with _ACTIVE_CLONE_LOCK:
+        _ACTIVE_CLONE_LEASES[str(job_id)] = ts
+
+
+def touch_active_clone_job(job_id: str, *, now_ts: float | None = None) -> None:
+    ts = time.time() if now_ts is None else float(now_ts)
+    with _ACTIVE_CLONE_LOCK:
+        if str(job_id) in _ACTIVE_CLONE_LEASES:
+            _ACTIVE_CLONE_LEASES[str(job_id)] = ts
+
+
+def unregister_active_clone_job(job_id: str) -> None:
+    with _ACTIVE_CLONE_LOCK:
+        _ACTIVE_CLONE_LEASES.pop(str(job_id), None)
+
+
+def is_clone_executor_alive(
+    job_id: str,
+    *,
+    now_ts: float | None = None,
+    inactivity_seconds: float = CLONE_STALE_INACTIVITY_S,
+) -> bool:
+    """True when ``job_id`` has positive clone liveness evidence: an active
+    in-process worker lease OR a ``dp_refs/<job_id>/manifest.json`` modified
+    within ``inactivity_seconds`` (mirroring Recap's ``_is_recap_executor_alive``)."""
+    now = time.time() if now_ts is None else float(now_ts)
+    inact = max(1.0, float(inactivity_seconds))
+    jid = str(job_id)
+    with _ACTIVE_CLONE_LOCK:
+        lease_ts = _ACTIVE_CLONE_LEASES.get(jid)
+    if lease_ts is not None and (now - lease_ts) < inact:
+        return True
+    try:
+        manifest_path = settings.storage_root / "dp_refs" / jid / "manifest.json"
+        if manifest_path.is_file():
+            mt = float(manifest_path.stat().st_mtime)
+            if (now - mt) < inact:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+async def _probe_job_status_fresh(job_id: str) -> str | None:
     try:
         async with AsyncSessionLocal() as s_chk:
             st = (
                 await s_chk.execute(select(Job.status).where(Job.id == str(job_id)))
             ).scalar_one_or_none()
-            return st == JobStatus.CANCELLED.value
+            return str(st) if st is not None else None
     except Exception:
-        return False
+        return None
 
 
-def _make_gpu_cancel_checker(loop: asyncio.AbstractEventLoop, job_id: str):
-    """Thread-safe throttled cancel check so an in-flight RunPod slice calls /cancel."""
+async def _probe_job_cancelled_fresh(job_id: str) -> bool:
+    st = await _probe_job_status_fresh(job_id)
+    return st == JobStatus.CANCELLED.value
+
+
+def _make_clone_terminal_checker(
+    loop: asyncio.AbstractEventLoop,
+    job_id: str,
+    *,
+    min_interval_s: float = 0.0,
+):
+    """Thread-safe DB status probe returning a terminal status string
+    (``CANCELLED`` | ``FAILED`` | ``SUCCESS``) or ``None`` while active/unknown."""
     last_probe = [0.0]
 
-    def _chk() -> bool:
-        now_m = time.monotonic()
-        if (now_m - last_probe[0]) < 5.0:
-            return False
-        last_probe[0] = now_m
+    def _chk() -> str | None:
+        if min_interval_s > 0.0:
+            now_m = time.monotonic()
+            if (now_m - last_probe[0]) < min_interval_s:
+                return None
+            last_probe[0] = now_m
         try:
-            fut = asyncio.run_coroutine_threadsafe(_probe_job_cancelled_fresh(str(job_id)), loop)
-            return bool(fut.result(timeout=2.0))
+            fut = asyncio.run_coroutine_threadsafe(_probe_job_status_fresh(str(job_id)), loop)
+            st = fut.result(timeout=2.0)
+            if st in _TERMINAL_JOB_STATUSES:
+                return st
+            return None
         except Exception:
-            return False
+            return None
+
+    return _chk
+
+
+def _make_gpu_cancel_checker(
+    loop: asyncio.AbstractEventLoop,
+    job_id: str,
+    *,
+    abort_event: threading.Event | None = None,
+):
+    """Thread-safe throttled terminal check so an in-flight RunPod slice calls /cancel
+    on ``CANCELLED``, ``FAILED``, ``SUCCESS``, or ``abort_event``."""
+    term_chk = _make_clone_terminal_checker(loop, job_id, min_interval_s=5.0)
+
+    def _chk() -> bool:
+        if abort_event is not None and abort_event.is_set():
+            return True
+        return term_chk() is not None
 
     return _chk
 
@@ -1751,6 +1914,10 @@ def _synthesize_voxcpm_voice_job(
     route: str | None = None,
     gpu_route_ctx: dict[str, Any] | None = None,
     user_id: int | None = None,
+    abort_event: threading.Event | None = None,
+    terminal_status_check: Any = None,
+    progress_heartbeat: Any = None,
+    allow_hf_gpu_reescalation: bool = False,
 ) -> Path:
     """Batch CH + Prosody Phase 1 + HF Pool Phase 1: VoxCPM synthesis for a voice-clone job.
 
@@ -1857,12 +2024,54 @@ def _synthesize_voxcpm_voice_job(
     if _accepts_allow_fb:
         # Part 2 (#1): Edge/persona fallback is unconditionally forbidden on clone paths.
         _dp_kwargs["allow_fallback"] = False
+    if abort_event is not None and _accepts_var_kw:
+        _dp_kwargs["abort_event"] = abort_event
     if _is_gpu_route and _accepts_route:
         _dp_kwargs["route"] = "gpu"
         if gpu_route_ctx is not None and _accepts_var_kw:
             _dp_kwargs["gpu_route_ctx"] = gpu_route_ctx
             if callable(gpu_route_ctx.get("cancel_check")):
                 _dp_kwargs["gpu_cancel_check"] = gpu_route_ctx["cancel_check"]
+
+    _vox_aborted_cls = getattr(_vx_mod, "VoxCPMAbortedError", None)
+
+    def _check_abort_or_terminal(slice_idx: int, total_slices: int) -> None:
+        if abort_event is not None and abort_event.is_set():
+            logger.warning(
+                "clone_worker_aborted job=%s reason=abort_event db_status=unknown slice=%d/%d",
+                job_id,
+                slice_idx,
+                total_slices,
+            )
+            raise _CloneJobAbortedError(
+                "abort_event",
+                db_status=None,
+                slice_idx=slice_idx,
+                slices_total=total_slices,
+            )
+        if callable(terminal_status_check):
+            term_st = terminal_status_check()
+            if term_st:
+                logger.warning(
+                    "clone_worker_aborted job=%s reason=db_terminal db_status=%s slice=%d/%d",
+                    job_id,
+                    term_st,
+                    slice_idx,
+                    total_slices,
+                )
+                raise _CloneJobAbortedError(
+                    "db_terminal",
+                    db_status=str(term_st),
+                    slice_idx=slice_idx,
+                    slices_total=total_slices,
+                )
+
+    def _is_abort_exc(exc: BaseException) -> bool:
+        if isinstance(exc, _CloneJobAbortedError):
+            return True
+        if _vox_aborted_cls is not None and isinstance(exc, _vox_aborted_cls):
+            return True
+        return False
 
     def _call_unit_with_bounded_retry(
         call_kw: dict[str, Any], *, req_gate_s: float | None = None
@@ -1876,6 +2085,8 @@ def _synthesize_voxcpm_voice_job(
             return res
         except Exception as exc:
             _sync_home_key_state()
+            if _is_abort_exc(exc):
+                raise
             if checkpoint_progress is not None:
                 checkpoint_progress["pinned_space"] = getattr(engine, "pinned_space", None)
             if (
@@ -1897,7 +2108,11 @@ def _synthesize_voxcpm_voice_job(
                 raise
             backoff_s = float(getattr(_vx_mod, "TRANSIENT_RETRY_BACKOFF_SECONDS", 5.0) or 0.0)
             if backoff_s > 0:
-                time.sleep(backoff_s)
+                if abort_event is not None:
+                    if abort_event.wait(timeout=backoff_s):
+                        raise _CloneJobAbortedError("abort_event")
+                else:
+                    time.sleep(backoff_s)
             try:
                 res_retry = engine.synthesize(**call_kw)
                 return res_retry
@@ -2083,7 +2298,12 @@ def _synthesize_voxcpm_voice_job(
         slice_status_map: dict[int, dict[str, Any]] = dict(saved_slice_status)
         if _is_gpu_route and getattr(engine, "gpu_slice_call_cap", None) is None:
             try:
-                engine.gpu_slice_call_cap = _gpu_mod.slice_call_cap(len(slices))
+                _prior_gpu_calls_cap = max(
+                    0, int((gpu_route_ctx or {}).get("cum_gpu_calls") or 0)
+                )
+                engine.gpu_slice_call_cap = max(
+                    0, _gpu_mod.slice_call_cap(len(slices)) - _prior_gpu_calls_cap
+                )
             except Exception:
                 pass
 
@@ -2156,9 +2376,14 @@ def _synthesize_voxcpm_voice_job(
         corr_dir_sess = output_wav.parent / f"{output_wav.stem}_prosody_corr"
         stitched_wav_sess = output_wav.parent / f"{output_wav.stem}.stitched_raw.wav"
         completed_slices = 0
+        consec_fallback_slices = 0
+        _cur_engine_origin = "gpu" if _is_gpu_route else "hf"
+        _manifest_had_gpu_reroute = bool((manifest or {}).get("gpu_rerouted"))
+        _prior_restored_slices = 0
 
         try:
             for idx, slice_text in enumerate(slices, 1):
+                _check_abort_or_terminal(idx, len(slices))
                 saved_st = saved_slice_status.get(idx)
                 if checkpoint_dir is not None:
                     ckpt_slice_file = checkpoint_dir / f"slice{idx:02d}.wav"
@@ -2170,12 +2395,19 @@ def _synthesize_voxcpm_voice_job(
                         shutil.copy2(ckpt_slice_file, part_s)
                         assembled_parts.append(part_s)
                         assembled_texts.append(slice_text)
+                        _restored_origin = (
+                            saved_st.get("engine_origin")
+                            if isinstance(saved_st, dict) and saved_st.get("engine_origin")
+                            else ("gpu" if _manifest_had_gpu_reroute else None)
+                        )
                         slice_status_map[idx] = {
                             "index": idx,
                             "completed": True,
                             "fell_back": False,
                             "sub_chunks": [],
+                            **({"engine_origin": _restored_origin} if _restored_origin else {}),
                         }
+                        _prior_restored_slices += 1
                         completed_slices = idx
                         if checkpoint_progress is not None:
                             checkpoint_progress["completed_units"] = idx
@@ -2219,6 +2451,8 @@ def _synthesize_voxcpm_voice_job(
                             continue
 
                 part_s = output_wav.parent / f"{output_wav.stem}.slice{idx:02d}.wav"
+                _pre_q_ref = int(getattr(engine, "quota_refusals", 0) or 0)
+                _pre_ref_wall = float(getattr(engine, "refusal_wall_s", 0.0) or 0.0)
                 slice_gate_s = (
                     None
                     if _is_gpu_route
@@ -2285,11 +2519,28 @@ def _synthesize_voxcpm_voice_job(
                         "completed": True,
                         "fell_back": False,
                         "sub_chunks": [],
+                        "engine_origin": _cur_engine_origin,
                     }
                     assembled_parts.append(part_s)
                     assembled_texts.append(slice_text)
+                    consec_fallback_slices = 0
                 except Exception as exc_sess:
                     part_s.unlink(missing_ok=True)
+                    if _is_abort_exc(exc_sess):
+                        if not isinstance(exc_sess, _CloneJobAbortedError):
+                            logger.warning(
+                                "clone_worker_aborted job=%s reason=%s db_status=unknown slice=%d/%d",
+                                job_id,
+                                getattr(exc_sess, "reason", "abort_event"),
+                                idx,
+                                len(slices),
+                            )
+                            raise _CloneJobAbortedError(
+                                getattr(exc_sess, "reason", "abort_event"),
+                                slice_idx=idx,
+                                slices_total=len(slices),
+                            ) from None
+                        raise
                     # Trap #4: disable <=385-char legacy-chunk slice fallback on the GPU route
                     # so a failing endpoint never amplifies billing; go straight to re-route.
                     if _is_gpu_route or isinstance(
@@ -2320,6 +2571,7 @@ def _synthesize_voxcpm_voice_job(
                     fb_parts_for_slice: list[Path] = []
                     try:
                         for fb_i, fb_txt in enumerate(fb_chunks, 1):
+                            _check_abort_or_terminal(idx, len(slices))
                             part_fb = output_wav.parent / f"{output_wav.stem}.slice{idx:02d}.fb{fb_i:02d}.wav"
                             fb_kw: dict[str, Any] = {
                                 "text": fb_txt,
@@ -2348,9 +2600,24 @@ def _synthesize_voxcpm_voice_job(
                                 fb_kw,
                             )
                             fb_parts_for_slice.append(part_fb)
-                    except Exception:
+                    except Exception as exc_fb:
                         for p_tmp in fb_parts_for_slice:
                             p_tmp.unlink(missing_ok=True)
+                        if _is_abort_exc(exc_fb):
+                            if not isinstance(exc_fb, _CloneJobAbortedError):
+                                logger.warning(
+                                    "clone_worker_aborted job=%s reason=%s db_status=unknown slice=%d/%d",
+                                    job_id,
+                                    getattr(exc_fb, "reason", "abort_event"),
+                                    idx,
+                                    len(slices),
+                                )
+                                raise _CloneJobAbortedError(
+                                    getattr(exc_fb, "reason", "abort_event"),
+                                    slice_idx=idx,
+                                    slices_total=len(slices),
+                                ) from None
+                            raise
                         _persist_session_checkpoint(completed_slices)
                         if checkpoint_progress is not None:
                             checkpoint_progress["completed_units"] = completed_slices
@@ -2374,23 +2641,76 @@ def _synthesize_voxcpm_voice_job(
                         "completed": True,
                         "fell_back": True,
                         "sub_chunks": list(fb_chunks),
+                        "engine_origin": _cur_engine_origin,
                     }
+                    consec_fallback_slices += 1
                     assembled_parts.extend(fb_parts_for_slice)
                     assembled_texts.extend(fb_chunks)
 
                 completed_slices = idx
                 _persist_session_checkpoint(completed_slices)
+                if callable(progress_heartbeat):
+                    try:
+                        progress_heartbeat()
+                    except Exception:
+                        pass
                 if checkpoint_progress is not None:
                     checkpoint_progress["completed_units"] = idx
                     checkpoint_progress["pinned_space"] = getattr(engine, "pinned_space", None)
                     checkpoint_progress["session_fallback_used"] = bool(session_fallback_used)
                     checkpoint_progress["remaining_gpu_s"] = _rem_session_gpu_s(idx)
 
+                # Phase C1 Trigger 2 (F3): runtime HF degradation streak -> checkpoint &
+                # signal Paid worker to re-escalate remaining slices onto RunPod GPU.
+                if (
+                    allow_hf_gpu_reescalation
+                    and (not _is_gpu_route)
+                    and str(tier or "free").strip().lower() == "paid"
+                    and idx < len(slices)
+                ):
+                    _delta_q_ref = int(getattr(engine, "quota_refusals", 0) or 0) - _pre_q_ref
+                    _delta_ref_wall = (
+                        float(getattr(engine, "refusal_wall_s", 0.0) or 0.0) - _pre_ref_wall
+                    )
+                    if consec_fallback_slices >= 2:
+                        raise _CloneEscalateToGpuSignal(
+                            "fallback_streak",
+                            completed_slices=idx,
+                            total_slices=len(slices),
+                        )
+                    if _delta_q_ref >= 8:
+                        raise _CloneEscalateToGpuSignal(
+                            "quota_refusal_spike",
+                            completed_slices=idx,
+                            total_slices=len(slices),
+                        )
+                    if _delta_ref_wall >= 45.0:
+                        raise _CloneEscalateToGpuSignal(
+                            "refusal_wall_spike",
+                            completed_slices=idx,
+                            total_slices=len(slices),
+                        )
+
+            _check_abort_or_terminal(len(slices), len(slices))
             pinned_sp_str = str(getattr(engine, "pinned_space", None) or "none")
             space_fam_switched = bool(getattr(engine, "space_family_switched", False))
             speed_tempo = resolve_speed_tempo(speed)
+            _slice_origins = {
+                str(st_item.get("engine_origin"))
+                for st_item in slice_status_map.values()
+                if isinstance(st_item, dict) and st_item.get("engine_origin")
+            }
+            engine_switched = (
+                len(_slice_origins) > 1
+                or (
+                    _manifest_had_gpu_reroute
+                    and (not _is_gpu_route)
+                    and _prior_restored_slices > 0
+                )
+                or bool((gpu_route_ctx or {}).get("engine_switched"))
+            )
 
-            if not session_fallback_used:
+            if not (session_fallback_used or engine_switched):
                 # Part 5: NO slice fell back -> SKIP Phase 2 prosody pass entirely (mastering only).
                 if len(assembled_parts) == 1:
                     master_voxcpm_audio(
@@ -2536,7 +2856,7 @@ def _synthesize_voxcpm_voice_job(
                     prosody_res.space_family_switched,
                     True,
                     len(slices),
-                    True,
+                    bool(session_fallback_used),
                     pinned_sp_str,
                     dict(getattr(engine, "space_timeouts", None) or {}),
                     int(getattr(engine, "quota_refusals", 0) or 0),
@@ -2616,6 +2936,7 @@ def _synthesize_voxcpm_voice_job(
         extra_prompt_kw["prompt_text"] = reference_transcript
 
     if len(chunks) <= 1:
+        _check_abort_or_terminal(1, 1)
         single_kw = {
             "text": text,
             "output_wav": output_wav,
@@ -2672,6 +2993,7 @@ def _synthesize_voxcpm_voice_job(
 
     try:
         for idx, chunk in enumerate(chunks, 1):
+            _check_abort_or_terminal(idx, len(chunks))
             part = output_wav.parent / f"{output_wav.stem}.chunk{idx:02d}.wav"
             ckpt_chunk_file = (
                 checkpoint_dir / f"chunk{idx:02d}.wav" if checkpoint_dir is not None else None
@@ -2753,10 +3075,17 @@ def _synthesize_voxcpm_voice_job(
                     pass
             completed_so_far = idx
             _persist_checkpoint(completed_so_far)
+            if callable(progress_heartbeat):
+                try:
+                    progress_heartbeat()
+                except Exception:
+                    pass
             if checkpoint_progress is not None:
                 checkpoint_progress["completed_units"] = idx
                 checkpoint_progress["pinned_space"] = getattr(engine, "pinned_space", None)
             parts.append(part)
+
+        _check_abort_or_terminal(len(chunks), len(chunks))
 
         # Part 6: Re-scored retry pass across raw chunks (<=2/job, <=1/chunk, Normal band >40% only),
         # ranked worst-scoring first against the global job/reference anchor.
@@ -3253,6 +3582,9 @@ async def process_single_job(
     _gpu_cost_usd_final: float | None = None
     _gpu_reported_s_final: float = 0.0
     _gpu_calls_final: int = 0
+    _abort_event = threading.Event()
+    _synth_exec_fut: asyncio.Future[Any] | None = None
+    _clone_lease_registered = False
     _dp_is_admin = settings.is_admin(user_id)
     _dp_paid = bool(
         _dp_is_admin
@@ -3675,555 +4007,1072 @@ async def process_single_job(
                 }
 
                 _vox_t0 = time.monotonic()
+                register_active_clone_job(str(job.id))
+                _clone_lease_registered = True
+                _gpu_stay_retries = max(0, int(_persisted_gr.get("gpu_stay_retries") or 0))
+                _gpu_later_cap_override_s: float | None = None
+                _gpu_valve_wait_override_s: float | None = None
+                if _gpu_stay_retries > 0:
+                    _gpu_later_cap_override_s = _gpu_mod.GPU_STAY_LATER_CAP_S
+                    _gpu_valve_wait_override_s = _gpu_mod.GPU_STAY_VALVE_CAP_S
+
                 try:
-                    loop = asyncio.get_running_loop()
-                    _gpu_ctx: dict[str, Any] | None = None
-                    if _use_gpu_route:
-                        _gpu_ctx = {
-                            "user_id": job.user_id,
-                            "is_paid": _dp_paid,
-                            "is_admin": _dp_is_admin,
-                            "claim_wait_s": _claim_wait_s,
-                            "cancel_check": _make_gpu_cancel_checker(loop, str(job.id)),
-                        }
-                    await loop.run_in_executor(
-                        None,
-                        functools.partial(
-                            _synthesize_voxcpm_voice_job,
-                            engine_inst,
-                            job_id=str(job.id),
-                            text=clean_text,
-                            output_wav=converted_wav_path,
-                            reference_wav=ref_wav,
-                            control_instruction=control_instruction,
-                            preset_voice=getattr(job, "preset_voice", None),
-                            speed=job.speed_preset or DEFAULT_SPEED,
-                            progress_cb=tracker.set_custom_note,
-                            reference_transcript=reference_transcript,
-                            reference_seconds=reference_seconds,
-                            tier="paid" if _dp_paid else "free",
-                            allow_fallback=False,
-                            gender_preset=_job_gender,
-                            checkpoint_dir=_ckpt_dir,
-                            checkpoint_progress=_ckpt_progress,
-                            route="gpu" if _use_gpu_route else None,
-                            gpu_route_ctx=_gpu_ctx,
-                            user_id=job.user_id,
-                        ),
-                    )
-                    if _hf_in_flight_acquired:
-                        _hf_ledger.release_in_flight_gpu(str(job.id))
-                        _hf_in_flight_acquired = False
-                    if _use_gpu_route:
-                        from app.services import free_gpu_overflow as _free_gpu_paid_ts
+                    while True:
+                        try:
+                            import inspect as _worker_inspect
 
-                        _free_gpu_paid_ts.record_paid_gpu_finished_ts()
-                        _done_sl = int(getattr(engine_inst, "gpu_slices_completed", 0) or 0)
-                        _calls_sl = int(getattr(engine_inst, "gpu_slice_calls_made", 0) or 0)
-                        _rep_s = float(getattr(engine_inst, "gpu_reported_s_total", 0.0) or 0.0)
-                        _exec_s = float(getattr(engine_inst, "gpu_execution_s_total", 0.0) or 0.0)
-                        _delay_s = float(getattr(engine_inst, "gpu_delay_s_total", 0.0) or 0.0)
-                        _cold_s = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
-                        _cost_usd = _gpu_mod.job_cost_estimate_usd(_exec_s, _cold_s)
-                        _gpu_cost_usd_final = _cost_usd
-                        _gpu_reported_s_final = _rep_s
-                        _gpu_calls_final = max(1, _calls_sl)
-                        logger.info(
-                            "gpu_job_summary job=%s user=%s outcome=completed gpu_rerouted=False "
-                            "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
-                            "execution_s=%.3f delay_s=%.3f cold_start_s=%.2f cost_est_usd=%.6f "
-                            "reroute_reason=none",
-                            job.id,
-                            job.user_id,
-                            _done_sl,
-                            _est_units,
-                            _calls_sl,
-                            _rep_s,
-                            _exec_s,
-                            _delay_s,
-                            _cold_s,
-                            _cost_usd,
-                        )
-                    elif _was_gpu_rerouted:
-                        logger.info(
-                            "gpu_job_summary job=%s user=%s outcome=completed_on_hf gpu_rerouted=True "
-                            "reroute_reason=%s",
-                            job.id,
-                            job.user_id,
-                            _prior_reroute_reason or "unavailable",
-                        )
-                except Exception as e_vox:
-                    _hk_persona_rescued = False
-                    if _hf_in_flight_acquired:
-                        _hf_ledger.release_in_flight_gpu(str(job.id))
-                        _hf_in_flight_acquired = False
+                            loop = asyncio.get_running_loop()
+                            _last_progress_mono = [time.monotonic()]
 
-                    # §4.3: GPU availability/capacity failure -> RUNNING to QUEUED with
-                    # sticky route=hf (D8), preserving finished slices & reference audio;
-                    # placed BEFORE the generic ZeroGPU capacity/congestion classifier.
-                    if isinstance(e_vox, _gpu_mod.GpuUnavailableError):
-                        if await _voice_job_cancelled(session, job):
-                            _gpu_mod.clear_job_rerouted(str(job.id))
-                            if not settings.is_admin(job.user_id):
-                                res_ref = await refund_or_release_job(
-                                    session, job.user_id, str(job.id), reason="USER_CANCELLED"
+                            def _progress_hb() -> None:
+                                _last_progress_mono[0] = time.monotonic()
+                                touch_active_clone_job(str(job.id))
+
+                            _terminal_chk = _make_clone_terminal_checker(loop, str(job.id), min_interval_s=0.0)
+                            _gpu_ctx: dict[str, Any] | None = None
+                            if _use_gpu_route:
+                                _gpu_ctx = {
+                                    "user_id": job.user_id,
+                                    "is_paid": _dp_paid,
+                                    "is_admin": _dp_is_admin,
+                                    "claim_wait_s": _claim_wait_s,
+                                    "cum_gpu_calls": max(
+                                        0, int(_persisted_gr.get("cum_gpu_calls") or 0)
+                                    ),
+                                    "engine_switched": bool(
+                                        int(_persisted_gr.get("hops") or 0) >= 1
+                                        and _prev_done > 0
+                                    ),
+                                    "cancel_check": _make_gpu_cancel_checker(
+                                        loop, str(job.id), abort_event=_abort_event
+                                    ),
+                                }
+                                if _gpu_later_cap_override_s is not None:
+                                    _gpu_ctx["later_slice_cap_override_s"] = _gpu_later_cap_override_s
+                                if _gpu_valve_wait_override_s is not None:
+                                    _gpu_ctx["valve_wait_override_s"] = _gpu_valve_wait_override_s
+                            _allow_hf_reesc = False
+                            if (not _use_gpu_route) and _dp_paid:
+                                _allow_hf_reesc, _ = _gpu_mod.can_reescalate_to_gpu(
+                                    _persisted_gr,
+                                    user_id=job.user_id,
+                                    is_paid=True,
+                                    is_admin=_dp_is_admin,
+                                    trigger="degradation_streak",
+                                    check_live_health=False,
                                 )
-                                if not res_ref.get("found"):
-                                    from app.services.ledger import refund_job_seconds
-                                    await refund_job_seconds(session, job.user_id, str(job.id))
-                                await session.commit()
-                            return False
-
-                        _src_path = getattr(job, "source_audio_path", None)
-                        if _src_path and Path(_src_path).is_file() and "temp" in str(_src_path):
-                            _dp_ref_dir = settings.storage_root / "dp_refs"
-                            _dp_ref_dir.mkdir(parents=True, exist_ok=True)
-                            _dp_ref_copy = _dp_ref_dir / f"{job.id}{Path(_src_path).suffix or '.wav'}"
-                            shutil.copy2(_src_path, _dp_ref_copy)
-                            job.source_audio_path = str(_dp_ref_copy)
-
-                        _done_gpu_u = int(
-                            _ckpt_progress.get("completed_units")
-                            or getattr(engine_inst, "gpu_slices_completed", 0)
-                            or 0
-                        )
-                        _tot_gpu_u = max(
-                            1, int(_ckpt_progress.get("total_units") or _est_units or 1)
-                        )
-                        _gpu_mod.mark_job_rerouted_to_hf(
-                            str(job.id),
-                            e_vox.kind,
-                            slices_on_gpu=_done_gpu_u,
-                        )
-                        if (_ckpt_dir / "manifest.json").is_file():
+                            _synth_call_kw: dict[str, Any] = dict(
+                                job_id=str(job.id),
+                                text=clean_text,
+                                output_wav=converted_wav_path,
+                                reference_wav=ref_wav,
+                                control_instruction=control_instruction,
+                                preset_voice=getattr(job, "preset_voice", None),
+                                speed=job.speed_preset or DEFAULT_SPEED,
+                                progress_cb=tracker.set_custom_note,
+                                reference_transcript=reference_transcript,
+                                reference_seconds=reference_seconds,
+                                tier="paid" if _dp_paid else "free",
+                                allow_fallback=False,
+                                gender_preset=_job_gender,
+                                checkpoint_dir=_ckpt_dir,
+                                checkpoint_progress=_ckpt_progress,
+                                route="gpu" if _use_gpu_route else None,
+                                gpu_route_ctx=_gpu_ctx,
+                                user_id=job.user_id,
+                            )
                             try:
-                                _mf = json.loads((_ckpt_dir / "manifest.json").read_text(encoding="utf-8"))
-                                _mf["gpu_rerouted"] = True
-                                _mf["gpu_reroute_reason"] = e_vox.kind
-                                (_ckpt_dir / "manifest.json").write_text(
-                                    json.dumps(_mf, ensure_ascii=False), encoding="utf-8"
+                                _sv_sig = _worker_inspect.signature(_synthesize_voxcpm_voice_job)
+                                _sv_var = any(
+                                    p.kind == _worker_inspect.Parameter.VAR_KEYWORD
+                                    for p in _sv_sig.parameters.values()
                                 )
+                                if _sv_var or "abort_event" in _sv_sig.parameters:
+                                    _synth_call_kw["abort_event"] = _abort_event
+                                if _sv_var or "terminal_status_check" in _sv_sig.parameters:
+                                    _synth_call_kw["terminal_status_check"] = _terminal_chk
+                                if _sv_var or "progress_heartbeat" in _sv_sig.parameters:
+                                    _synth_call_kw["progress_heartbeat"] = _progress_hb
+                                if _sv_var or "allow_hf_gpu_reescalation" in _sv_sig.parameters:
+                                    _synth_call_kw["allow_hf_gpu_reescalation"] = _allow_hf_reesc
                             except Exception:
                                 pass
 
-                        _exec_s_part_pre = float(getattr(engine_inst, "gpu_execution_s_total", 0.0) or 0.0)
-                        _cold_s_part_pre = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
-                        _rep_s_part_pre = float(getattr(engine_inst, "gpu_reported_s_total", 0.0) or 0.0)
-                        _calls_part_pre = int(getattr(engine_inst, "gpu_slice_calls_made", 0) or 0)
-                        _cost_part_pre = _gpu_mod.job_cost_estimate_usd(_exec_s_part_pre, _cold_s_part_pre)
-                        if _done_gpu_u > 0 and _cost_part_pre > 0.0:
-                            await record_cost_telemetry(
-                                session,
-                                job_id=str(job.id),
-                                user_id=job.user_id,
-                                provider="runpod",
-                                model_name=str(getattr(model, "name", "VoxCPM") or "VoxCPM"),
-                                requests_count=max(1, _calls_part_pre),
-                                audio_seconds=0.0,
-                                runtime_seconds=_rep_s_part_pre,
-                                usd_override=_cost_part_pre,
-                                cost_basis="runpod_reconciled",
+                            _synth_exec_fut = loop.run_in_executor(
+                                None,
+                                functools.partial(
+                                    _synthesize_voxcpm_voice_job,
+                                    engine_inst,
+                                    **_synth_call_kw,
+                                ),
                             )
-
-                        _new_gr_json = _gpu_mod.dump_gpu_route_state(
-                            {
-                                **_persisted_gr,
-                                "route": "hf",
-                                "reroute_reason": e_vox.kind,
-                                "slices_on_gpu": _done_gpu_u,
-                            }
-                        )
-                        _requeue_res = await session.execute(
-                            update(Job)
-                            .where(Job.id == job.id, Job.status == JobStatus.RUNNING.value)
-                            .values(
-                                status=JobStatus.QUEUED.value,
-                                source_audio_path=getattr(job, "source_audio_path", None),
-                                gpu_route_state=_new_gr_json,
-                            )
-                            .execution_options(synchronize_session=False)
-                        )
-                        job.gpu_route_state = _new_gr_json
-                        if not _requeue_res.rowcount:
-                            await session.rollback()
-                            if await _voice_job_cancelled(session, job):
-                                _gpu_mod.clear_job_rerouted(str(job.id))
-                                if not settings.is_admin(job.user_id):
-                                    res_ref = await refund_or_release_job(
-                                        session, job.user_id, str(job.id), reason="USER_CANCELLED"
+                            _inact_limit = float(CLONE_SLICE_INACTIVITY_S)
+                            while not _synth_exec_fut.done():
+                                _idle_s = time.monotonic() - _last_progress_mono[0]
+                                _rem_inact = _inact_limit - _idle_s
+                                if _rem_inact <= 0.0:
+                                    _abort_event.set()
+                                    logger.error(
+                                        "Voice job %s exceeded %.0fs slice inactivity watchdog; aborting worker thread.",
+                                        job.id,
+                                        _inact_limit,
                                     )
-                                    if not res_ref.get("found"):
-                                        from app.services.ledger import refund_job_seconds
-                                        await refund_job_seconds(session, job.user_id, str(job.id))
-                                    await session.commit()
-                                return False
-                            job.status = JobStatus.QUEUED.value
-                            await session.commit()
-                        else:
-                            await session.commit()
-                            job.status = JobStatus.QUEUED.value
-
-                        gpu_rerouted = True
-                        _exec_s_part = float(getattr(engine_inst, "gpu_execution_s_total", 0.0) or 0.0)
-                        _delay_s_part = float(getattr(engine_inst, "gpu_delay_s_total", 0.0) or 0.0)
-                        _cold_s_part = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
-                        _rep_s_part = float(getattr(engine_inst, "gpu_reported_s_total", 0.0) or 0.0)
-                        _calls_part = int(getattr(engine_inst, "gpu_slice_calls_made", 0) or 0)
-                        _cost_part = _gpu_mod.job_cost_estimate_usd(_exec_s_part, _cold_s_part)
-                        logger.info(
-                            "gpu_job_summary job=%s user=%s outcome=rerouted_to_hf gpu_rerouted=True "
-                            "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
-                            "execution_s=%.3f delay_s=%.3f cold_start_s=%.2f cost_est_usd=%.6f "
-                            "reroute_reason=%s",
-                            job.id,
-                            job.user_id,
-                            _done_gpu_u,
-                            _tot_gpu_u,
-                            _calls_part,
-                            _rep_s_part,
-                            _exec_s_part,
-                            _delay_s_part,
-                            _cold_s_part,
-                            _cost_part,
-                            e_vox.kind,
-                        )
-                        return False
-
-                    _is_cap_err = (
-                        isinstance(e_vox, VoxCPMQuotaExhaustedError)
-                        or is_voxcpm_capacity_or_congestion_error(e_vox)
-                    )
-                    if _dp_paid and _is_cap_err:
-                        _done_u = int(_ckpt_progress.get("completed_units") or _prev_done or 0)
-                        _tot_u = max(1, int(_ckpt_progress.get("total_units") or _est_units or 1))
-                        if is_clone_session_slices_enabled() and float(_ckpt_progress.get("remaining_gpu_s") or 0.0) > 0:
-                            _rem_gpu_s = round(float(_ckpt_progress["remaining_gpu_s"]), 2)
-                        else:
-                            _rem_gpu_s = round(
-                                max(1, _tot_u - _done_u) * _est_gate_s * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER,
-                                2,
-                            )
-                        _pinned_sp = _ckpt_progress.get("pinned_space") or getattr(
-                            engine_inst, "pinned_space", None
-                        )
-                        _dp_repark = bool(
-                            _dp_choice_state
-                            and _dp_choice_state.get("prompt_message_id")
-                        )
-                        _src_path = getattr(job, "source_audio_path", None)
-                        if _src_path and Path(_src_path).is_file() and "temp" in str(_src_path):
-                            _dp_ref_dir = settings.storage_root / "dp_refs"
-                            _dp_ref_dir.mkdir(parents=True, exist_ok=True)
-                            _dp_ref_copy = _dp_ref_dir / f"{job.id}{Path(_src_path).suffix or '.wav'}"
-                            shutil.copy2(_src_path, _dp_ref_copy)
-                            job.source_audio_path = str(_dp_ref_copy)
-
-                        if _dp_repark and _dp_choice_state is not None:
-                            _dp_state = dict(_dp_choice_state)
-                            _dp_state["parked_at"] = time.time()
-                            _dp_state.pop("resumed_at", None)
-                            _dp_state["completed_units"] = _done_u
-                            _dp_state["total_units"] = _tot_u
-                            _dp_state["needed_gpu_s"] = _rem_gpu_s
-                            _dp_state["pinned_space"] = str(_pinned_sp) if _pinned_sp else None
-                            _dp_state["worker_host"] = _vc.current_worker_host()
-                        else:
-                            _dp_state = _vc.new_choice_state(
-                                _vc.KIND_CLONE,
-                                completed_units=_done_u,
-                                total_units=_tot_u,
-                                needed_gpu_s=_rem_gpu_s,
-                                pinned_space=_pinned_sp,
-                                worker_host=_vc.current_worker_host(),
-                            )
-                        job.status = JobStatus.WAITING_CHOICE.value
-                        job.voice_choice_state = _vc.dump_choice_state(_dp_state)
-                        await session.commit()
-                        parked = True
-                        if bot is not None:
-                            if _dp_repark:
-                                await _vc.refresh_choice_prompt(
-                                    bot,
-                                    chat_id=_dp_state.get("prompt_chat_id") or target_chat_id,
-                                    message_id=_dp_state.get("prompt_message_id"),
-                                    job_id=str(job.id),
-                                    kind=_vc.KIND_CLONE,
-                                    lang=lang,
-                                    state=_dp_state,
-                                )
-                            else:
-                                _dp_mid = await _vc.deliver_choice_prompt(
-                                    bot,
-                                    chat_id=target_chat_id,
-                                    message_id=target_msg_id,
-                                    job_id=str(job.id),
-                                    kind=_vc.KIND_CLONE,
-                                    lang=lang,
-                                    state=_dp_state,
-                                )
-                                if _dp_mid:
-                                    _dp_state["prompt_chat_id"] = target_chat_id
-                                    _dp_state["prompt_message_id"] = _dp_mid
-                                    job.voice_choice_state = _vc.dump_choice_state(_dp_state)
-                                    await session.commit()
-                        logger.info(
-                            "Voice job %s parked (WAITING_CHOICE) at chunk %d/%d: %s",
-                            job.id,
-                            _done_u,
-                            _tot_u,
-                            e_vox,
-                        )
-                        _paid_q_refs = int(getattr(engine_inst, "quota_refusals", 0) or 0)
-                        _paid_sp_tos = dict(getattr(engine_inst, "space_timeouts", None) or {})
-                        _paid_reason_tag = (
-                            "quota_exhausted"
-                            if isinstance(e_vox, VoxCPMQuotaExhaustedError)
-                            else ("mixed_congestion" if _paid_q_refs > 0 else "space_timeout")
-                        )
-                        logger.info(
-                            "dp_park_event action=parked tier=paid kind=clone job=%s user=%s reason=%s done_units=%d total_units=%d needed_gpu_s=%.1f space_timeouts=%s quota_refusals=%d repark=%s",
-                            job.id,
-                            job.user_id,
-                            _paid_reason_tag,
-                            _done_u,
-                            _tot_u,
-                            _rem_gpu_s,
-                            _paid_sp_tos,
-                            _paid_q_refs,
-                            _dp_repark,
-                        )
-                        return False
-
-                    if (not _dp_paid) and _is_cap_err:
-                        if await _voice_job_cancelled(session, job):
-                            if not settings.is_admin(job.user_id):
-                                res_ref = await refund_or_release_job(
-                                    session, job.user_id, str(job.id), reason="USER_CANCELLED"
-                                )
-                                if not res_ref.get("found"):
-                                    from app.services.ledger import refund_job_seconds
-                                    await refund_job_seconds(session, job.user_id, str(job.id))
-                                await session.commit()
-                            return False
-
-                        _done_u = int(_ckpt_progress.get("completed_units") or _prev_done or 0)
-                        _tot_u = max(1, int(_ckpt_progress.get("total_units") or _est_units or 1))
-                        _pinned_sp = _ckpt_progress.get("pinned_space") or getattr(
-                            engine_inst, "pinned_space", None
-                        )
-                        if is_clone_session_slices_enabled():
-                            _all_sess_slices = plan_session_slices(clean_text)
-                            _next_slice_txt = (
-                                _all_sess_slices[min(_done_u, len(_all_sess_slices) - 1)]
-                                if _all_sess_slices
-                                else clean_text
-                            )
-                            _next_door_s = float(
-                                _hf_ledger.effective_session_admission_gate_s(
-                                    len(_next_slice_txt), _pinned_sp
-                                )
-                            )
-                            if float(_ckpt_progress.get("remaining_gpu_s") or 0.0) > 0:
-                                _rem_gpu_s = round(float(_ckpt_progress["remaining_gpu_s"]), 2)
-                            else:
-                                _rem_sl = _all_sess_slices[_done_u:] or _all_sess_slices[-1:]
-                                _rem_gpu_s = round(
-                                    sum(_hf_ledger.session_call_gate_s(len(s)) for s in _rem_sl)
-                                    * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER,
-                                    2,
-                                )
-                        else:
-                            _next_door_s = max(
-                                45.0, float(_est_gate_s or _hf_ledger.DEFAULT_SPACE_GATE_S)
-                            )
-                            _rem_gpu_s = round(
-                                max(1, _tot_u - _done_u)
-                                * _est_gate_s
-                                * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER,
-                                2,
-                            )
-
-                        _is_free_cong = is_voxcpm_free_congestion_error(
-                            e_vox, engine_inst, req_gate_s=_next_door_s
-                        )
-                        _free_parked_cnt = 0
-                        if _is_free_cong:
-                            from app.services.queue import (
-                                MAX_GLOBAL_FREE_PARKED_JOBS,
-                                count_free_parked_clone_jobs,
-                            )
-
-                            _free_parked_cnt = await count_free_parked_clone_jobs(session)
-
-                        if _is_free_cong and _free_parked_cnt < MAX_GLOBAL_FREE_PARKED_JOBS:
-                            _dp_repark = bool(
-                                _dp_choice_state
-                                and _dp_choice_state.get("prompt_message_id")
-                            )
-                            _src_path = getattr(job, "source_audio_path", None)
-                            if _src_path and Path(_src_path).is_file() and "temp" in str(_src_path):
-                                _dp_ref_dir = settings.storage_root / "dp_refs"
-                                _dp_ref_dir.mkdir(parents=True, exist_ok=True)
-                                _dp_ref_copy = _dp_ref_dir / f"{job.id}{Path(_src_path).suffix or '.wav'}"
-                                shutil.copy2(_src_path, _dp_ref_copy)
-                                job.source_audio_path = str(_dp_ref_copy)
-
-                            if _dp_choice_state is not None:
-                                _now_park_ts = time.time()
-                                _dp_state = dict(_dp_choice_state)
-                                # §2.2: preserve first_parked_at across re-parks even when prompt_message_id was None;
-                                # backfill from prior parked_at on legacy rows.
-                                if not float(_dp_state.get("first_parked_at") or 0.0):
-                                    _dp_state["first_parked_at"] = float(
-                                        _dp_choice_state.get("parked_at") or _now_park_ts
+                                    raise _CloneSliceInactivityTimeoutError(
+                                        f"Voice job slice inactivity watchdog ({_inact_limit:.0f}s) exceeded"
                                     )
-                                _dp_state["parked_at"] = _now_park_ts
-                                _dp_state.pop("resumed_at", None)
-                                _dp_state["completed_units"] = _done_u
-                                _dp_state["total_units"] = _tot_u
-                                _dp_state["needed_gpu_s"] = _rem_gpu_s
-                                _dp_state["pinned_space"] = str(_pinned_sp) if _pinned_sp else None
-                                _dp_state["worker_host"] = _vc.current_worker_host()
-                                _dp_state["tier"] = _vc.TIER_FREE
-                                _dp_state["park_reason"] = _vc.PARK_REASON_CONGESTION
-                                _dp_state["next_door_s"] = round(_next_door_s, 2)
-                            else:
-                                _dp_state = _vc.new_choice_state(
-                                    _vc.KIND_CLONE,
-                                    completed_units=_done_u,
-                                    total_units=_tot_u,
-                                    needed_gpu_s=_rem_gpu_s,
-                                    pinned_space=_pinned_sp,
-                                    worker_host=_vc.current_worker_host(),
-                                    tier=_vc.TIER_FREE,
-                                    park_reason=_vc.PARK_REASON_CONGESTION,
-                                    next_door_s=_next_door_s,
+                                try:
+                                    await asyncio.wait_for(
+                                        asyncio.shield(_synth_exec_fut),
+                                        timeout=min(5.0, _rem_inact),
+                                    )
+                                except asyncio.TimeoutError:
+                                    continue
+                            _synth_exec_fut.result()
+                            if _hf_in_flight_acquired:
+                                _hf_ledger.release_in_flight_gpu(str(job.id))
+                                _hf_in_flight_acquired = False
+                            if _use_gpu_route:
+                                from app.services import free_gpu_overflow as _free_gpu_paid_ts
+
+                                _free_gpu_paid_ts.record_paid_gpu_finished_ts()
+                                _done_sl = int(getattr(engine_inst, "gpu_slices_completed", 0) or 0)
+                                _calls_sl = int(getattr(engine_inst, "gpu_slice_calls_made", 0) or 0)
+                                _rep_s = float(getattr(engine_inst, "gpu_reported_s_total", 0.0) or 0.0)
+                                _exec_s = float(getattr(engine_inst, "gpu_execution_s_total", 0.0) or 0.0)
+                                _delay_s = float(getattr(engine_inst, "gpu_delay_s_total", 0.0) or 0.0)
+                                _cold_s = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
+                                _pure_q_s = float(getattr(engine_inst, "gpu_pure_queue_wait_s_total", 0.0) or 0.0)
+                                _fail_w_s = float(getattr(engine_inst, "gpu_last_failing_wait_s", 0.0) or 0.0)
+                                _q_lim_s = float(getattr(engine_inst, "gpu_last_queue_limit_s", 0.0) or 0.0)
+                                _rem_v_s = float(getattr(engine_inst, "gpu_last_rem_valve_s", 0.0) or 0.0)
+                                _cold_wks = len(getattr(engine_inst, "gpu_seen_cold_workers", None) or ())
+                                _h_init = int(getattr(engine_inst, "gpu_last_health_init", 0) or 0)
+                                _cost_usd = _gpu_mod.job_cost_estimate_usd(_exec_s, _cold_s)
+                                _gpu_cost_usd_final = _cost_usd
+                                _gpu_reported_s_final = _rep_s
+                                _gpu_calls_final = max(1, _calls_sl)
+                                _cum_sl_done = int(_persisted_gr.get("cum_slices_on_gpu") or 0) + _done_sl
+                                _cum_calls_done = int(_persisted_gr.get("cum_gpu_calls") or 0) + _calls_sl
+                                _cum_cost_done = round(
+                                    float(_persisted_gr.get("cum_gpu_cost_usd") or 0.0) + _cost_usd, 6
                                 )
-                            job.status = JobStatus.WAITING_CHOICE.value
-                            job.voice_choice_state = _vc.dump_choice_state(_dp_state)
-                            await session.commit()
-                            parked = True
-                            if bot is not None:
-                                if _dp_repark:
-                                    await _vc.refresh_choice_prompt(
-                                        bot,
-                                        chat_id=_dp_state.get("prompt_chat_id") or target_chat_id,
-                                        message_id=_dp_state.get("prompt_message_id"),
-                                        job_id=str(job.id),
-                                        kind=_vc.KIND_CLONE,
-                                        lang=lang,
-                                        state=_dp_state,
-                                    )
-                                else:
-                                    _dp_mid = await _vc.deliver_choice_prompt(
-                                        bot,
-                                        chat_id=target_chat_id,
-                                        message_id=target_msg_id,
-                                        job_id=str(job.id),
-                                        kind=_vc.KIND_CLONE,
-                                        lang=lang,
-                                        state=_dp_state,
-                                    )
-                                    if _dp_mid:
-                                        _dp_state["prompt_chat_id"] = target_chat_id
-                                        _dp_state["prompt_message_id"] = _dp_mid
-                                        job.voice_choice_state = _vc.dump_choice_state(_dp_state)
+                                _hop_done = int(_persisted_gr.get("hops") or 0)
+                                logger.info(
+                                    "gpu_job_summary job=%s user=%s outcome=completed gpu_rerouted=False "
+                                    "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
+                                    "execution_s=%.3f delay_s=%.3f pure_queue_wait_s=%.3f failing_call_wait_s=%.3f "
+                                    "queue_limit_s=%.1f claim_wait_s=%.1f rem_valve_s=%.1f cold_start_s=%.2f "
+                                    "cold_workers=%d last_health_init=%d cost_est_usd=%.6f "
+                                    "hop=%d cum_slices_on_gpu=%d cum_gpu_calls=%d cum_gpu_cost_usd=%.6f "
+                                    "reroute_decision=none reroute_reason=none",
+                                    job.id,
+                                    job.user_id,
+                                    _done_sl,
+                                    _est_units,
+                                    _calls_sl,
+                                    _rep_s,
+                                    _exec_s,
+                                    _delay_s,
+                                    _pure_q_s,
+                                    _fail_w_s,
+                                    _q_lim_s,
+                                    _claim_wait_s,
+                                    _rem_v_s,
+                                    _cold_s,
+                                    _cold_wks,
+                                    _h_init,
+                                    _cost_usd,
+                                    _hop_done,
+                                    _cum_sl_done,
+                                    _cum_calls_done,
+                                    _cum_cost_done,
+                                )
+                            elif _was_gpu_rerouted:
+                                logger.info(
+                                    "gpu_job_summary job=%s user=%s outcome=completed_on_hf gpu_rerouted=True "
+                                    "hop=%d cum_slices_on_gpu=%d cum_gpu_calls=%d cum_gpu_cost_usd=%.6f "
+                                    "reroute_reason=%s",
+                                    job.id,
+                                    job.user_id,
+                                    int(_persisted_gr.get("hops") or 0),
+                                    int(_persisted_gr.get("cum_slices_on_gpu") or _persisted_gr.get("slices_on_gpu") or 0),
+                                    int(_persisted_gr.get("cum_gpu_calls") or 0),
+                                    float(_persisted_gr.get("cum_gpu_cost_usd") or 0.0),
+                                    _prior_reroute_reason or "unavailable",
+                                )
+                            break
+                        except Exception as e_vox:
+                            _hk_persona_rescued = False
+                            if _hf_in_flight_acquired:
+                                _hf_ledger.release_in_flight_gpu(str(job.id))
+                                _hf_in_flight_acquired = False
+
+                            from app.services.voxcpm_engine import VoxCPMAbortedError as _VxAborted
+
+                            if isinstance(e_vox, (_CloneJobAbortedError, _VxAborted)):
+                                _ab_status = getattr(e_vox, "db_status", None)
+                                if not _ab_status:
+                                    try:
+                                        _ab_status = (
+                                            await session.execute(select(Job.status).where(Job.id == job_id))
+                                        ).scalar_one_or_none()
+                                    except Exception:
+                                        _ab_status = None
+                                if _ab_status == JobStatus.CANCELLED.value:
+                                    _gpu_mod.clear_job_rerouted(str(job.id))
+                                    if not settings.is_admin(job.user_id):
+                                        res_ref = await refund_or_release_job(
+                                            session, job.user_id, str(job.id), reason="USER_CANCELLED"
+                                        )
+                                        if not res_ref.get("found"):
+                                            from app.services.ledger import refund_job_seconds
+                                            await refund_job_seconds(session, job.user_id, str(job.id))
                                         await session.commit()
-                            _free_q_refs = int(getattr(engine_inst, "quota_refusals", 0) or 0)
-                            _free_sp_tos = dict(getattr(engine_inst, "space_timeouts", None) or {})
-                            _free_saw_quota = (
-                                _free_q_refs > 0
-                                or isinstance(e_vox, VoxCPMQuotaExhaustedError)
-                                or (_vx_quota_failure_kind(str(e_vox).lower()) is not None)
-                            )
-                            if _free_saw_quota and _free_sp_tos:
-                                _free_reason_tag = "mixed_congestion"
-                            elif _free_saw_quota:
-                                _free_reason_tag = "space_quota_congestion"
-                            else:
-                                _free_reason_tag = "space_timeout"
-                            logger.info(
-                                "dp_park_event action=parked tier=free kind=clone job=%s user=%s reason=%s done_units=%d total_units=%d needed_gpu_s=%.1f space_timeouts=%s quota_refusals=%d repark=%s",
-                                job.id,
-                                job.user_id,
-                                _free_reason_tag,
-                                _done_u,
-                                _tot_u,
-                                _rem_gpu_s,
-                                _free_sp_tos,
-                                _free_q_refs,
-                                _dp_repark,
-                            )
-                            return False
+                                return False
 
-                        # Trigger B (Free Clone GPU Batch Overflow, 2026-12-02): runtime
-                        # VoxCPMQuotaExhaustedError with zero solvent tokens promotes into
-                        # WAITING_CHOICE gpu_overflow queue instead of failing fast — copying
-                        # temp -> dp_refs and setting parked=True so artifacts survive.
-                        from app.services import free_gpu_overflow as _free_gpu
+                            if isinstance(e_vox, _CloneSliceInactivityTimeoutError):
+                                raise
 
-                        if (
-                            isinstance(e_vox, VoxCPMQuotaExhaustedError)
-                            and _free_gpu.free_gpu_overflow_enabled()
-                        ):
-                            _pool_snap_b = _hf_ledger.load_pool_state(force=True)
-                            try:
-                                _has_solvent_b = bool(
-                                    _hf_ledger.has_solvent_token_at_gate(
-                                        _next_door_s, state=_pool_snap_b
+                            # §4.3 + Phase B2 (2026-12-08): GPU availability/capacity failure ->
+                            # evaluate HF viability + Gate A/B BEFORE rerouting to HF.
+                            #   - Viable (and hops < MAX_ROUTE_HOPS) -> reroute to HF (sticky D8)
+                            #   - Unviable + queue_wait/valve_exhausted + RunPod healthy -> stay on GPU (up to 2 retries, 180s/900s)
+                            #   - Unviable + GPU cannot serve (or retries exhausted / hop cap) -> park WAITING_CHOICE (gpu_congestion), route stays "gpu"
+                            if isinstance(e_vox, _gpu_mod.GpuUnavailableError):
+                                if await _voice_job_cancelled(session, job):
+                                    _gpu_mod.clear_job_rerouted(str(job.id))
+                                    if not settings.is_admin(job.user_id):
+                                        res_ref = await refund_or_release_job(
+                                            session, job.user_id, str(job.id), reason="USER_CANCELLED"
+                                        )
+                                        if not res_ref.get("found"):
+                                            from app.services.ledger import refund_job_seconds
+                                            await refund_job_seconds(session, job.user_id, str(job.id))
+                                        await session.commit()
+                                    return False
+
+                                _src_path = getattr(job, "source_audio_path", None)
+                                if _src_path and Path(_src_path).is_file() and "temp" in str(_src_path):
+                                    _dp_ref_dir = settings.storage_root / "dp_refs"
+                                    _dp_ref_dir.mkdir(parents=True, exist_ok=True)
+                                    _dp_ref_copy = _dp_ref_dir / f"{job.id}{Path(_src_path).suffix or '.wav'}"
+                                    shutil.copy2(_src_path, _dp_ref_copy)
+                                    job.source_audio_path = str(_dp_ref_copy)
+
+                                _done_gpu_u = int(
+                                    _ckpt_progress.get("completed_units")
+                                    or getattr(engine_inst, "gpu_slices_completed", 0)
+                                    or 0
+                                )
+                                _tot_gpu_u = max(
+                                    1, int(_ckpt_progress.get("total_units") or _est_units or 1)
+                                )
+                                _all_gpu_sl = plan_session_slices(clean_text)
+                                _rem_gpu_sl = (
+                                    _all_gpu_sl[_done_gpu_u:]
+                                    if 0 < _done_gpu_u < len(_all_gpu_sl)
+                                    else _all_gpu_sl
+                                )
+                                _now_ev = time.time()
+                                _viab_g = await asyncio.to_thread(
+                                    _hf_ledger.evaluate_hf_viability_for_clone,
+                                    _rem_gpu_sl,
+                                    force_reload=True,
+                                    now_ts=_now_ev,
+                                    slices_on_gpu=_done_gpu_u,
+                                    total_slices=max(_tot_gpu_u, len(_all_gpu_sl)),
+                                    check_gates=True,
+                                )
+
+                                _exec_s_part = float(getattr(engine_inst, "gpu_execution_s_total", 0.0) or 0.0)
+                                _delay_s_part = float(getattr(engine_inst, "gpu_delay_s_total", 0.0) or 0.0)
+                                _cold_s_part = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
+                                _pure_q_part = float(getattr(engine_inst, "gpu_pure_queue_wait_s_total", 0.0) or 0.0)
+                                _fail_w_part = float(getattr(engine_inst, "gpu_last_failing_wait_s", 0.0) or 0.0)
+                                _q_lim_part = float(getattr(engine_inst, "gpu_last_queue_limit_s", 0.0) or 0.0)
+                                _rem_v_part = float(getattr(engine_inst, "gpu_last_rem_valve_s", 0.0) or 0.0)
+                                _cold_wks_part = len(getattr(engine_inst, "gpu_seen_cold_workers", None) or ())
+                                _h_init_part = int(getattr(engine_inst, "gpu_last_health_init", 0) or 0)
+                                _rep_s_part = float(getattr(engine_inst, "gpu_reported_s_total", 0.0) or 0.0)
+                                _calls_part = int(getattr(engine_inst, "gpu_slice_calls_made", 0) or 0)
+                                _cost_part = _gpu_mod.job_cost_estimate_usd(_exec_s_part, _cold_s_part)
+                                _cur_hops = int(_persisted_gr.get("hops") or 0)
+                                _cum_sl_part = int(_persisted_gr.get("cum_slices_on_gpu") or 0) + int(
+                                    getattr(engine_inst, "gpu_slices_completed", 0) or 0
+                                )
+                                _cum_calls_part = int(_persisted_gr.get("cum_gpu_calls") or 0) + _calls_part
+                                _cum_cost_part = round(
+                                    float(_persisted_gr.get("cum_gpu_cost_usd") or 0.0) + _cost_part, 6
+                                )
+
+                                _can_reroute_hf = bool(
+                                    _viab_g.ok and _cur_hops < _gpu_mod.MAX_ROUTE_HOPS
+                                )
+                                _is_qwait_err = e_vox.kind in ("queue_wait", "valve_exhausted")
+                                _can_stay_gpu = False
+                                if (not _can_reroute_hf) and _is_qwait_err:
+                                    if (
+                                        _gpu_stay_retries < _gpu_mod.GPU_STAY_MAX_RETRIES
+                                        and _pure_q_part < _gpu_mod.GPU_STAY_VALVE_CAP_S
+                                        and _gpu_mod.midjob_route_allowed(_gpu_ctx).allowed
+                                    ):
+                                        def _chk_rp_healthy() -> bool:
+                                            acct = _gpu_mod.resolve_account()
+                                            if acct is None:
+                                                return False
+                                            try:
+                                                cli = _gpu_mod.make_client(acct)
+                                                hp = cli.health()
+                                                if hp is not None and _gpu_mod.health_throttled_empty(hp):
+                                                    return False
+                                            except Exception:
+                                                pass
+                                            return True
+
+                                        _can_stay_gpu = await asyncio.to_thread(_chk_rp_healthy)
+
+                                if _can_reroute_hf:
+                                    _rr_decision = "reroute_hf"
+                                elif _can_stay_gpu:
+                                    _rr_decision = "stay_gpu_hf_unviable"
+                                else:
+                                    _rr_decision = "park_gpu_congestion"
+
+                                logger.info(
+                                    "gpu_reroute_eval job=%s user=%s trigger=%s decision=%s "
+                                    "hf_viable=%s reason=%s door_s=%.1f rem_slices=%d total_slices=%d "
+                                    "viable_tokens=%d viable_cap=%d avail_s=%.1f needed_s=%.1f "
+                                    "hop=%d stay_retries=%d",
+                                    job.id,
+                                    job.user_id,
+                                    e_vox.kind,
+                                    _rr_decision,
+                                    _viab_g.ok,
+                                    _viab_g.reason,
+                                    _viab_g.door_s,
+                                    _viab_g.rem_slices,
+                                    _viab_g.total_slices,
+                                    _viab_g.viable_tokens,
+                                    _viab_g.viable_cap,
+                                    _viab_g.avail_s,
+                                    _viab_g.needed_rem_s,
+                                    _cur_hops,
+                                    _gpu_stay_retries,
+                                )
+
+                                # Branch A: stay on GPU with extended wait (180s later cap / 900s valve)
+                                if _can_stay_gpu:
+                                    _gpu_stay_retries += 1
+                                    _gpu_later_cap_override_s = _gpu_mod.GPU_STAY_LATER_CAP_S
+                                    _gpu_valve_wait_override_s = _gpu_mod.GPU_STAY_VALVE_CAP_S
+                                    _stay_gr = dict(_persisted_gr)
+                                    _stay_gr["route"] = "gpu"
+                                    _stay_gr["gpu_stay_retries"] = _gpu_stay_retries
+                                    _stay_gr["hf_viability"] = _viab_g.to_compact_dict()
+                                    _stay_gr["hop_history"] = _gpu_mod.append_hop_history(
+                                        _stay_gr,
+                                        frm="gpu",
+                                        to="stay_gpu",
+                                        reason=f"stay:{_viab_g.reason}",
+                                        ts=_now_ev,
+                                        slices=_done_gpu_u,
                                     )
-                                )
-                            except TypeError:
-                                _has_solvent_b = bool(
-                                    _hf_ledger.has_solvent_token_at_gate(_next_door_s)
-                                )
-                            if not _has_solvent_b:
-                                _now_b = time.time()
-                                _dec_b = _free_gpu.check_promotion_guards(
-                                    int(job.user_id),
-                                    getattr(job, "input_text", None),
-                                    now=_now_b,
-                                )
-                                if _dec_b.allowed:
-                                    _dp_repark_b = bool(
+                                    _stay_gr_json = _gpu_mod.dump_gpu_route_state(_stay_gr)
+                                    _persisted_gr = _gpu_mod.parse_gpu_route_state(_stay_gr_json)
+                                    await session.execute(
+                                        update(Job)
+                                        .where(Job.id == job.id, Job.status == JobStatus.RUNNING.value)
+                                        .values(gpu_route_state=_stay_gr_json)
+                                        .execution_options(synchronize_session=False)
+                                    )
+                                    await session.commit()
+                                    job.gpu_route_state = _stay_gr_json
+                                    logger.info(
+                                        "gpu_job_summary job=%s user=%s outcome=stay_gpu_retry gpu_rerouted=False "
+                                        "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
+                                        "execution_s=%.3f delay_s=%.3f pure_queue_wait_s=%.3f failing_call_wait_s=%.3f "
+                                        "queue_limit_s=%.1f claim_wait_s=%.1f rem_valve_s=%.1f cold_start_s=%.2f "
+                                        "cold_workers=%d last_health_init=%d cost_est_usd=%.6f "
+                                        "hop=%d cum_slices_on_gpu=%d cum_gpu_calls=%d cum_gpu_cost_usd=%.6f "
+                                        "reroute_decision=stay_gpu_hf_unviable hf_viable=%s hf_door_s=%.1f "
+                                        "hf_viable_tokens=%d hf_viable_cap=%d hf_avail_s=%.1f reroute_reason=%s",
+                                        job.id,
+                                        job.user_id,
+                                        _done_gpu_u,
+                                        _tot_gpu_u,
+                                        _calls_part,
+                                        _rep_s_part,
+                                        _exec_s_part,
+                                        _delay_s_part,
+                                        _pure_q_part,
+                                        _fail_w_part,
+                                        _q_lim_part,
+                                        _claim_wait_s,
+                                        _rem_v_part,
+                                        _cold_s_part,
+                                        _cold_wks_part,
+                                        _h_init_part,
+                                        _cost_part,
+                                        _cur_hops,
+                                        _cum_sl_part,
+                                        _cum_calls_part,
+                                        _cum_cost_part,
+                                        _viab_g.ok,
+                                        _viab_g.door_s,
+                                        _viab_g.viable_tokens,
+                                        _viab_g.viable_cap,
+                                        _viab_g.avail_s,
+                                        e_vox.kind,
+                                    )
+                                    continue
+
+                                # Record partial RunPod cost telemetry before leaving worker (reroute or park)
+                                if _done_gpu_u > 0 and _cost_part > 0.0:
+                                    await record_cost_telemetry(
+                                        session,
+                                        job_id=str(job.id),
+                                        user_id=job.user_id,
+                                        provider="runpod",
+                                        model_name=str(getattr(model, "name", "VoxCPM") or "VoxCPM"),
+                                        requests_count=max(1, _calls_part),
+                                        audio_seconds=0.0,
+                                        runtime_seconds=_rep_s_part,
+                                        usd_override=_cost_part,
+                                        cost_basis="runpod_reconciled",
+                                    )
+
+                                # Branch B: HF unviable & GPU cannot serve -> park WAITING_CHOICE (gpu_congestion), route stays "gpu"
+                                if not _can_reroute_hf:
+                                    _park_gr = dict(_persisted_gr)
+                                    _park_gr["route"] = "gpu"
+                                    _park_gr.pop("reroute_reason", None)
+                                    _park_gr["slices_on_gpu"] = _done_gpu_u
+                                    _park_gr["cum_slices_on_gpu"] = _cum_sl_part
+                                    _park_gr["cum_gpu_calls"] = _cum_calls_part
+                                    _park_gr["cum_gpu_cost_usd"] = _cum_cost_part
+                                    _park_gr["hf_viability"] = _viab_g.to_compact_dict()
+                                    _park_gr["hop_history"] = _gpu_mod.append_hop_history(
+                                        _park_gr,
+                                        frm="gpu",
+                                        to="park",
+                                        reason=f"park:{e_vox.kind}",
+                                        ts=_now_ev,
+                                        slices=_done_gpu_u,
+                                    )
+                                    _park_gr_json = _gpu_mod.dump_gpu_route_state(_park_gr)
+                                    _dp_repark_g = bool(
                                         _dp_choice_state
                                         and _dp_choice_state.get("prompt_message_id")
                                     )
-                                    _src_path_b = getattr(job, "source_audio_path", None)
-                                    if (
-                                        _src_path_b
-                                        and Path(_src_path_b).is_file()
-                                        and "temp" in str(_src_path_b)
-                                    ):
-                                        _dp_ref_dir_b = settings.storage_root / "dp_refs"
-                                        _dp_ref_dir_b.mkdir(parents=True, exist_ok=True)
-                                        _dp_ref_copy_b = (
-                                            _dp_ref_dir_b
-                                            / f"{job.id}{Path(_src_path_b).suffix or '.wav'}"
+                                    if _dp_repark_g and _dp_choice_state is not None:
+                                        _dp_st_g = dict(_dp_choice_state)
+                                        _dp_st_g["parked_at"] = _now_ev
+                                        _dp_st_g.pop("resumed_at", None)
+                                        _dp_st_g["completed_units"] = _done_gpu_u
+                                        _dp_st_g["total_units"] = _tot_gpu_u
+                                        _dp_st_g["needed_gpu_s"] = _viab_g.needed_rem_s
+                                        _dp_st_g["worker_host"] = _vc.current_worker_host()
+                                    else:
+                                        _dp_st_g = _vc.new_choice_state(
+                                            _vc.KIND_CLONE,
+                                            completed_units=_done_gpu_u,
+                                            total_units=_tot_gpu_u,
+                                            needed_gpu_s=_viab_g.needed_rem_s,
+                                            pinned_space=None,
+                                            worker_host=_vc.current_worker_host(),
                                         )
-                                        shutil.copy2(_src_path_b, _dp_ref_copy_b)
-                                        job.source_audio_path = str(_dp_ref_copy_b)
+                                    _dp_st_g["park_reason"] = "gpu_congestion"
+                                    _dp_st_g["next_door_s"] = _viab_g.door_s
+                                    _dp_st_json = _vc.dump_choice_state(_dp_st_g)
+                                    _park_res = await session.execute(
+                                        update(Job)
+                                        .where(Job.id == job.id, Job.status == JobStatus.RUNNING.value)
+                                        .values(
+                                            status=JobStatus.WAITING_CHOICE.value,
+                                            source_audio_path=getattr(job, "source_audio_path", None),
+                                            gpu_route_state=_park_gr_json,
+                                            voice_choice_state=_dp_st_json,
+                                        )
+                                        .execution_options(synchronize_session=False)
+                                    )
+                                    if not _park_res.rowcount:
+                                        await session.rollback()
+                                        return False
+                                    await session.commit()
+                                    job.status = JobStatus.WAITING_CHOICE.value
+                                    job.gpu_route_state = _park_gr_json
+                                    job.voice_choice_state = _dp_st_json
+                                    parked = True
+                                    if bot is not None:
+                                        if _dp_repark_g:
+                                            await _vc.refresh_choice_prompt(
+                                                bot,
+                                                chat_id=_dp_st_g.get("prompt_chat_id") or target_chat_id,
+                                                message_id=_dp_st_g.get("prompt_message_id"),
+                                                job_id=str(job.id),
+                                                kind=_vc.KIND_CLONE,
+                                                lang=lang,
+                                                state=_dp_st_g,
+                                            )
+                                        else:
+                                            _dp_mid_g = await _vc.deliver_choice_prompt(
+                                                bot,
+                                                chat_id=target_chat_id,
+                                                message_id=target_msg_id,
+                                                job_id=str(job.id),
+                                                kind=_vc.KIND_CLONE,
+                                                lang=lang,
+                                                state=_dp_st_g,
+                                            )
+                                            if _dp_mid_g:
+                                                _dp_st_g["prompt_chat_id"] = target_chat_id
+                                                _dp_st_g["prompt_message_id"] = _dp_mid_g
+                                                job.voice_choice_state = _vc.dump_choice_state(_dp_st_g)
+                                                await session.commit()
+                                    logger.info(
+                                        "gpu_job_summary job=%s user=%s outcome=parked_gpu_congestion gpu_rerouted=False "
+                                        "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
+                                        "execution_s=%.3f delay_s=%.3f pure_queue_wait_s=%.3f failing_call_wait_s=%.3f "
+                                        "queue_limit_s=%.1f claim_wait_s=%.1f rem_valve_s=%.1f cold_start_s=%.2f "
+                                        "cold_workers=%d last_health_init=%d cost_est_usd=%.6f "
+                                        "hop=%d cum_slices_on_gpu=%d cum_gpu_calls=%d cum_gpu_cost_usd=%.6f "
+                                        "reroute_decision=park_gpu_congestion hf_viable=%s hf_door_s=%.1f "
+                                        "hf_viable_tokens=%d hf_viable_cap=%d hf_avail_s=%.1f reroute_reason=%s",
+                                        job.id,
+                                        job.user_id,
+                                        _done_gpu_u,
+                                        _tot_gpu_u,
+                                        _calls_part,
+                                        _rep_s_part,
+                                        _exec_s_part,
+                                        _delay_s_part,
+                                        _pure_q_part,
+                                        _fail_w_part,
+                                        _q_lim_part,
+                                        _claim_wait_s,
+                                        _rem_v_part,
+                                        _cold_s_part,
+                                        _cold_wks_part,
+                                        _h_init_part,
+                                        _cost_part,
+                                        _cur_hops,
+                                        _cum_sl_part,
+                                        _cum_calls_part,
+                                        _cum_cost_part,
+                                        _viab_g.ok,
+                                        _viab_g.door_s,
+                                        _viab_g.viable_tokens,
+                                        _viab_g.viable_cap,
+                                        _viab_g.avail_s,
+                                        e_vox.kind,
+                                    )
+                                    logger.info(
+                                        "dp_park_event action=parked tier=paid kind=clone job=%s user=%s reason=gpu_congestion "
+                                        "done_units=%d total_units=%d needed_gpu_s=%.1f repark=%s",
+                                        job.id,
+                                        job.user_id,
+                                        _done_gpu_u,
+                                        _tot_gpu_u,
+                                        _viab_g.needed_rem_s,
+                                        _dp_repark_g,
+                                    )
+                                    return False
+
+                                # Branch C: HF viable -> reroute RUNNING -> QUEUED with sticky route=hf (D8)
+                                _gpu_mod.mark_job_rerouted_to_hf(
+                                    str(job.id),
+                                    e_vox.kind,
+                                    slices_on_gpu=_done_gpu_u,
+                                )
+                                if (_ckpt_dir / "manifest.json").is_file():
+                                    try:
+                                        _mf = json.loads((_ckpt_dir / "manifest.json").read_text(encoding="utf-8"))
+                                        _mf["gpu_rerouted"] = True
+                                        _mf["gpu_reroute_reason"] = e_vox.kind
+                                        (_ckpt_dir / "manifest.json").write_text(
+                                            json.dumps(_mf, ensure_ascii=False), encoding="utf-8"
+                                        )
+                                    except Exception:
+                                        pass
+
+                                _next_hop = _cur_hops + 1
+                                _new_gr_dict = {
+                                    **_persisted_gr,
+                                    "route": "hf",
+                                    "reroute_reason": e_vox.kind,
+                                    "slices_on_gpu": _done_gpu_u,
+                                    "hops": _next_hop,
+                                    "last_hop_ts": round(_now_ev, 3),
+                                    "cum_slices_on_gpu": _cum_sl_part,
+                                    "cum_gpu_calls": _cum_calls_part,
+                                    "cum_gpu_cost_usd": _cum_cost_part,
+                                    "hf_viability": _viab_g.to_compact_dict(),
+                                    "hop_history": _gpu_mod.append_hop_history(
+                                        _persisted_gr,
+                                        frm="gpu",
+                                        to="hf",
+                                        reason=e_vox.kind,
+                                        ts=_now_ev,
+                                        slices=_done_gpu_u,
+                                    ),
+                                }
+                                _new_gr_dict.pop("gpu_stay_retries", None)
+                                _new_gr_json = _gpu_mod.dump_gpu_route_state(_new_gr_dict)
+                                _requeue_res = await session.execute(
+                                    update(Job)
+                                    .where(Job.id == job.id, Job.status == JobStatus.RUNNING.value)
+                                    .values(
+                                        status=JobStatus.QUEUED.value,
+                                        source_audio_path=getattr(job, "source_audio_path", None),
+                                        gpu_route_state=_new_gr_json,
+                                    )
+                                    .execution_options(synchronize_session=False)
+                                )
+                                job.gpu_route_state = _new_gr_json
+                                if not _requeue_res.rowcount:
+                                    await session.rollback()
+                                    if await _voice_job_cancelled(session, job):
+                                        _gpu_mod.clear_job_rerouted(str(job.id))
+                                        if not settings.is_admin(job.user_id):
+                                            res_ref = await refund_or_release_job(
+                                                session, job.user_id, str(job.id), reason="USER_CANCELLED"
+                                            )
+                                            if not res_ref.get("found"):
+                                                from app.services.ledger import refund_job_seconds
+                                                await refund_job_seconds(session, job.user_id, str(job.id))
+                                            await session.commit()
+                                        return False
+                                    job.status = JobStatus.QUEUED.value
+                                    await session.commit()
+                                else:
+                                    await session.commit()
+                                    job.status = JobStatus.QUEUED.value
+
+                                gpu_rerouted = True
+                                logger.info(
+                                    "gpu_job_summary job=%s user=%s outcome=rerouted_to_hf gpu_rerouted=True "
+                                    "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
+                                    "execution_s=%.3f delay_s=%.3f pure_queue_wait_s=%.3f failing_call_wait_s=%.3f "
+                                    "queue_limit_s=%.1f claim_wait_s=%.1f rem_valve_s=%.1f cold_start_s=%.2f "
+                                    "cold_workers=%d last_health_init=%d cost_est_usd=%.6f "
+                                    "hop=%d cum_slices_on_gpu=%d cum_gpu_calls=%d cum_gpu_cost_usd=%.6f "
+                                    "reroute_decision=reroute_hf hf_viable=%s hf_door_s=%.1f "
+                                    "hf_viable_tokens=%d hf_viable_cap=%d hf_avail_s=%.1f reroute_reason=%s",
+                                    job.id,
+                                    job.user_id,
+                                    _done_gpu_u,
+                                    _tot_gpu_u,
+                                    _calls_part,
+                                    _rep_s_part,
+                                    _exec_s_part,
+                                    _delay_s_part,
+                                    _pure_q_part,
+                                    _fail_w_part,
+                                    _q_lim_part,
+                                    _claim_wait_s,
+                                    _rem_v_part,
+                                    _cold_s_part,
+                                    _cold_wks_part,
+                                    _h_init_part,
+                                    _cost_part,
+                                    _next_hop,
+                                    _cum_sl_part,
+                                    _cum_calls_part,
+                                    _cum_cost_part,
+                                    _viab_g.ok,
+                                    _viab_g.door_s,
+                                    _viab_g.viable_tokens,
+                                    _viab_g.viable_cap,
+                                    _viab_g.avail_s,
+                                    e_vox.kind,
+                                )
+                                return False
+
+                            # Phase C1 Trigger 2 (F3): runtime HF degradation streak ->
+                            # clear sticky HF and re-escalate remaining slices onto GPU.
+                            if isinstance(e_vox, _CloneEscalateToGpuSignal):
+                                _now_re2 = time.time()
+                                _re2_ok, _re2_why = await asyncio.to_thread(
+                                    _gpu_mod.can_reescalate_to_gpu,
+                                    _persisted_gr,
+                                    user_id=job.user_id,
+                                    is_paid=_dp_paid,
+                                    is_admin=_dp_is_admin,
+                                    trigger="degradation_streak",
+                                    now=_now_re2,
+                                    check_live_health=True,
+                                )
+                                if _re2_ok:
+                                    _src_p_re2 = getattr(job, "source_audio_path", None)
+                                    if _src_p_re2 and Path(_src_p_re2).is_file() and "temp" in str(_src_p_re2):
+                                        _dp_ref_dir_re2 = settings.storage_root / "dp_refs"
+                                        _dp_ref_dir_re2.mkdir(parents=True, exist_ok=True)
+                                        _dp_ref_copy_re2 = _dp_ref_dir_re2 / f"{job.id}{Path(_src_p_re2).suffix or '.wav'}"
+                                        shutil.copy2(_src_p_re2, _dp_ref_copy_re2)
+                                        job.source_audio_path = str(_dp_ref_copy_re2)
+                                    _gpu_mod.clear_job_rerouted(str(job.id))
+                                    if (_ckpt_dir / "manifest.json").is_file():
+                                        try:
+                                            _mf_re2 = json.loads((_ckpt_dir / "manifest.json").read_text(encoding="utf-8"))
+                                            if isinstance(_mf_re2, dict):
+                                                _mf_re2.pop("gpu_rerouted", None)
+                                                _mf_re2.pop("gpu_reroute_reason", None)
+                                                (_ckpt_dir / "manifest.json").write_text(
+                                                    json.dumps(_mf_re2, ensure_ascii=False), encoding="utf-8"
+                                                )
+                                        except Exception:
+                                            pass
+                                    _next_hop_re2 = int(_persisted_gr.get("hops") or 0) + 1
+                                    _gr_re2 = dict(_persisted_gr)
+                                    _gr_re2["route"] = "gpu"
+                                    _gr_re2.pop("reroute_reason", None)
+                                    _gr_re2.pop("hybrid", None)
+                                    _gr_re2.pop("hybrid_since", None)
+                                    _gr_re2.pop("hybrid_escalated", None)
+                                    _gr_re2.pop("gpu_stay_retries", None)
+                                    _gr_re2["hops"] = _next_hop_re2
+                                    _gr_re2["last_hop_ts"] = round(_now_re2, 3)
+                                    _gr_re2["hop_history"] = _gpu_mod.append_hop_history(
+                                        _persisted_gr,
+                                        frm="hf",
+                                        to="gpu",
+                                        reason=f"reesc:{e_vox.reason}",
+                                        ts=_now_re2,
+                                        slices=e_vox.completed_slices,
+                                    )
+                                    _gr_re2_json = _gpu_mod.dump_gpu_route_state(_gr_re2)
+                                    await session.execute(
+                                        update(Job)
+                                        .where(Job.id == job.id, Job.status == JobStatus.RUNNING.value)
+                                        .values(
+                                            status=JobStatus.QUEUED.value,
+                                            source_audio_path=getattr(job, "source_audio_path", None),
+                                            gpu_route_state=_gr_re2_json,
+                                        )
+                                        .execution_options(synchronize_session=False)
+                                    )
+                                    await session.commit()
+                                    job.status = JobStatus.QUEUED.value
+                                    job.gpu_route_state = _gr_re2_json
+                                    gpu_rerouted = True
+                                    logger.info(
+                                        "gpu_reroute_eval job=%s user=%s trigger=%s decision=reescalate_gpu "
+                                        "hop=%d done_units=%d total_units=%d",
+                                        job.id,
+                                        job.user_id,
+                                        e_vox.reason,
+                                        _next_hop_re2,
+                                        e_vox.completed_slices,
+                                        e_vox.total_slices,
+                                    )
+                                    logger.info(
+                                        "gpu_job_summary job=%s user=%s outcome=reescalated_to_gpu gpu_rerouted=False "
+                                        "slices_done=%d slices_total=%d hop=%d cum_slices_on_gpu=%d "
+                                        "cum_gpu_calls=%d cum_gpu_cost_usd=%.6f reroute_decision=reescalate_gpu "
+                                        "reroute_reason=%s",
+                                        job.id,
+                                        job.user_id,
+                                        e_vox.completed_slices,
+                                        e_vox.total_slices,
+                                        _next_hop_re2,
+                                        int(_persisted_gr.get("cum_slices_on_gpu") or 0),
+                                        int(_persisted_gr.get("cum_gpu_calls") or 0),
+                                        float(_persisted_gr.get("cum_gpu_cost_usd") or 0.0),
+                                        e_vox.reason,
+                                    )
+                                    return False
+
+                            _is_cap_err = (
+                                isinstance(e_vox, VoxCPMQuotaExhaustedError)
+                                or is_voxcpm_capacity_or_congestion_error(e_vox)
+                            )
+                            if _dp_paid and _is_cap_err:
+                                _done_u = int(_ckpt_progress.get("completed_units") or _prev_done or 0)
+                                _tot_u = max(1, int(_ckpt_progress.get("total_units") or _est_units or 1))
+                                # Phase C1 Trigger 1 (F3): Paid HF quota/congestion collapse ->
+                                # bounded HF->GPU re-escalation (30 s cooldown + live /health check).
+                                if not _use_gpu_route:
+                                    _now_re1 = time.time()
+                                    _re1_ok, _re1_why = await asyncio.to_thread(
+                                        _gpu_mod.can_reescalate_to_gpu,
+                                        _persisted_gr,
+                                        user_id=job.user_id,
+                                        is_paid=True,
+                                        is_admin=_dp_is_admin,
+                                        trigger="quota_exhausted",
+                                        now=_now_re1,
+                                        check_live_health=True,
+                                    )
+                                    if _re1_ok:
+                                        _src_p_re1 = getattr(job, "source_audio_path", None)
+                                        if _src_p_re1 and Path(_src_p_re1).is_file() and "temp" in str(_src_p_re1):
+                                            _dp_ref_dir_re1 = settings.storage_root / "dp_refs"
+                                            _dp_ref_dir_re1.mkdir(parents=True, exist_ok=True)
+                                            _dp_ref_copy_re1 = _dp_ref_dir_re1 / f"{job.id}{Path(_src_p_re1).suffix or '.wav'}"
+                                            shutil.copy2(_src_p_re1, _dp_ref_copy_re1)
+                                            job.source_audio_path = str(_dp_ref_copy_re1)
+                                        _gpu_mod.clear_job_rerouted(str(job.id))
+                                        if (_ckpt_dir / "manifest.json").is_file():
+                                            try:
+                                                _mf_re1 = json.loads((_ckpt_dir / "manifest.json").read_text(encoding="utf-8"))
+                                                if isinstance(_mf_re1, dict):
+                                                    _mf_re1.pop("gpu_rerouted", None)
+                                                    _mf_re1.pop("gpu_reroute_reason", None)
+                                                    (_ckpt_dir / "manifest.json").write_text(
+                                                        json.dumps(_mf_re1, ensure_ascii=False), encoding="utf-8"
+                                                    )
+                                            except Exception:
+                                                pass
+                                        _next_hop_re1 = int(_persisted_gr.get("hops") or 0) + 1
+                                        _gr_re1 = dict(_persisted_gr)
+                                        _gr_re1["route"] = "gpu"
+                                        _gr_re1.pop("reroute_reason", None)
+                                        _gr_re1.pop("hybrid", None)
+                                        _gr_re1.pop("hybrid_since", None)
+                                        _gr_re1.pop("hybrid_escalated", None)
+                                        _gr_re1.pop("gpu_stay_retries", None)
+                                        _gr_re1["hops"] = _next_hop_re1
+                                        _gr_re1["last_hop_ts"] = round(_now_re1, 3)
+                                        _gr_re1["hop_history"] = _gpu_mod.append_hop_history(
+                                            _persisted_gr,
+                                            frm="hf",
+                                            to="gpu",
+                                            reason="reesc:quota_exhausted",
+                                            ts=_now_re1,
+                                            slices=_done_u,
+                                        )
+                                        _gr_re1_json = _gpu_mod.dump_gpu_route_state(_gr_re1)
+                                        await session.execute(
+                                            update(Job)
+                                            .where(Job.id == job.id, Job.status == JobStatus.RUNNING.value)
+                                            .values(
+                                                status=JobStatus.QUEUED.value,
+                                                source_audio_path=getattr(job, "source_audio_path", None),
+                                                gpu_route_state=_gr_re1_json,
+                                            )
+                                            .execution_options(synchronize_session=False)
+                                        )
+                                        await session.commit()
+                                        job.status = JobStatus.QUEUED.value
+                                        job.gpu_route_state = _gr_re1_json
+                                        gpu_rerouted = True
+                                        logger.info(
+                                            "gpu_reroute_eval job=%s user=%s trigger=hf_quota_collapse decision=reescalate_gpu "
+                                            "hop=%d done_units=%d total_units=%d",
+                                            job.id,
+                                            job.user_id,
+                                            _next_hop_re1,
+                                            _done_u,
+                                            _tot_u,
+                                        )
+                                        logger.info(
+                                            "gpu_job_summary job=%s user=%s outcome=reescalated_to_gpu gpu_rerouted=False "
+                                            "slices_done=%d slices_total=%d hop=%d cum_slices_on_gpu=%d "
+                                            "cum_gpu_calls=%d cum_gpu_cost_usd=%.6f reroute_decision=reescalate_gpu "
+                                            "reroute_reason=hf_quota_collapse",
+                                            job.id,
+                                            job.user_id,
+                                            _done_u,
+                                            _tot_u,
+                                            _next_hop_re1,
+                                            int(_persisted_gr.get("cum_slices_on_gpu") or 0),
+                                            int(_persisted_gr.get("cum_gpu_calls") or 0),
+                                            float(_persisted_gr.get("cum_gpu_cost_usd") or 0.0),
+                                        )
+                                        return False
+                                if is_clone_session_slices_enabled() and float(_ckpt_progress.get("remaining_gpu_s") or 0.0) > 0:
+                                    _rem_gpu_s = round(float(_ckpt_progress["remaining_gpu_s"]), 2)
+                                else:
+                                    _rem_gpu_s = round(
+                                        max(1, _tot_u - _done_u) * _est_gate_s * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER,
+                                        2,
+                                    )
+                                _pinned_sp = _ckpt_progress.get("pinned_space") or getattr(
+                                    engine_inst, "pinned_space", None
+                                )
+                                _dp_repark = bool(
+                                    _dp_choice_state
+                                    and _dp_choice_state.get("prompt_message_id")
+                                )
+                                _src_path = getattr(job, "source_audio_path", None)
+                                if _src_path and Path(_src_path).is_file() and "temp" in str(_src_path):
+                                    _dp_ref_dir = settings.storage_root / "dp_refs"
+                                    _dp_ref_dir.mkdir(parents=True, exist_ok=True)
+                                    _dp_ref_copy = _dp_ref_dir / f"{job.id}{Path(_src_path).suffix or '.wav'}"
+                                    shutil.copy2(_src_path, _dp_ref_copy)
+                                    job.source_audio_path = str(_dp_ref_copy)
+
+                                if _dp_repark and _dp_choice_state is not None:
+                                    _dp_state = dict(_dp_choice_state)
+                                    _dp_state["parked_at"] = time.time()
+                                    _dp_state.pop("resumed_at", None)
+                                    _dp_state["completed_units"] = _done_u
+                                    _dp_state["total_units"] = _tot_u
+                                    _dp_state["needed_gpu_s"] = _rem_gpu_s
+                                    _dp_state["pinned_space"] = str(_pinned_sp) if _pinned_sp else None
+                                    _dp_state["worker_host"] = _vc.current_worker_host()
+                                else:
+                                    _dp_state = _vc.new_choice_state(
+                                        _vc.KIND_CLONE,
+                                        completed_units=_done_u,
+                                        total_units=_tot_u,
+                                        needed_gpu_s=_rem_gpu_s,
+                                        pinned_space=_pinned_sp,
+                                        worker_host=_vc.current_worker_host(),
+                                    )
+                                job.status = JobStatus.WAITING_CHOICE.value
+                                job.voice_choice_state = _vc.dump_choice_state(_dp_state)
+                                await session.commit()
+                                parked = True
+                                if bot is not None:
+                                    if _dp_repark:
+                                        await _vc.refresh_choice_prompt(
+                                            bot,
+                                            chat_id=_dp_state.get("prompt_chat_id") or target_chat_id,
+                                            message_id=_dp_state.get("prompt_message_id"),
+                                            job_id=str(job.id),
+                                            kind=_vc.KIND_CLONE,
+                                            lang=lang,
+                                            state=_dp_state,
+                                        )
+                                    else:
+                                        _dp_mid = await _vc.deliver_choice_prompt(
+                                            bot,
+                                            chat_id=target_chat_id,
+                                            message_id=target_msg_id,
+                                            job_id=str(job.id),
+                                            kind=_vc.KIND_CLONE,
+                                            lang=lang,
+                                            state=_dp_state,
+                                        )
+                                        if _dp_mid:
+                                            _dp_state["prompt_chat_id"] = target_chat_id
+                                            _dp_state["prompt_message_id"] = _dp_mid
+                                            job.voice_choice_state = _vc.dump_choice_state(_dp_state)
+                                            await session.commit()
+                                logger.info(
+                                    "Voice job %s parked (WAITING_CHOICE) at chunk %d/%d: %s",
+                                    job.id,
+                                    _done_u,
+                                    _tot_u,
+                                    e_vox,
+                                )
+                                _paid_q_refs = int(getattr(engine_inst, "quota_refusals", 0) or 0)
+                                _paid_sp_tos = dict(getattr(engine_inst, "space_timeouts", None) or {})
+                                _paid_reason_tag = (
+                                    "quota_exhausted"
+                                    if isinstance(e_vox, VoxCPMQuotaExhaustedError)
+                                    else ("mixed_congestion" if _paid_q_refs > 0 else "space_timeout")
+                                )
+                                logger.info(
+                                    "dp_park_event action=parked tier=paid kind=clone job=%s user=%s reason=%s done_units=%d total_units=%d needed_gpu_s=%.1f space_timeouts=%s quota_refusals=%d repark=%s",
+                                    job.id,
+                                    job.user_id,
+                                    _paid_reason_tag,
+                                    _done_u,
+                                    _tot_u,
+                                    _rem_gpu_s,
+                                    _paid_sp_tos,
+                                    _paid_q_refs,
+                                    _dp_repark,
+                                )
+                                return False
+
+                            if (not _dp_paid) and _is_cap_err:
+                                if await _voice_job_cancelled(session, job):
+                                    if not settings.is_admin(job.user_id):
+                                        res_ref = await refund_or_release_job(
+                                            session, job.user_id, str(job.id), reason="USER_CANCELLED"
+                                        )
+                                        if not res_ref.get("found"):
+                                            from app.services.ledger import refund_job_seconds
+                                            await refund_job_seconds(session, job.user_id, str(job.id))
+                                        await session.commit()
+                                    return False
+
+                                _done_u = int(_ckpt_progress.get("completed_units") or _prev_done or 0)
+                                _tot_u = max(1, int(_ckpt_progress.get("total_units") or _est_units or 1))
+                                _pinned_sp = _ckpt_progress.get("pinned_space") or getattr(
+                                    engine_inst, "pinned_space", None
+                                )
+                                if is_clone_session_slices_enabled():
+                                    _all_sess_slices = plan_session_slices(clean_text)
+                                    _next_slice_txt = (
+                                        _all_sess_slices[min(_done_u, len(_all_sess_slices) - 1)]
+                                        if _all_sess_slices
+                                        else clean_text
+                                    )
+                                    _next_door_s = float(
+                                        _hf_ledger.effective_session_admission_gate_s(
+                                            len(_next_slice_txt), _pinned_sp
+                                        )
+                                    )
+                                    if float(_ckpt_progress.get("remaining_gpu_s") or 0.0) > 0:
+                                        _rem_gpu_s = round(float(_ckpt_progress["remaining_gpu_s"]), 2)
+                                    else:
+                                        _rem_sl = _all_sess_slices[_done_u:] or _all_sess_slices[-1:]
+                                        _rem_gpu_s = round(
+                                            sum(_hf_ledger.session_call_gate_s(len(s)) for s in _rem_sl)
+                                            * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER,
+                                            2,
+                                        )
+                                else:
+                                    _next_door_s = max(
+                                        45.0, float(_est_gate_s or _hf_ledger.DEFAULT_SPACE_GATE_S)
+                                    )
+                                    _rem_gpu_s = round(
+                                        max(1, _tot_u - _done_u)
+                                        * _est_gate_s
+                                        * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER,
+                                        2,
+                                    )
+
+                                _is_free_cong = is_voxcpm_free_congestion_error(
+                                    e_vox, engine_inst, req_gate_s=_next_door_s
+                                )
+                                _free_parked_cnt = 0
+                                if _is_free_cong:
+                                    from app.services.queue import (
+                                        MAX_GLOBAL_FREE_PARKED_JOBS,
+                                        count_free_parked_clone_jobs,
+                                    )
+
+                                    _free_parked_cnt = await count_free_parked_clone_jobs(session)
+
+                                if _is_free_cong and _free_parked_cnt < MAX_GLOBAL_FREE_PARKED_JOBS:
+                                    _dp_repark = bool(
+                                        _dp_choice_state
+                                        and _dp_choice_state.get("prompt_message_id")
+                                    )
+                                    _src_path = getattr(job, "source_audio_path", None)
+                                    if _src_path and Path(_src_path).is_file() and "temp" in str(_src_path):
+                                        _dp_ref_dir = settings.storage_root / "dp_refs"
+                                        _dp_ref_dir.mkdir(parents=True, exist_ok=True)
+                                        _dp_ref_copy = _dp_ref_dir / f"{job.id}{Path(_src_path).suffix or '.wav'}"
+                                        shutil.copy2(_src_path, _dp_ref_copy)
+                                        job.source_audio_path = str(_dp_ref_copy)
 
                                     if _dp_choice_state is not None:
-                                        _dp_state_b = dict(_dp_choice_state)
-                                        if not float(_dp_state_b.get("first_parked_at") or 0.0):
-                                            _dp_state_b["first_parked_at"] = float(
-                                                _dp_choice_state.get("parked_at") or _now_b
+                                        _now_park_ts = time.time()
+                                        _dp_state = dict(_dp_choice_state)
+                                        # §2.2: preserve first_parked_at across re-parks even when prompt_message_id was None;
+                                        # backfill from prior parked_at on legacy rows.
+                                        if not float(_dp_state.get("first_parked_at") or 0.0):
+                                            _dp_state["first_parked_at"] = float(
+                                                _dp_choice_state.get("parked_at") or _now_park_ts
                                             )
-                                        _dp_state_b["parked_at"] = _now_b
-                                        _dp_state_b.pop("resumed_at", None)
-                                        _dp_state_b["completed_units"] = _done_u
-                                        _dp_state_b["total_units"] = _tot_u
-                                        _dp_state_b["needed_gpu_s"] = _rem_gpu_s
-                                        _dp_state_b["pinned_space"] = (
-                                            str(_pinned_sp) if _pinned_sp else None
-                                        )
-                                        _dp_state_b["worker_host"] = _vc.current_worker_host()
-                                        _dp_state_b["tier"] = _vc.TIER_FREE
-                                        _dp_state_b["park_reason"] = "quota_exhausted"
-                                        _dp_state_b["next_door_s"] = round(_next_door_s, 2)
+                                        _dp_state["parked_at"] = _now_park_ts
+                                        _dp_state.pop("resumed_at", None)
+                                        _dp_state["completed_units"] = _done_u
+                                        _dp_state["total_units"] = _tot_u
+                                        _dp_state["needed_gpu_s"] = _rem_gpu_s
+                                        _dp_state["pinned_space"] = str(_pinned_sp) if _pinned_sp else None
+                                        _dp_state["worker_host"] = _vc.current_worker_host()
+                                        _dp_state["tier"] = _vc.TIER_FREE
+                                        _dp_state["park_reason"] = _vc.PARK_REASON_CONGESTION
+                                        _dp_state["next_door_s"] = round(_next_door_s, 2)
                                     else:
-                                        _dp_state_b = _vc.new_choice_state(
+                                        _dp_state = _vc.new_choice_state(
                                             _vc.KIND_CLONE,
                                             completed_units=_done_u,
                                             total_units=_tot_u,
@@ -4231,226 +5080,362 @@ async def process_single_job(
                                             pinned_space=_pinned_sp,
                                             worker_host=_vc.current_worker_host(),
                                             tier=_vc.TIER_FREE,
-                                            park_reason="quota_exhausted",
+                                            park_reason=_vc.PARK_REASON_CONGESTION,
                                             next_door_s=_next_door_s,
                                         )
-                                    _dp_state_b["gpu_overflow"] = _free_gpu.build_gpu_overflow_meta(
-                                        _free_gpu.TRIGGER_RUNTIME_QUOTA,
-                                        now=_now_b,
-                                    )
                                     job.status = JobStatus.WAITING_CHOICE.value
-                                    job.voice_choice_state = _vc.dump_choice_state(_dp_state_b)
+                                    job.voice_choice_state = _vc.dump_choice_state(_dp_state)
                                     await session.commit()
                                     parked = True
-                                    _free_gpu.record_free_gpu_promotion(
-                                        int(job.user_id),
-                                        getattr(job, "input_text", None),
-                                        job_id=str(job.id),
-                                        now=_now_b,
-                                    )
                                     if bot is not None:
-                                        if _dp_repark_b:
+                                        if _dp_repark:
                                             await _vc.refresh_choice_prompt(
                                                 bot,
-                                                chat_id=_dp_state_b.get("prompt_chat_id")
-                                                or target_chat_id,
-                                                message_id=_dp_state_b.get("prompt_message_id"),
+                                                chat_id=_dp_state.get("prompt_chat_id") or target_chat_id,
+                                                message_id=_dp_state.get("prompt_message_id"),
                                                 job_id=str(job.id),
                                                 kind=_vc.KIND_CLONE,
                                                 lang=lang,
-                                                state=_dp_state_b,
+                                                state=_dp_state,
                                             )
                                         else:
-                                            _dp_mid_b = await _vc.deliver_choice_prompt(
+                                            _dp_mid = await _vc.deliver_choice_prompt(
                                                 bot,
                                                 chat_id=target_chat_id,
                                                 message_id=target_msg_id,
                                                 job_id=str(job.id),
                                                 kind=_vc.KIND_CLONE,
                                                 lang=lang,
-                                                state=_dp_state_b,
+                                                state=_dp_state,
                                             )
-                                            if _dp_mid_b:
-                                                _dp_state_b["prompt_chat_id"] = target_chat_id
-                                                _dp_state_b["prompt_message_id"] = _dp_mid_b
-                                                job.voice_choice_state = _vc.dump_choice_state(
-                                                    _dp_state_b
-                                                )
+                                            if _dp_mid:
+                                                _dp_state["prompt_chat_id"] = target_chat_id
+                                                _dp_state["prompt_message_id"] = _dp_mid
+                                                job.voice_choice_state = _vc.dump_choice_state(_dp_state)
                                                 await session.commit()
+                                    _free_q_refs = int(getattr(engine_inst, "quota_refusals", 0) or 0)
+                                    _free_sp_tos = dict(getattr(engine_inst, "space_timeouts", None) or {})
+                                    _free_saw_quota = (
+                                        _free_q_refs > 0
+                                        or isinstance(e_vox, VoxCPMQuotaExhaustedError)
+                                        or (_vx_quota_failure_kind(str(e_vox).lower()) is not None)
+                                    )
+                                    if _free_saw_quota and _free_sp_tos:
+                                        _free_reason_tag = "mixed_congestion"
+                                    elif _free_saw_quota:
+                                        _free_reason_tag = "space_quota_congestion"
+                                    else:
+                                        _free_reason_tag = "space_timeout"
                                     logger.info(
-                                        "free_gpu_event action=promoted trigger=%s job=%s user=%s done_units=%d total_units=%d",
-                                        _free_gpu.TRIGGER_RUNTIME_QUOTA,
+                                        "dp_park_event action=parked tier=free kind=clone job=%s user=%s reason=%s done_units=%d total_units=%d needed_gpu_s=%.1f space_timeouts=%s quota_refusals=%d repark=%s",
                                         job.id,
                                         job.user_id,
+                                        _free_reason_tag,
                                         _done_u,
                                         _tot_u,
+                                        _rem_gpu_s,
+                                        _free_sp_tos,
+                                        _free_q_refs,
+                                        _dp_repark,
                                     )
                                     return False
-                                else:
-                                    if _dec_b.reason in ("per_user", "dedup_user_24h", "dedup_sybil"):
-                                        _free_gpu.record_free_block_reason(_dec_b.reason, now=_now_b)
-                                    logger.info(
-                                        "free_gpu_event action=skipped_guard trigger=%s reason=%s job=%s user=%s",
-                                        _free_gpu.TRIGGER_RUNTIME_QUOTA,
-                                        _dec_b.reason,
-                                        job.id,
-                                        job.user_id,
-                                    )
 
-                        # §4.5 Runtime fallback (ONLY when hf_home_key_enabled / canary is active
-                        # for this Free user and VoxCPM hit quota exhaustion after home-key + shared-pool walk):
-                        # - NEVER splice local-voice audio mid-WAV.
-                        # - Curated personas: discard partial VoxCPM audio and re-render the FULL text
-                        #   once on a gender-matched free system voice (`nara`), charging daily allowance
-                        #   (NOT the 180 s VoxCPM sub-cap).
-                        # - Own-voice: NEVER silently substitute a local voice; refund 100% (0 s deducted),
-                        #   mark FAILED, and offer a 1-tap inline button to render in a free system voice.
-                        _hk_runtime_active = (
-                            (not _dp_paid)
-                            and (not _is_free_cong)
-                            and _hf_ledger.is_hf_home_key_active_for_user(job.user_id)
-                        )
-                        _is_curated_persona_job = bool(
-                            getattr(job, "preset_voice", None)
-                            and not getattr(job, "source_audio_path", None)
-                        )
-                        _hk_persona_rescued = False
-                        if _hk_runtime_active and _is_curated_persona_job:
-                            try:
-                                from app.services.queue import pick_gender_matched_local_voice
-                                from app.services.recap_engine.nara_tts_engine import (
-                                    NaraTTSEngine,
-                                    get_nara_base_url,
-                                    record_nara_job_outcome,
-                                )
+                                # Trigger B (Free Clone GPU Batch Overflow, 2026-12-02): runtime
+                                # VoxCPMQuotaExhaustedError with zero solvent tokens promotes into
+                                # WAITING_CHOICE gpu_overflow queue instead of failing fast — copying
+                                # temp -> dp_refs and setting parked=True so artifacts survive.
+                                from app.services import free_gpu_overflow as _free_gpu
 
-                                if get_nara_base_url():
-                                    _local_slug = pick_gender_matched_local_voice(
-                                        preset_voice=getattr(job, "preset_voice", None),
-                                        gender_preset=_job_gender,
-                                    )
-                                    # Discard any partial VoxCPM output so we NEVER splice mid-WAV.
+                                if (
+                                    isinstance(e_vox, VoxCPMQuotaExhaustedError)
+                                    and _free_gpu.free_gpu_overflow_enabled()
+                                ):
+                                    _pool_snap_b = _hf_ledger.load_pool_state(force=True)
                                     try:
-                                        converted_wav_path.unlink(missing_ok=True)
-                                    except OSError:
-                                        pass
-                                    _nara_rt_eng = NaraTTSEngine(
-                                        work_dir=temp_dir,
-                                        rate=job.speed_preset or DEFAULT_SPEED,
-                                        normalize_numbers=False,
-                                    )
-                                    loop_rt = asyncio.get_running_loop()
-                                    await loop_rt.run_in_executor(
-                                        None,
-                                        functools.partial(
-                                            _nara_rt_eng.generate_channel99_voice,
-                                            clean_text,
-                                            _local_slug,
-                                            output_path=converted_wav_path,
-                                        ),
-                                    )
-                                    if converted_wav_path.is_file() and converted_wav_path.stat().st_size > 100:
-                                        record_nara_job_outcome(kind="standalone", fell_back=False)
-                                        job.engine = "nara"
-                                        job.preset_voice = _local_slug
-                                        _vc.cleanup_clone_park_artifacts(str(job.id), None)
-                                        _hk_persona_rescued = True
-                                        logger.info(
-                                            "Free persona job %s rescued via full-text local voice '%s' "
-                                            "(no mid-WAV splice; VoxCPM sub-cap untouched)",
-                                            job.id,
-                                            _local_slug,
-                                        )
-                            except Exception as _hk_nara_err:
-                                logger.warning(
-                                    "Free persona job %s local-voice runtime rescue failed (%s); "
-                                    "falling through to clean 100%% refund.",
-                                    job.id,
-                                    _hk_nara_err,
-                                )
-
-                        if _hk_persona_rescued:
-                            # Proceed cleanly to Stage 4 delivery & billing (daily allowance, not VoxCPM cap).
-                            pass
-                        else:
-                            # Free + quota exhaustion (or global Free park cap full) -> fail-fast + instant restore
-                            # (0 s deducted, never fall back to Edge/persona).
-                            if not settings.is_admin(job.user_id):
-                                res_ref = await refund_or_release_job(
-                                    session, job.user_id, str(job.id), reason="JOB_FAILED"
-                                )
-                                if not res_ref.get("found"):
-                                    from app.services.ledger import refund_job_seconds
-                                    await refund_job_seconds(session, job.user_id, str(job.id))
-                            mb = await get_minute_balance(session, job.user_id)
-                            bal_label = _format_free_balance_label(mb.clone_spendable_seconds)
-                            _ff_reason = (
-                                "free_park_cap"
-                                if _is_free_cong
-                                else "quota_exhausted"
-                            )
-                            if _is_free_cong:
-                                quota_msg = t(
-                                    "worker_error_free_park_cap",
-                                    lang,
-                                    bal=bal_label,
-                                )
-                            else:
-                                eta_label = _vc.quota_reset_estimate_label(needed_gpu_s=_rem_needed_gpu_s)
-                                quota_msg = t(
-                                    "worker_error_quota_exhausted",
-                                    lang,
-                                    eta=eta_label,
-                                    bal=bal_label,
-                                )
-                            job.status = JobStatus.FAILED.value
-                            job.error_message = quota_msg
-                            job.finished_at = utc_now()
-                            await session.commit()
-                            if _hk_runtime_active and not _is_curated_persona_job and bot is not None:
-                                # §4.5 Own-voice fence: 0 s deducted, NEVER auto-substitute;
-                                # offer a 1-tap opt-in button to render saved text in a free system voice.
-                                try:
-                                    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-
-                                    _hk_kb = InlineKeyboardMarkup(
-                                        inline_keyboard=[[
-                                            InlineKeyboardButton(
-                                                text=t("hk_btn_continue_local_voice", lang),
-                                                callback_data=f"hk:local:{job.id}",
+                                        _has_solvent_b = bool(
+                                            _hf_ledger.has_solvent_token_at_gate(
+                                                _next_door_s, state=_pool_snap_b
                                             )
-                                        ]]
+                                        )
+                                    except TypeError:
+                                        _has_solvent_b = bool(
+                                            _hf_ledger.has_solvent_token_at_gate(_next_door_s)
+                                        )
+                                    if not _has_solvent_b:
+                                        _now_b = time.time()
+                                        _dec_b = _free_gpu.check_promotion_guards(
+                                            int(job.user_id),
+                                            getattr(job, "input_text", None),
+                                            now=_now_b,
+                                        )
+                                        if _dec_b.allowed:
+                                            _dp_repark_b = bool(
+                                                _dp_choice_state
+                                                and _dp_choice_state.get("prompt_message_id")
+                                            )
+                                            _src_path_b = getattr(job, "source_audio_path", None)
+                                            if (
+                                                _src_path_b
+                                                and Path(_src_path_b).is_file()
+                                                and "temp" in str(_src_path_b)
+                                            ):
+                                                _dp_ref_dir_b = settings.storage_root / "dp_refs"
+                                                _dp_ref_dir_b.mkdir(parents=True, exist_ok=True)
+                                                _dp_ref_copy_b = (
+                                                    _dp_ref_dir_b
+                                                    / f"{job.id}{Path(_src_path_b).suffix or '.wav'}"
+                                                )
+                                                shutil.copy2(_src_path_b, _dp_ref_copy_b)
+                                                job.source_audio_path = str(_dp_ref_copy_b)
+
+                                            if _dp_choice_state is not None:
+                                                _dp_state_b = dict(_dp_choice_state)
+                                                if not float(_dp_state_b.get("first_parked_at") or 0.0):
+                                                    _dp_state_b["first_parked_at"] = float(
+                                                        _dp_choice_state.get("parked_at") or _now_b
+                                                    )
+                                                _dp_state_b["parked_at"] = _now_b
+                                                _dp_state_b.pop("resumed_at", None)
+                                                _dp_state_b["completed_units"] = _done_u
+                                                _dp_state_b["total_units"] = _tot_u
+                                                _dp_state_b["needed_gpu_s"] = _rem_gpu_s
+                                                _dp_state_b["pinned_space"] = (
+                                                    str(_pinned_sp) if _pinned_sp else None
+                                                )
+                                                _dp_state_b["worker_host"] = _vc.current_worker_host()
+                                                _dp_state_b["tier"] = _vc.TIER_FREE
+                                                _dp_state_b["park_reason"] = "quota_exhausted"
+                                                _dp_state_b["next_door_s"] = round(_next_door_s, 2)
+                                            else:
+                                                _dp_state_b = _vc.new_choice_state(
+                                                    _vc.KIND_CLONE,
+                                                    completed_units=_done_u,
+                                                    total_units=_tot_u,
+                                                    needed_gpu_s=_rem_gpu_s,
+                                                    pinned_space=_pinned_sp,
+                                                    worker_host=_vc.current_worker_host(),
+                                                    tier=_vc.TIER_FREE,
+                                                    park_reason="quota_exhausted",
+                                                    next_door_s=_next_door_s,
+                                                )
+                                            _dp_state_b["gpu_overflow"] = _free_gpu.build_gpu_overflow_meta(
+                                                _free_gpu.TRIGGER_RUNTIME_QUOTA,
+                                                now=_now_b,
+                                            )
+                                            job.status = JobStatus.WAITING_CHOICE.value
+                                            job.voice_choice_state = _vc.dump_choice_state(_dp_state_b)
+                                            await session.commit()
+                                            parked = True
+                                            _free_gpu.record_free_gpu_promotion(
+                                                int(job.user_id),
+                                                getattr(job, "input_text", None),
+                                                job_id=str(job.id),
+                                                now=_now_b,
+                                            )
+                                            if bot is not None:
+                                                if _dp_repark_b:
+                                                    await _vc.refresh_choice_prompt(
+                                                        bot,
+                                                        chat_id=_dp_state_b.get("prompt_chat_id")
+                                                        or target_chat_id,
+                                                        message_id=_dp_state_b.get("prompt_message_id"),
+                                                        job_id=str(job.id),
+                                                        kind=_vc.KIND_CLONE,
+                                                        lang=lang,
+                                                        state=_dp_state_b,
+                                                    )
+                                                else:
+                                                    _dp_mid_b = await _vc.deliver_choice_prompt(
+                                                        bot,
+                                                        chat_id=target_chat_id,
+                                                        message_id=target_msg_id,
+                                                        job_id=str(job.id),
+                                                        kind=_vc.KIND_CLONE,
+                                                        lang=lang,
+                                                        state=_dp_state_b,
+                                                    )
+                                                    if _dp_mid_b:
+                                                        _dp_state_b["prompt_chat_id"] = target_chat_id
+                                                        _dp_state_b["prompt_message_id"] = _dp_mid_b
+                                                        job.voice_choice_state = _vc.dump_choice_state(
+                                                            _dp_state_b
+                                                        )
+                                                        await session.commit()
+                                            logger.info(
+                                                "free_gpu_event action=promoted trigger=%s job=%s user=%s done_units=%d total_units=%d",
+                                                _free_gpu.TRIGGER_RUNTIME_QUOTA,
+                                                job.id,
+                                                job.user_id,
+                                                _done_u,
+                                                _tot_u,
+                                            )
+                                            return False
+                                        else:
+                                            if _dec_b.reason in ("per_user", "dedup_user_24h", "dedup_sybil"):
+                                                _free_gpu.record_free_block_reason(_dec_b.reason, now=_now_b)
+                                            logger.info(
+                                                "free_gpu_event action=skipped_guard trigger=%s reason=%s job=%s user=%s",
+                                                _free_gpu.TRIGGER_RUNTIME_QUOTA,
+                                                _dec_b.reason,
+                                                job.id,
+                                                job.user_id,
+                                            )
+
+                                # §4.5 Runtime fallback (ONLY when hf_home_key_enabled / canary is active
+                                # for this Free user and VoxCPM hit quota exhaustion after home-key + shared-pool walk):
+                                # - NEVER splice local-voice audio mid-WAV.
+                                # - Curated personas: discard partial VoxCPM audio and re-render the FULL text
+                                #   once on a gender-matched free system voice (`nara`), charging daily allowance
+                                #   (NOT the 180 s VoxCPM sub-cap).
+                                # - Own-voice: NEVER silently substitute a local voice; refund 100% (0 s deducted),
+                                #   mark FAILED, and offer a 1-tap inline button to render in a free system voice.
+                                _hk_runtime_active = (
+                                    (not _dp_paid)
+                                    and (not _is_free_cong)
+                                    and _hf_ledger.is_hf_home_key_active_for_user(job.user_id)
+                                )
+                                _is_curated_persona_job = bool(
+                                    getattr(job, "preset_voice", None)
+                                    and not getattr(job, "source_audio_path", None)
+                                )
+                                _hk_persona_rescued = False
+                                if _hk_runtime_active and _is_curated_persona_job:
+                                    try:
+                                        from app.services.queue import pick_gender_matched_local_voice
+                                        from app.services.recap_engine.nara_tts_engine import (
+                                            NaraTTSEngine,
+                                            get_nara_base_url,
+                                            record_nara_job_outcome,
+                                        )
+
+                                        if get_nara_base_url():
+                                            _local_slug = pick_gender_matched_local_voice(
+                                                preset_voice=getattr(job, "preset_voice", None),
+                                                gender_preset=_job_gender,
+                                            )
+                                            # Discard any partial VoxCPM output so we NEVER splice mid-WAV.
+                                            try:
+                                                converted_wav_path.unlink(missing_ok=True)
+                                            except OSError:
+                                                pass
+                                            _nara_rt_eng = NaraTTSEngine(
+                                                work_dir=temp_dir,
+                                                rate=job.speed_preset or DEFAULT_SPEED,
+                                                normalize_numbers=False,
+                                            )
+                                            loop_rt = asyncio.get_running_loop()
+                                            await loop_rt.run_in_executor(
+                                                None,
+                                                functools.partial(
+                                                    _nara_rt_eng.generate_channel99_voice,
+                                                    clean_text,
+                                                    _local_slug,
+                                                    output_path=converted_wav_path,
+                                                ),
+                                            )
+                                            if converted_wav_path.is_file() and converted_wav_path.stat().st_size > 100:
+                                                record_nara_job_outcome(kind="standalone", fell_back=False)
+                                                job.engine = "nara"
+                                                job.preset_voice = _local_slug
+                                                _vc.cleanup_clone_park_artifacts(str(job.id), None)
+                                                _hk_persona_rescued = True
+                                                logger.info(
+                                                    "Free persona job %s rescued via full-text local voice '%s' "
+                                                    "(no mid-WAV splice; VoxCPM sub-cap untouched)",
+                                                    job.id,
+                                                    _local_slug,
+                                                )
+                                    except Exception as _hk_nara_err:
+                                        logger.warning(
+                                            "Free persona job %s local-voice runtime rescue failed (%s); "
+                                            "falling through to clean 100%% refund.",
+                                            job.id,
+                                            _hk_nara_err,
+                                        )
+
+                                if _hk_persona_rescued:
+                                    # Proceed cleanly to Stage 4 delivery & billing (daily allowance, not VoxCPM cap).
+                                    pass
+                                else:
+                                    # Free + quota exhaustion (or global Free park cap full) -> fail-fast + instant restore
+                                    # (0 s deducted, never fall back to Edge/persona).
+                                    if not settings.is_admin(job.user_id):
+                                        res_ref = await refund_or_release_job(
+                                            session, job.user_id, str(job.id), reason="JOB_FAILED"
+                                        )
+                                        if not res_ref.get("found"):
+                                            from app.services.ledger import refund_job_seconds
+                                            await refund_job_seconds(session, job.user_id, str(job.id))
+                                    mb = await get_minute_balance(session, job.user_id)
+                                    bal_label = _format_free_balance_label(mb.clone_spendable_seconds)
+                                    _ff_reason = (
+                                        "free_park_cap"
+                                        if _is_free_cong
+                                        else "quota_exhausted"
                                     )
-                                    _own_msg = quota_msg + "\n\n" + t("hk_own_voice_runtime_prompt", lang)
-                                    if target_msg_id:
-                                        await bot.edit_message_text(
-                                            chat_id=target_chat_id,
-                                            message_id=target_msg_id,
-                                            text=_own_msg,
-                                            reply_markup=_hk_kb,
-                                            parse_mode="HTML",
+                                    if _is_free_cong:
+                                        quota_msg = t(
+                                            "worker_error_free_park_cap",
+                                            lang,
+                                            bal=bal_label,
                                         )
                                     else:
-                                        await bot.send_message(
-                                            chat_id=target_chat_id,
-                                            text=_own_msg,
-                                            reply_markup=_hk_kb,
-                                            parse_mode="HTML",
+                                        eta_label = _vc.quota_reset_estimate_label(needed_gpu_s=_rem_needed_gpu_s)
+                                        quota_msg = t(
+                                            "worker_error_quota_exhausted",
+                                            lang,
+                                            eta=eta_label,
+                                            bal=bal_label,
                                         )
-                                except Exception:
-                                    await safe_edit_status(bot, target_chat_id, target_msg_id, quota_msg)
-                            else:
-                                await safe_edit_status(bot, target_chat_id, target_msg_id, quota_msg)
-                            logger.info(
-                                "Free voice job %s failed-fast on quota/congestion (reason=%s, 0s deducted): %s",
-                                job.id,
-                                _ff_reason,
-                                e_vox,
-                            )
-                            return False
+                                    job.status = JobStatus.FAILED.value
+                                    job.error_message = quota_msg
+                                    job.finished_at = utc_now()
+                                    await session.commit()
+                                    if _hk_runtime_active and not _is_curated_persona_job and bot is not None:
+                                        # §4.5 Own-voice fence: 0 s deducted, NEVER auto-substitute;
+                                        # offer a 1-tap opt-in button to render saved text in a free system voice.
+                                        try:
+                                            from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-                    if not _hk_persona_rescued:
-                        raise
+                                            _hk_kb = InlineKeyboardMarkup(
+                                                inline_keyboard=[[
+                                                    InlineKeyboardButton(
+                                                        text=t("hk_btn_continue_local_voice", lang),
+                                                        callback_data=f"hk:local:{job.id}",
+                                                    )
+                                                ]]
+                                            )
+                                            _own_msg = quota_msg + "\n\n" + t("hk_own_voice_runtime_prompt", lang)
+                                            if target_msg_id:
+                                                await bot.edit_message_text(
+                                                    chat_id=target_chat_id,
+                                                    message_id=target_msg_id,
+                                                    text=_own_msg,
+                                                    reply_markup=_hk_kb,
+                                                    parse_mode="HTML",
+                                                )
+                                            else:
+                                                await bot.send_message(
+                                                    chat_id=target_chat_id,
+                                                    text=_own_msg,
+                                                    reply_markup=_hk_kb,
+                                                    parse_mode="HTML",
+                                                )
+                                        except Exception:
+                                            await safe_edit_status(bot, target_chat_id, target_msg_id, quota_msg)
+                                    else:
+                                        await safe_edit_status(bot, target_chat_id, target_msg_id, quota_msg)
+                                    logger.info(
+                                        "Free voice job %s failed-fast on quota/congestion (reason=%s, 0s deducted): %s",
+                                        job.id,
+                                        _ff_reason,
+                                        e_vox,
+                                    )
+                                    return False
+
+                            if not _hk_persona_rescued:
+                                raise
+                            break
                 finally:
                     _vox_runtime_seconds = round(max(0.0, time.monotonic() - _vox_t0), 3)
             else:
@@ -4639,6 +5624,9 @@ async def process_single_job(
         return False
 
     finally:
+        _abort_event.set()
+        if _clone_lease_registered:
+            unregister_active_clone_job(job_id)
         if _hf_in_flight_acquired:
             _hf_ledger.release_in_flight_gpu(job_id)
         if not (parked or gpu_rerouted or completion_parked):
@@ -4650,25 +5638,68 @@ async def process_single_job(
                 pass
         if tracker:
             await tracker.stop_ticker()
-        # Safe cleanup of intermediate files
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        if not (parked or gpu_rerouted or completion_parked):
-            cur_src = _safe_orm_attr(job, "source_audio_path", job_source_audio_path)
-            _vc.cleanup_clone_park_artifacts(job_id, cur_src)
-            if cur_src:
-                try:
-                    p = Path(cur_src)
-                    if p.is_file() and ("temp" in str(p) or "dp_refs" in str(p)):
-                        p.unlink(missing_ok=True)
-                except Exception:
-                    pass
+        # Phase A1 (F4): defer temp_dir/dp_refs deletion until the executor future finishes
+        # or a 5 s grace elapses so cleanup never races a dying thread.
+        _preserve_artifacts = bool(parked or gpu_rerouted or completion_parked)
+        _cur_src_clean = _safe_orm_attr(job, "source_audio_path", job_source_audio_path)
+
+        def _cleanup_dirs() -> None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            if not _preserve_artifacts:
+                _vc.cleanup_clone_park_artifacts(job_id, _cur_src_clean)
+                if _cur_src_clean:
+                    try:
+                        p = Path(_cur_src_clean)
+                        if p.is_file() and ("temp" in str(p) or "dp_refs" in str(p)):
+                            p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+        if _synth_exec_fut is not None and not _synth_exec_fut.done():
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(_synth_exec_fut),
+                    timeout=_CLONE_ABORT_CLEANUP_GRACE_S,
+                )
+            except BaseException:
+                pass
+            if not _synth_exec_fut.done():
+                _synth_exec_fut.add_done_callback(lambda _f: _cleanup_dirs())
+        _cleanup_dirs()
 
 
-# Batch AJ (M11): a single voice job may run at most this long.
-# Synthesis normally takes seconds-to-minutes; a hung engine call
-# previously pinned the ONLY worker slot (and the job, and its
-# concurrency slot) forever — the worker loop is serial.
+# Batch AJ (M11): base voice job deadline (progress-aware scaling in _compute_voice_job_deadline_seconds).
 VOICE_JOB_DEADLINE_SECONDS = 1800
+VOICE_JOB_DEADLINE_MAX_SECONDS = 5400
+VOICE_JOB_DEADLINE_PER_SLICE_SECONDS = 150
+
+
+def _compute_voice_job_deadline_seconds(job: Job | None) -> float:
+    """Progress-aware voice-job deadline: ``min(5400, max(1800, planned_slices * 150))``.
+
+    Preserves tightened override/test values when ``VOICE_JOB_DEADLINE_SECONDS < 1800``.
+    """
+    base = float(VOICE_JOB_DEADLINE_SECONDS)
+    if base < 1800.0:
+        return base
+    planned_slices = 1
+    if job is not None:
+        raw_txt = getattr(job, "input_text", None) or ""
+        if raw_txt:
+            try:
+                planned_slices = max(1, len(plan_session_slices(str(raw_txt))))
+            except Exception:
+                planned_slices = 1
+        else:
+            vc = _vc.parse_choice_state(getattr(job, "voice_choice_state", None))
+            if vc and int(vc.get("total_units") or 0) > 1:
+                planned_slices = int(vc["total_units"])
+    return float(
+        min(
+            VOICE_JOB_DEADLINE_MAX_SECONDS,
+            max(int(base), planned_slices * VOICE_JOB_DEADLINE_PER_SLICE_SECONDS),
+        )
+    )
 
 
 async def _fail_timed_out_job(job_id: str) -> None:
@@ -4820,7 +5851,7 @@ async def claim_and_process_next_job(
         timeout_seconds = (
             getattr(settings, "recap_stale_job_timeout_seconds", 2700)
             if is_recap
-            else VOICE_JOB_DEADLINE_SECONDS
+            else _compute_voice_job_deadline_seconds(job)
         )
         try:
             return await asyncio.wait_for(
@@ -4880,15 +5911,15 @@ async def claim_and_process_next_job(
             active_recap_tasks.add(task)
         return True
 
-    timeout_seconds = (
-        getattr(settings, "recap_stale_job_timeout_seconds", 2700)
-        if is_recap
-        else VOICE_JOB_DEADLINE_SECONDS
-    )
     async with AsyncSessionLocal() as process_session:
         job = await process_session.get(Job, job_id)
         if job is None:
             return False
+        timeout_seconds = (
+            getattr(settings, "recap_stale_job_timeout_seconds", 2700)
+            if is_recap
+            else _compute_voice_job_deadline_seconds(job)
+        )
         try:
             return await asyncio.wait_for(
                 process_single_job(session=process_session, job=job, bot=bot),
@@ -5206,7 +6237,10 @@ async def run_worker_loop(
                         recovered = await recover_stale_running_jobs(
                             session=session,
                             bot=bot,
-                            stale_timeout_seconds=settings.stale_job_timeout_seconds,
+                            stale_timeout_seconds=min(
+                                int(settings.stale_job_timeout_seconds),
+                                int(CLONE_STALE_INACTIVITY_S),
+                            ),
                             recap_stale_timeout_seconds=getattr(settings, "recap_stale_job_timeout_seconds", 2700),
                         )
                         if recovered:

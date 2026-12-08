@@ -1425,10 +1425,36 @@ async def claim_next_queued_job(
                     escalated_waited_s = waited_hyb_s
                 elif not gr_state.get("hybrid_escalated"):
                     if hybrid_healthy_cached is None:
-                        pool_metrics = _hf_ledger.compute_pool_metrics(now_ts=now_claim)
-                        hybrid_healthy_cached = _gpu_mod.hybrid_pool_healthy(
+                        pool_state_hyb = _hf_ledger.load_pool_state(now_ts=now_claim)
+                        pool_metrics = _hf_ledger.compute_pool_metrics(
+                            state=pool_state_hyb, now_ts=now_claim
+                        )
+                        hyb_base_ok = _gpu_mod.hybrid_pool_healthy(
                             pool_metrics, now=now_claim
                         )
+                        if hyb_base_ok:
+                            free_parked_n = (
+                                await count_free_parked_clone_jobs(session)
+                                if _gpu_mod.hybrid_contention_yield_enabled()
+                                else 0
+                            )
+                            comp_ok, comp_reason = _gpu_mod.hybrid_companion_gate_allows(
+                                pool_state_hyb,
+                                pool_metrics,
+                                active_voxcpm=active_voxcpm,
+                                free_parked_count=free_parked_n,
+                                now=now_claim,
+                            )
+                            if not comp_ok:
+                                logger.info(
+                                    "gpu_hybrid_event action=companion_blocked job=%s user=%s reason=%s",
+                                    jid,
+                                    cand.user_id,
+                                    comp_reason,
+                                )
+                            hybrid_healthy_cached = comp_ok
+                        else:
+                            hybrid_healthy_cached = False
                     if hybrid_healthy_cached:
                         hyb_st = dict(gr_state)
                         hyb_st["route"] = "hf"
@@ -1511,21 +1537,99 @@ async def claim_next_queued_job(
                 waited_s = max(0.0, now_claim - float(wait_since))
 
             if waited_s > valve_s:
-                gr_state.pop("hybrid_escalated", None)
-                gr_state["route"] = "hf"
-                gr_state["reroute_reason"] = "valve_wait_exceeded"
-                dumped_hf = _gpu_mod.dump_gpu_route_state(gr_state)
-                cand.gpu_route_state = dumped_hf
-                queued_state_writes.append((jid, dumped_hf))
-                claim_gpu_state_by_id[jid] = dumped_hf
+                from app.services.voice_chunking import (
+                    is_clone_session_slices_enabled as _sess_on,
+                    plan_session_slices as _plan_sess,
+                )
+
+                _v_slices = (
+                    _plan_sess(txt_c or "မင်္ဂလာပါ")
+                    if _sess_on()
+                    else [txt_c or "မင်္ဂလာပါ"]
+                )
+                _done_on_gpu = max(
+                    0,
+                    int(gr_state.get("slices_on_gpu") or gr_state.get("cum_slices_on_gpu") or 0),
+                )
+                _rem_v_slices = (
+                    _v_slices[_done_on_gpu:]
+                    if 0 < _done_on_gpu < len(_v_slices)
+                    else _v_slices
+                )
+                _viab_v = _hf_ledger.evaluate_hf_viability_for_clone(
+                    _rem_v_slices,
+                    force_reload=True,
+                    now_ts=now_claim,
+                    slices_on_gpu=_done_on_gpu,
+                    total_slices=len(_v_slices),
+                    check_gates=True,
+                )
+                _v_decision = "reroute_hf" if _viab_v.ok else "stay_gpu_hf_unviable"
                 logger.info(
-                    "gpu_valve_event action=rerouted_to_hf job=%s user=%s waited_s=%.1f valve_s=%.0f",
+                    "gpu_reroute_eval job=%s user=%s trigger=valve_wait_exceeded decision=%s "
+                    "hf_viable=%s reason=%s door_s=%.1f rem_slices=%d total_slices=%d "
+                    "viable_tokens=%d viable_cap=%d avail_s=%.1f needed_s=%.1f",
                     jid,
                     cand.user_id,
-                    waited_s,
-                    valve_s,
+                    _v_decision,
+                    _viab_v.ok,
+                    _viab_v.reason,
+                    _viab_v.door_s,
+                    _viab_v.rem_slices,
+                    _viab_v.total_slices,
+                    _viab_v.viable_tokens,
+                    _viab_v.viable_cap,
+                    _viab_v.avail_s,
+                    _viab_v.needed_rem_s,
                 )
-                hf_vox_candidates.append(cand)
+                if _viab_v.ok:
+                    gr_state.pop("hybrid_escalated", None)
+                    gr_state["route"] = "hf"
+                    gr_state["reroute_reason"] = "valve_wait_exceeded"
+                    gr_state["hops"] = int(gr_state.get("hops") or 0) + 1
+                    gr_state["last_hop_ts"] = round(now_claim, 3)
+                    gr_state["hf_viability"] = _viab_v.to_compact_dict()
+                    gr_state["hop_history"] = _gpu_mod.append_hop_history(
+                        gr_state,
+                        frm="gpu",
+                        to="hf",
+                        reason="valve_wait_exceeded",
+                        ts=now_claim,
+                        slices=_done_on_gpu,
+                    )
+                    dumped_hf = _gpu_mod.dump_gpu_route_state(gr_state)
+                    cand.gpu_route_state = dumped_hf
+                    queued_state_writes.append((jid, dumped_hf))
+                    claim_gpu_state_by_id[jid] = dumped_hf
+                    logger.info(
+                        "gpu_valve_event action=rerouted_to_hf job=%s user=%s waited_s=%.1f valve_s=%.0f",
+                        jid,
+                        cand.user_id,
+                        waited_s,
+                        valve_s,
+                    )
+                    hf_vox_candidates.append(cand)
+                else:
+                    # Phase B2: HF is unviable -> stay held in QUEUED on GPU track (never stamp sticky HF).
+                    _prev_hh = gr_state.get("hop_history") or []
+                    _last_stay_ts = (
+                        float(_prev_hh[-1].get("ts") or 0.0)
+                        if _prev_hh and _prev_hh[-1].get("to") == "stay_gpu"
+                        else 0.0
+                    )
+                    if (now_claim - _last_stay_ts) >= 60.0:
+                        gr_state["hf_viability"] = _viab_v.to_compact_dict()
+                        gr_state["hop_history"] = _gpu_mod.append_hop_history(
+                            gr_state,
+                            frm="gpu",
+                            to="stay_gpu",
+                            reason=f"stay:{_viab_v.reason}",
+                            ts=now_claim,
+                            slices=_done_on_gpu,
+                        )
+                        dumped_stay = _gpu_mod.dump_gpu_route_state(gr_state)
+                        cand.gpu_route_state = dumped_stay
+                        queued_state_writes.append((jid, dumped_stay))
             # else: remains held in QUEUED waiting for a GPU slot (no WAITING_CHOICE park).
 
     if queued_state_writes:
@@ -1632,12 +1736,54 @@ async def claim_next_queued_job(
             and _gpu_mod.recap_gpu_daily_cap_remaining_s() > 0.0
         )
         if is_vox and not is_gpu_claim and not _recap_full_gpu_claim:
-            adm = _hf_ledger.evaluate_voxcpm_admission(
-                kind="recap" if is_recap else "clone",
-                is_paid=is_paid_map.get(candidate_id, False),
-                units=units_map.get(candidate_id, 1),
-                est_audio_seconds=est_sec_map.get(candidate_id, 0.0),
-            )
+            _adm_extra_kw: dict[str, Any] = {}
+            if not is_recap:
+                from app.services.voice_chunking import (
+                    is_clone_session_slices_enabled as _adm_sess_on,
+                    plan_session_slices as _adm_plan_sess,
+                )
+
+                if _adm_sess_on():
+                    _adm_txt = prefetched_texts.get(candidate_id)
+                    if _adm_txt is None:
+                        _adm_txt = getattr(cand, "input_text", None) or ""
+                    _adm_slices = _adm_plan_sess(_adm_txt or "မင်္ဂလာပါ")
+                    _vc_st = _vc.parse_choice_state(getattr(cand, "voice_choice_state", None))
+                    _gr_st = _gpu_mod.parse_gpu_route_state(getattr(cand, "gpu_route_state", None))
+                    _done_u = max(
+                        int((_vc_st or {}).get("completed_units") or 0),
+                        int(_gr_st.get("slices_on_gpu") or 0),
+                    )
+                    _rem_sl = (
+                        _adm_slices[_done_u:]
+                        if 0 < _done_u < len(_adm_slices)
+                        else _adm_slices
+                    )
+                    _req_door_s = float(
+                        max(_hf_ledger.session_admission_gate_s(len(s)) for s in _rem_sl)
+                    )
+                    _req_needed_s = round(
+                        sum(_hf_ledger.session_call_gate_s(len(s)) for s in _rem_sl)
+                        * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER,
+                        2,
+                    )
+                    _adm_extra_kw["gate_s"] = _req_door_s
+                    _adm_extra_kw["needed_gpu_s"] = _req_needed_s
+            try:
+                adm = _hf_ledger.evaluate_voxcpm_admission(
+                    kind="recap" if is_recap else "clone",
+                    is_paid=is_paid_map.get(candidate_id, False),
+                    units=units_map.get(candidate_id, 1),
+                    est_audio_seconds=est_sec_map.get(candidate_id, 0.0),
+                    **_adm_extra_kw,
+                )
+            except TypeError:
+                adm = _hf_ledger.evaluate_voxcpm_admission(
+                    kind="recap" if is_recap else "clone",
+                    is_paid=is_paid_map.get(candidate_id, False),
+                    units=units_map.get(candidate_id, 1),
+                    est_audio_seconds=est_sec_map.get(candidate_id, 0.0),
+                )
             if not adm.admitted:
                 logger.debug(
                     "Holding queued VoxCPM job %s at claim gate (reason=%s, band=%s, needed=%.1fs, avail=%.1fs)",

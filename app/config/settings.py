@@ -429,6 +429,8 @@ class Settings(BaseSettings):
     gpu_hybrid_escalate_s: int = Field(default=75, alias="GPU_HYBRID_ESCALATE_S")
     gpu_hybrid_min_solvent: int = Field(default=40, alias="GPU_HYBRID_MIN_SOLVENT")
     gpu_hybrid_min_total_s: int = Field(default=6000, alias="GPU_HYBRID_MIN_TOTAL_S")
+    gpu_hybrid_min_session_ready_tokens: int = Field(default=25, alias="GPU_HYBRID_MIN_SESSION_READY_TOKENS")
+    gpu_hybrid_contention_yield_enabled: bool = Field(default=False, alias="GPU_HYBRID_CONTENTION_YIELD_ENABLED")
     # Paid recap per-segment HF -> RunPod GPU escalation (DARK by default; 2026-12-03)
     recap_gpu_escalation_enabled: bool = Field(default=False, alias="RECAP_GPU_ESCALATION_ENABLED")
     recap_gpu_escalate_after_s: int = Field(default=75, alias="RECAP_GPU_ESCALATE_AFTER_S")

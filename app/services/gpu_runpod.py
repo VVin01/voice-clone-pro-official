@@ -328,6 +328,105 @@ def hybrid_min_total_s() -> float:
     return max(0.0, _float_setting("gpu_hybrid_min_total_s", 6000.0))
 
 
+def hybrid_min_session_ready_tokens() -> int:
+    return max(0, _int_setting("gpu_hybrid_min_session_ready_tokens", 25))
+
+
+def hybrid_contention_yield_enabled() -> bool:
+    return _bool_setting("gpu_hybrid_contention_yield_enabled", False)
+
+
+# Phase B2/C1 constants (2026-12-08 GPU reroute valve)
+MAX_ROUTE_HOPS = 2
+GPU_STAY_MAX_RETRIES = 2
+GPU_STAY_LATER_CAP_S = 180.0
+GPU_STAY_VALVE_CAP_S = 900.0
+GPU_ROUTE_STATE_MAX_BYTES = 490
+REESCALATE_COOLDOWN_STREAK_S = 180.0
+REESCALATE_COOLDOWN_QUOTA_S = 30.0
+REESCALATE_PARK_MIN_AGE_S = 300.0
+NON_REESCALATABLE_REASONS = frozenset(
+    {
+        "reference_too_large",
+        "slice_call_cap",
+        "mode_off",
+        "not_paid",
+        "not_configured",
+        "killswitch_mode_off",
+        "killswitch_not_paid",
+        "killswitch_not_configured",
+        "killswitch_canary_mismatch",
+    }
+)
+
+
+def can_reescalate_to_gpu(
+    gr_state: Mapping[str, Any] | None,
+    *,
+    user_id: int,
+    is_paid: bool,
+    is_admin: bool = False,
+    trigger: str = "quota_exhausted",
+    now: float | None = None,
+    check_live_health: bool = False,
+) -> tuple[bool, str]:
+    """Phase C1 (F3): Bounded HF->GPU re-escalation guard for Paid Clone jobs.
+
+    Enforces:
+      - Paid Clone only (`is_paid=True`) and `gpu_route_for_user` allowed (mode/breaker/balance)
+      - `hops < MAX_ROUTE_HOPS` (2: gpu -> hf -> gpu; no ping-pong)
+      - Prior `reroute_reason` not structural/killswitch (`reference_too_large`, `slice_call_cap`,
+        `mode_off`, `not_paid`, `not_configured`, `killswitch_*`)
+      - Hop cooldown: >= 30 s for `quota_exhausted`, >= 180 s for streak/park triggers
+      - Optional live `/health` check confirming RunPod is not `throttled_empty`.
+    """
+    if not is_paid:
+        return False, "not_paid"
+    ts = time.time() if now is None else float(now)
+    st = gr_state if isinstance(gr_state, Mapping) else {}
+    hops = max(0, int(st.get("hops") or 0))
+    if hops >= MAX_ROUTE_HOPS:
+        return False, "max_route_hops"
+    prior_reason = str(st.get("reroute_reason") or "").strip().lower()
+    if prior_reason and (
+        prior_reason in NON_REESCALATABLE_REASONS
+        or prior_reason.startswith("killswitch_")
+    ):
+        return False, f"non_reescalatable_{prior_reason}"
+    dec = gpu_route_for_user(
+        int(user_id),
+        is_paid=True,
+        is_admin=bool(is_admin),
+        now=ts,
+    )
+    if not dec.allowed:
+        return False, f"gpu_blocked_{dec.reason}"
+    last_hop_ts = 0.0
+    try:
+        last_hop_ts = float(st.get("last_hop_ts") or 0.0)
+    except (TypeError, ValueError):
+        last_hop_ts = 0.0
+    min_cd = (
+        REESCALATE_COOLDOWN_QUOTA_S
+        if str(trigger).strip().lower() == "quota_exhausted"
+        else REESCALATE_COOLDOWN_STREAK_S
+    )
+    if last_hop_ts > 0.0 and (ts - last_hop_ts) < min_cd:
+        return False, "hop_cooldown"
+    if check_live_health:
+        acct = resolve_account()
+        if acct is None:
+            return False, "not_configured"
+        try:
+            cli = make_client(acct)
+            hp = cli.health() if cli is not None else None
+            if hp is not None and health_throttled_empty(hp):
+                return False, "gpu_throttled_empty"
+        except Exception:
+            pass
+    return True, "ok"
+
+
 def recap_gpu_escalation_enabled() -> bool:
     return _bool_setting("recap_gpu_escalation_enabled", False)
 
@@ -1013,6 +1112,53 @@ def hybrid_pool_healthy(metrics: Any, *, now: float | None = None) -> bool:
         return False
 
 
+def hybrid_companion_gate_allows(
+    pool_state: Mapping[str, Any] | None,
+    pool_metrics: Any,
+    *,
+    active_voxcpm: int = 0,
+    free_parked_count: int = 0,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """Phase B5 companion gate checked alongside ``hybrid_pool_healthy`` in ``queue.py``.
+
+    Never alters ``hybrid_pool_healthy`` (which is pinned by tests at 45s / 6000s).
+    Requires:
+      1. Pool depth ``usable_fraction > 0.40`` (BAND_NORMAL) when reported.
+      2. Session-ready tokens (``remaining_s >= 145 s``) >= ``gpu_hybrid_min_session_ready_tokens`` (25).
+      3. When ``gpu_hybrid_contention_yield_enabled`` is True: yield to GPU-first if
+         ``active_voxcpm >= 1`` or any Free job is parked on HF congestion.
+    """
+    ts = time.time() if now is None else float(now)
+    if pool_metrics is not None:
+        uf = (
+            pool_metrics.get("usable_fraction")
+            if isinstance(pool_metrics, Mapping)
+            else getattr(pool_metrics, "usable_fraction", None)
+        )
+        if uf is not None:
+            try:
+                if float(uf) <= 0.40:
+                    return False, "below_band_normal"
+            except (TypeError, ValueError):
+                pass
+
+    if isinstance(pool_state, Mapping) and pool_state.get("tokens"):
+        from app.services import hf_pool_ledger as _hfl
+
+        sr_tokens = _hfl.count_session_ready_tokens(pool_state, now_ts=ts)
+        if sr_tokens < hybrid_min_session_ready_tokens():
+            return False, "insufficient_session_ready_tokens"
+
+    if hybrid_contention_yield_enabled():
+        if int(active_voxcpm or 0) >= 1:
+            return False, "contention_active_voxcpm"
+        if int(free_parked_count or 0) > 0:
+            return False, "contention_free_parked"
+
+    return True, "ok"
+
+
 # ── Accounts (env-only secrets) ─────────────────────────────────────
 
 @dataclass(frozen=True)
@@ -1377,7 +1523,121 @@ def parse_gpu_route_state(raw: str | None) -> dict[str, Any]:
     bid = str(parsed.get("batch_id") or "").strip()
     if bid:
         out["batch_id"] = bid[:48]
+    # Phase B6 (F5) observability & bounded-hop fields
+    if "hops" in parsed and parsed.get("hops") is not None:
+        try:
+            hops_i = max(0, int(parsed.get("hops") or 0))
+            if hops_i > 0:
+                out["hops"] = hops_i
+        except (TypeError, ValueError):
+            pass
+    lht = parsed.get("last_hop_ts")
+    if lht is not None:
+        try:
+            lht_f = float(lht)
+            if math.isfinite(lht_f) and lht_f > 0:
+                out["last_hop_ts"] = round(lht_f, 3)
+        except (TypeError, ValueError):
+            pass
+    if "cum_slices_on_gpu" in parsed and parsed.get("cum_slices_on_gpu") is not None:
+        try:
+            out["cum_slices_on_gpu"] = max(0, int(parsed.get("cum_slices_on_gpu") or 0))
+        except (TypeError, ValueError):
+            pass
+    if "cum_gpu_calls" in parsed and parsed.get("cum_gpu_calls") is not None:
+        try:
+            out["cum_gpu_calls"] = max(0, int(parsed.get("cum_gpu_calls") or 0))
+        except (TypeError, ValueError):
+            pass
+    if "cum_gpu_cost_usd" in parsed and parsed.get("cum_gpu_cost_usd") is not None:
+        try:
+            c_usd = float(parsed.get("cum_gpu_cost_usd") or 0.0)
+            if math.isfinite(c_usd) and c_usd >= 0.0:
+                out["cum_gpu_cost_usd"] = round(c_usd, 6)
+        except (TypeError, ValueError):
+            pass
+    if "gpu_stay_retries" in parsed and parsed.get("gpu_stay_retries") is not None:
+        try:
+            sr_i = max(0, int(parsed.get("gpu_stay_retries") or 0))
+            if sr_i > 0:
+                out["gpu_stay_retries"] = sr_i
+        except (TypeError, ValueError):
+            pass
+    hfv = parsed.get("hf_viability")
+    if isinstance(hfv, Mapping):
+        clean_hfv: dict[str, Any] = {}
+        if "ok" in hfv:
+            clean_hfv["ok"] = bool(hfv.get("ok"))
+        if hfv.get("r") is not None:
+            clean_hfv["r"] = str(hfv.get("r") or "")[:36]
+        for k_num, prec in (("d", 1), ("av", 1)):
+            if hfv.get(k_num) is not None:
+                try:
+                    clean_hfv[k_num] = round(float(hfv.get(k_num)), prec)
+                except (TypeError, ValueError):
+                    pass
+        for k_int in ("vt", "vc"):
+            if hfv.get(k_int) is not None:
+                try:
+                    clean_hfv[k_int] = max(0, int(hfv.get(k_int)))
+                except (TypeError, ValueError):
+                    pass
+        if clean_hfv:
+            out["hf_viability"] = clean_hfv
+    hh = parsed.get("hop_history")
+    if isinstance(hh, list):
+        clean_hh: list[dict[str, Any]] = []
+        for item in hh[-4:]:
+            if not isinstance(item, Mapping):
+                continue
+            ent: dict[str, Any] = {}
+            fr_v = str(item.get("fr") or "").strip()[:8]
+            to_v = str(item.get("to") or "").strip()[:12]
+            r_v = str(item.get("r") or "").strip()[:28]
+            if fr_v:
+                ent["fr"] = fr_v
+            if to_v:
+                ent["to"] = to_v
+            if r_v:
+                ent["r"] = r_v
+            if item.get("ts") is not None:
+                try:
+                    ent["ts"] = int(float(item.get("ts")))
+                except (TypeError, ValueError):
+                    pass
+            if item.get("sl") is not None:
+                try:
+                    ent["sl"] = max(0, int(item.get("sl")))
+                except (TypeError, ValueError):
+                    pass
+            if ent:
+                clean_hh.append(ent)
+        if clean_hh:
+            out["hop_history"] = clean_hh[-4:]
     return out
+
+
+def append_hop_history(
+    state: Mapping[str, Any],
+    *,
+    frm: str,
+    to: str,
+    reason: str,
+    ts: float | None = None,
+    slices: int = 0,
+) -> list[dict[str, Any]]:
+    """Return updated `hop_history` (last 4 compact transitions)."""
+    hist = list(state.get("hop_history") or []) if isinstance(state, Mapping) else []
+    hist.append(
+        {
+            "fr": str(frm or "")[:8],
+            "to": str(to or "")[:12],
+            "r": str(reason or "")[:28],
+            "ts": int(time.time() if ts is None else float(ts)),
+            "sl": max(0, int(slices or 0)),
+        }
+    )
+    return hist[-4:]
 
 
 def is_free_batch_gpu_route(raw: str | None) -> bool:
@@ -1388,7 +1648,22 @@ def is_free_batch_gpu_route(raw: str | None) -> bool:
 
 def dump_gpu_route_state(state: Mapping[str, Any]) -> str:
     clean = parse_gpu_route_state(json.dumps(dict(state), ensure_ascii=False))
-    return json.dumps(clean, separators=(",", ":"), ensure_ascii=False)
+    raw = json.dumps(clean, separators=(",", ":"), ensure_ascii=False)
+    while len(raw.encode("utf-8")) > GPU_ROUTE_STATE_MAX_BYTES and clean.get("hop_history"):
+        hh = list(clean["hop_history"])
+        hh.pop(0)
+        if hh:
+            clean["hop_history"] = hh
+        else:
+            clean.pop("hop_history", None)
+        raw = json.dumps(clean, separators=(",", ":"), ensure_ascii=False)
+    if len(raw.encode("utf-8")) > GPU_ROUTE_STATE_MAX_BYTES and isinstance(clean.get("hf_viability"), dict):
+        hfv = dict(clean["hf_viability"])
+        if "r" in hfv:
+            hfv["r"] = str(hfv["r"])[:16]
+        clean["hf_viability"] = hfv
+        raw = json.dumps(clean, separators=(",", ":"), ensure_ascii=False)
+    return raw
 
 
 def reset_gpu_state_for_tests() -> None:
@@ -1766,6 +2041,9 @@ class SliceResult:
     execution_s: float
     queue_wait_s: float
     status: str
+    last_health_init: int = 0
+    midjob_cold_granted: bool = False
+    queue_limit_s: float = 0.0
 
 
 class RunPodClient:
@@ -1945,6 +2223,8 @@ class RunPodClient:
         queue_limit_s: float,
         execution_timeout_s: float | None = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        cold_allowance_cap_s: float | None = None,
+        abort_event: Optional[threading.Event] = None,
     ) -> SliceResult:
         """Submit one slice and poll to a terminal state.
 
@@ -1962,10 +2242,17 @@ class RunPodClient:
         pending: Optional[BaseException] = None
         status = ""
         data: dict[str, Any] = {}
+        effective_q_limit = float(queue_limit_s)
+        last_health_init = 0
+        midjob_cold_granted = False
         while True:
             self._sleep(interval)
             interval = min(POLL_INTERVAL_MAX_S, interval + POLL_INTERVAL_STEP_S)
             now = self._mono()
+            if abort_event is not None and abort_event.is_set():
+                self.cancel(job_id)
+                pending = GpuUnavailableError("cancelled_by_caller", "job aborted")
+                break
             if cancel_check is not None:
                 try:
                     if cancel_check():
@@ -1997,22 +2284,44 @@ class RunPodClient:
             status = str(data.get("status") or "").upper()
             if status == "IN_QUEUE":
                 waited = now - t_submit
-                if waited > queue_limit_s:
-                    self.cancel(job_id)
-                    pending = GpuUnavailableError("queue_wait", f"no worker within {int(queue_limit_s)}s")
-                    break
                 if waited >= HEALTH_PROBE_AFTER_QUEUE_S and (now - last_health_probe) >= HEALTH_PROBE_INTERVAL_S:
                     last_health_probe = now
                     hp = self.health()
-                    if hp is not None and health_throttled_empty(hp):
-                        throttled_since = throttled_since if throttled_since is not None else now
-                        if (now - throttled_since) >= THROTTLED_EMPTY_SUSTAIN_S:
-                            self.cancel(job_id)
-                            self._trip_breaker("throttled_empty")
-                            pending = GpuUnavailableError("throttled", "endpoint throttled with no workers")
-                            break
-                    else:
-                        throttled_since = None
+                    if hp is not None:
+                        w_map = hp.get("workers") if isinstance(hp, Mapping) else None
+                        if isinstance(w_map, Mapping):
+                            try:
+                                last_health_init = max(0, int(w_map.get("initializing") or 0))
+                            except (TypeError, ValueError):
+                                last_health_init = 0
+                        if (
+                            last_health_init > 0
+                            and cold_allowance_cap_s is not None
+                            and float(cold_allowance_cap_s) > effective_q_limit
+                        ):
+                            effective_q_limit = float(cold_allowance_cap_s)
+                            midjob_cold_granted = True
+                        if health_throttled_empty(hp):
+                            throttled_since = throttled_since if throttled_since is not None else now
+                            if (now - throttled_since) >= THROTTLED_EMPTY_SUSTAIN_S:
+                                self.cancel(job_id)
+                                self._trip_breaker("throttled_empty")
+                                err_th = GpuUnavailableError("throttled", "endpoint throttled with no workers")
+                                err_th.waited_s = round(waited, 3)  # type: ignore[attr-defined]
+                                err_th.queue_limit_s = round(effective_q_limit, 1)  # type: ignore[attr-defined]
+                                err_th.last_health_init = last_health_init  # type: ignore[attr-defined]
+                                pending = err_th
+                                break
+                        else:
+                            throttled_since = None
+                if waited > effective_q_limit:
+                    self.cancel(job_id)
+                    err_qw = GpuUnavailableError("queue_wait", f"no worker within {int(effective_q_limit)}s")
+                    err_qw.waited_s = round(waited, 3)  # type: ignore[attr-defined]
+                    err_qw.queue_limit_s = round(effective_q_limit, 1)  # type: ignore[attr-defined]
+                    err_qw.last_health_init = last_health_init  # type: ignore[attr-defined]
+                    pending = err_qw
+                    break
                 continue
             if status == "IN_PROGRESS":
                 if t_progress is None:
@@ -2028,7 +2337,7 @@ class RunPodClient:
                 pending = _classify_terminal_failure(status, data)
                 break
             # Unknown / transitional status: keep polling but bound the total.
-            if (now - t_submit) > (queue_limit_s + eff_exec_s + EXEC_CLIENT_GRACE_S):
+            if (now - t_submit) > (effective_q_limit + eff_exec_s + EXEC_CLIENT_GRACE_S):
                 self.cancel(job_id)
                 pending = GpuUnavailableError("status_stuck", "no terminal status")
                 break
@@ -2060,6 +2369,9 @@ class RunPodClient:
             execution_s=_ms_to_s(data.get("executionTime")),
             queue_wait_s=round(max(queue_wait, _ms_to_s(data.get("delayTime"))), 3),
             status=status,
+            last_health_init=last_health_init,
+            midjob_cold_granted=midjob_cold_granted,
+            queue_limit_s=round(effective_q_limit, 1),
         )
 
 

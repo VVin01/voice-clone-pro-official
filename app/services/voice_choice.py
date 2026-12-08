@@ -962,18 +962,32 @@ async def promote_free_park_to_gpu_queue(
     return True
 
 
-async def _flip_to_queued(session, job: Job, state: dict) -> bool:
+async def _flip_to_queued(
+    session,
+    job: Job,
+    state: dict,
+    *,
+    gpu_route_state: str | None = None,
+) -> bool:
     if is_free_choice_state(state) and not is_completion_pending_state(state):
         # §2.1: increment the persistent per-job resume counter before queuing (Free only; Paid stays byte-identical).
         state["resume_count"] = int(state.get("resume_count") or 0) + 1
     state["resumed_at"] = time.time()
+    vals: dict[str, Any] = {
+        "status": JobStatus.QUEUED.value,
+        "voice_choice_state": dump_choice_state(state),
+    }
+    if gpu_route_state is not None:
+        vals["gpu_route_state"] = gpu_route_state
     res = await session.execute(
         update(Job)
         .where(Job.id == job.id, Job.status == WAITING)
-        .values(status=JobStatus.QUEUED.value, voice_choice_state=dump_choice_state(state))
+        .values(**vals)
         .execution_options(synchronize_session=False)
     )
     await session.commit()
+    if res.rowcount == 1 and gpu_route_state is not None:
+        job.gpu_route_state = gpu_route_state
     return res.rowcount == 1
 
 
@@ -1322,8 +1336,181 @@ async def _sweep_one(
                 if sweep_ctx is not None:
                     sweep_ctx["still_parked_paid"] += 1
                 return
+        if state.get("park_reason") == "gpu_congestion" and state.get("kind") == KIND_CLONE:
+            from app.services import gpu_runpod as _gpu_mod
+            from app.services.voice_chunking import (
+                is_clone_session_slices_enabled as _vc_sess_on,
+                plan_session_slices as _vc_plan_sess,
+            )
+
+            _done_gpu_c = max(0, int(state.get("completed_units") or 0))
+            _tot_gpu_c = max(1, int(state.get("total_units") or 1))
+            _gr_prev = _gpu_mod.parse_gpu_route_state(getattr(job, "gpu_route_state", None))
+            _gpu_dec_c = _gpu_mod.gpu_route_for_user(
+                job.user_id,
+                is_paid=True,
+                is_admin=settings.is_admin(job.user_id),
+                now=now,
+            )
+            await _end_readonly_txn_preserving_scalars(session)
+            _gpu_can_resume = False
+            if _gpu_dec_c.allowed:
+                def _probe_gpu_health_ok() -> bool:
+                    acct = _gpu_mod.resolve_account()
+                    if acct is None:
+                        return False
+                    try:
+                        cli = _gpu_mod.make_client(acct)
+                        hp = cli.health()
+                        if hp is not None and _gpu_mod.health_throttled_empty(hp):
+                            return False
+                    except Exception:
+                        pass
+                    return True
+
+                _gpu_can_resume = await asyncio.to_thread(_probe_gpu_health_ok)
+
+            if _gpu_can_resume:
+                _gpu_mod.clear_job_rerouted(str(job.id))
+                _gr_next = dict(_gr_prev)
+                _gr_next["route"] = "gpu"
+                _gr_next.pop("reroute_reason", None)
+                _gr_next.pop("gpu_stay_retries", None)
+                _gr_next["hop_history"] = _gpu_mod.append_hop_history(
+                    _gr_next,
+                    frm="park",
+                    to="gpu",
+                    reason="gpu_congestion_resume",
+                    ts=now,
+                    slices=_done_gpu_c,
+                )
+                if await _flip_to_queued(
+                    session,
+                    job,
+                    state,
+                    gpu_route_state=_gpu_mod.dump_gpu_route_state(_gr_next),
+                ):
+                    counts["resumed"] += 1
+                    if sweep_ctx is not None:
+                        sweep_ctx["resumed_paid"] += 1
+                    logger.info(
+                        "dp_park_event action=resumed tier=%s kind=%s job=%s user=%s wait_s=%.1f route=gpu",
+                        tier_lbl,
+                        kind_lbl,
+                        job.id,
+                        job.user_id,
+                        wait_s,
+                    )
+                return
+
+            # GPU still unavailable: check if HF now passes viability + Gate A/B first.
+            _txt_c = getattr(job, "input_text", None) or ""
+            if _txt_c and _vc_sess_on():
+                _all_sl = _vc_plan_sess(_txt_c)
+                _rem_sl: Any = (
+                    _all_sl[_done_gpu_c:]
+                    if 0 < _done_gpu_c < len(_all_sl)
+                    else _all_sl
+                )
+                _tot_sl_n = len(_all_sl)
+            else:
+                _rem_sl = max(1, _tot_gpu_c - _done_gpu_c)
+                _tot_sl_n = _tot_gpu_c
+            _viab_c = await asyncio.to_thread(
+                _hf_ledger.evaluate_hf_viability_for_clone,
+                _rem_sl,
+                force_reload=True,
+                now_ts=now,
+                slices_on_gpu=_done_gpu_c,
+                total_slices=_tot_sl_n,
+                check_gates=True,
+            )
+            if _viab_c.ok and _viab_c.seeded:
+                _gr_hf = dict(_gr_prev)
+                _gr_hf["route"] = "hf"
+                _gr_hf["reroute_reason"] = "gpu_congestion_hf_resume"
+                _gr_hf["slices_on_gpu"] = _done_gpu_c
+                _gr_hf["hops"] = int(_gr_hf.get("hops") or 0) + 1
+                _gr_hf["last_hop_ts"] = round(now, 3)
+                _gr_hf["hf_viability"] = _viab_c.to_compact_dict()
+                _gr_hf["hop_history"] = _gpu_mod.append_hop_history(
+                    _gr_hf,
+                    frm="park",
+                    to="hf",
+                    reason="gpu_congestion_hf_resume",
+                    ts=now,
+                    slices=_done_gpu_c,
+                )
+                if await _flip_to_queued(
+                    session,
+                    job,
+                    state,
+                    gpu_route_state=_gpu_mod.dump_gpu_route_state(_gr_hf),
+                ):
+                    counts["resumed"] += 1
+                    if sweep_ctx is not None:
+                        sweep_ctx["resumed_paid"] += 1
+                    logger.info(
+                        "dp_park_event action=resumed tier=%s kind=%s job=%s user=%s wait_s=%.1f route=hf",
+                        tier_lbl,
+                        kind_lbl,
+                        job.id,
+                        job.user_id,
+                        wait_s,
+                    )
+                return
+
+            if paid_valve_anchor > 0.0 and (now - paid_valve_anchor) > PARK_SAFETY_VALVE_SECONDS:
+                await _expire_parked_job(session, job, state, bot)
+                counts["expired"] += 1
+                if sweep_ctx is not None:
+                    sweep_ctx["expired_paid"] += 1
+                return
+            counts["still_parked"] += 1
+            if sweep_ctx is not None:
+                sweep_ctx["still_parked_paid"] += 1
+            return
+
         await _end_readonly_txn_preserving_scalars(session)
-        if await asyncio.to_thread(_probe_capacity_compat, needed_gpu_s):
+        _paid_pool_st = (sweep_ctx or {}).get("pool_state")
+        if _paid_pool_st is None:
+            _paid_pool_st = _hf_ledger.load_pool_state(now_ts=now)
+        _paid_door_s = float(state.get("next_door_s") or 45.0)
+        _paid_tokens_ok = True
+        if state.get("kind") == KIND_CLONE and isinstance(_paid_pool_st, dict) and (_paid_pool_st.get("tokens") or {}):
+            _paid_tokens_ok = _hf_ledger.has_solvent_token_at_gate(
+                _paid_door_s, state=_paid_pool_st, now_ts=now
+            )
+            if _paid_tokens_ok:
+                _paid_rem_u = max(
+                    1,
+                    int(state.get("total_units") or 1) - int(state.get("completed_units") or 0),
+                )
+                if _paid_rem_u > 1:
+                    _est_debit = max(
+                        18.0,
+                        round(needed_gpu_s / (_paid_rem_u * _hf_ledger.PRE_JOB_SAFETY_MULTIPLIER), 2)
+                        if needed_gpu_s > 0.0
+                        else 60.0,
+                    )
+                    _cap_sum = 0
+                    for _t_row in (_paid_pool_st.get("tokens") or {}).values():
+                        if not isinstance(_t_row, dict):
+                            continue
+                        if str(_t_row.get("status") or "ok").strip().lower() == "auth_dead":
+                            continue
+                        _cd_t = _hf_ledger._parse_ts(_t_row.get("cooldown_until"))
+                        if _cd_t is not None and _cd_t > now:
+                            continue
+                        _rg_t = _hf_ledger.get_token_refused_gate_s(_t_row, now_ts=now)
+                        if _rg_t is not None and _paid_door_s >= _rg_t:
+                            continue
+                        _rem_t = max(0.0, float(_t_row.get("remaining_s") or 0.0))
+                        if _rem_t >= _paid_door_s:
+                            _cap_sum += 1 + int((_rem_t - _paid_door_s) // _est_debit)
+                    if _cap_sum < _paid_rem_u:
+                        _paid_tokens_ok = False
+        if _paid_tokens_ok and await asyncio.to_thread(_probe_capacity_compat, needed_gpu_s):
             if await _flip_to_queued(session, job, state):
                 counts["resumed"] += 1
                 if sweep_ctx is not None:
@@ -1345,6 +1532,82 @@ async def _sweep_one(
                     float((sweep_ctx or {}).get("available_gpu_s") or 0.0),
                 )
             return
+        # Phase C1 Trigger 3 (F3): Park-time HF->GPU re-escalation for Paid Clone jobs
+        # whose HF pool still fails viability after park_age >= 300 s.
+        if state.get("kind") == KIND_CLONE and parked_at > 0.0:
+            from app.services import gpu_runpod as _gpu_mod
+
+            if (now - parked_at) >= _gpu_mod.REESCALATE_PARK_MIN_AGE_S:
+                _gr_park = _gpu_mod.parse_gpu_route_state(getattr(job, "gpu_route_state", None))
+                _re_ok, _re_reason = await asyncio.to_thread(
+                    _gpu_mod.can_reescalate_to_gpu,
+                    _gr_park,
+                    user_id=job.user_id,
+                    is_paid=True,
+                    is_admin=settings.is_admin(job.user_id),
+                    trigger="park_timeout",
+                    now=now,
+                    check_live_health=True,
+                )
+                if _re_ok:
+                    _gpu_mod.clear_job_rerouted(str(job.id))
+                    _mf_path = settings.storage_root / "dp_refs" / str(job.id) / "manifest.json"
+                    if _mf_path.is_file():
+                        try:
+                            _mf_d = json.loads(_mf_path.read_text(encoding="utf-8"))
+                            if isinstance(_mf_d, dict):
+                                _mf_d.pop("gpu_rerouted", None)
+                                _mf_d.pop("gpu_reroute_reason", None)
+                                _mf_path.write_text(
+                                    json.dumps(_mf_d, ensure_ascii=False), encoding="utf-8"
+                                )
+                        except Exception:
+                            pass
+                    _done_u_re = max(0, int(state.get("completed_units") or 0))
+                    _gr_re = dict(_gr_park)
+                    _gr_re["route"] = "gpu"
+                    _gr_re.pop("reroute_reason", None)
+                    _gr_re.pop("hybrid", None)
+                    _gr_re.pop("hybrid_since", None)
+                    _gr_re.pop("hybrid_escalated", None)
+                    _gr_re.pop("gpu_stay_retries", None)
+                    _gr_re["hops"] = int(_gr_park.get("hops") or 0) + 1
+                    _gr_re["last_hop_ts"] = round(now, 3)
+                    _gr_re["hop_history"] = _gpu_mod.append_hop_history(
+                        _gr_park,
+                        frm="hf",
+                        to="gpu",
+                        reason="park_reescalate_gpu",
+                        ts=now,
+                        slices=_done_u_re,
+                    )
+                    if await _flip_to_queued(
+                        session,
+                        job,
+                        state,
+                        gpu_route_state=_gpu_mod.dump_gpu_route_state(_gr_re),
+                    ):
+                        counts["resumed"] += 1
+                        if sweep_ctx is not None:
+                            sweep_ctx["resumed_paid"] += 1
+                        logger.info(
+                            "gpu_reroute_eval job=%s user=%s trigger=park_timeout decision=reescalate_gpu "
+                            "park_age_s=%.1f hop=%d done_units=%d",
+                            job.id,
+                            job.user_id,
+                            now - parked_at,
+                            _gr_re["hops"],
+                            _done_u_re,
+                        )
+                        logger.info(
+                            "dp_park_event action=resumed tier=%s kind=%s job=%s user=%s wait_s=%.1f route=reescalate_gpu",
+                            tier_lbl,
+                            kind_lbl,
+                            job.id,
+                            job.user_id,
+                            wait_s,
+                        )
+                    return
         if paid_valve_anchor > 0.0 and (now - paid_valve_anchor) > PARK_SAFETY_VALVE_SECONDS:
             await _expire_parked_job(session, job, state, bot)
             counts["expired"] += 1
