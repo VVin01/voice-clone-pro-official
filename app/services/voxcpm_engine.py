@@ -383,6 +383,18 @@ class _FailoverBudgetExhaustedError(TimeoutError):
     innocent Spaces with <45s remaining budget are not penalized with a 10m cooldown."""
 
 
+class VoxCPMAbortedError(RuntimeError):
+    """Raised when the caller's ``abort_event`` fires (deadline, cancel, or terminal DB status).
+
+    Deliberately a ``RuntimeError`` (never ``TimeoutError``) with controlled wording
+    containing zero congestion/quota classifier markers.
+    """
+
+    def __init__(self, reason: str = "abort_event") -> None:
+        self.reason = str(reason or "abort_event")
+        super().__init__(f"voxcpm_aborted[{self.reason}]")
+
+
 TRANSIENT_RETRY_BACKOFF_SECONDS = 5.0
 
 
@@ -1685,10 +1697,17 @@ class VoxCPMEngine:
         self.gpu_execution_s_total: float = 0.0
         self.gpu_delay_s_total: float = 0.0
         self.gpu_queue_wait_s_total: float = 0.0
+        self.gpu_pure_queue_wait_s_total: float = 0.0
         self.gpu_reported_s_total: float = 0.0
         self.gpu_cold_start_s_total: float = 0.0
         self.gpu_first_slice_delay_s: Optional[float] = None
         self.gpu_seen_cold_workers: set[str] = set()
+        self.gpu_cold_grants_used: int = 0
+        self.gpu_last_queue_limit_s: float = 0.0
+        self.gpu_last_rem_valve_s: float = 0.0
+        self.gpu_last_claim_wait_s: float = 0.0
+        self.gpu_last_failing_wait_s: float = 0.0
+        self.gpu_last_health_init: int = 0
         # Home-key preference + deterministic Space seed (dark by default)
         self.preferred_token: Optional[str] = str(preferred_token).strip() if preferred_token else None
         self.preferred_token_refused: bool = False
@@ -1908,7 +1927,8 @@ class VoxCPMEngine:
         with self._lock:
             calls_made = int(self.gpu_slice_calls_made)
             slices_done = int(self.gpu_slices_completed)
-            q_wait_total = float(self.gpu_queue_wait_s_total)
+            pure_q_wait_total = float(self.gpu_pure_queue_wait_s_total)
+            cold_grants_used = int(self.gpu_cold_grants_used)
 
         if self.gpu_slice_call_cap is not None and calls_made >= self.gpu_slice_call_cap:
             raise _gpu_mod.GpuUnavailableError(
@@ -1950,23 +1970,56 @@ class VoxCPMEngine:
         exec_timeout_s = _gpu_mod.slice_timeout_s()
         slice_ord = int(gpu_slice_ordinal or (slices_done + 1))
         is_first_slice = (slices_done == 0 and slice_ord <= 1)
-        base_q_limit = (
-            _gpu_mod.cold_allowance_s()
-            if is_first_slice
+        cold_allow = _gpu_mod.cold_allowance_s()
+        later_override = (
+            gpu_route_ctx.get("later_slice_cap_override_s")
+            if isinstance(gpu_route_ctx, Mapping)
+            else None
+        )
+        valve_override = (
+            gpu_route_ctx.get("valve_wait_override_s")
+            if isinstance(gpu_route_ctx, Mapping)
+            else None
+        )
+        later_cap = (
+            max(1.0, float(later_override))
+            if later_override is not None and float(later_override) > 0.0
             else _gpu_mod.later_slice_queue_wait_s()
         )
+        valve_cap = (
+            max(1.0, float(valve_override))
+            if valve_override is not None and float(valve_override) > 0.0
+            else _gpu_mod.valve_wait_s()
+        )
+        base_q_limit = cold_allow if is_first_slice else later_cap
         claim_wait_s = max(
             0.0,
             float((gpu_route_ctx or {}).get("claim_wait_s") or 0.0)
             if isinstance(gpu_route_ctx, Mapping)
             else 0.0,
         )
-        rem_valve_s = _gpu_mod.valve_wait_s() - (claim_wait_s + q_wait_total)
+        # Phase A3 (F2): only pure_queue_wait_s (+ claim_wait_s) counts toward
+        # gpu_valve_wait_s; cold_start_s is tracked separately and never burns valve budget.
+        rem_valve_s = valve_cap - (claim_wait_s + pure_q_wait_total)
+        with self._lock:
+            self.gpu_last_claim_wait_s = round(claim_wait_s, 1)
+            self.gpu_last_rem_valve_s = round(max(0.0, rem_valve_s), 1)
         if rem_valve_s <= 0.0:
             raise _gpu_mod.GpuUnavailableError(
                 "valve_exhausted", "valve wait budget exhausted"
             )
-        queue_limit_s = min(base_q_limit, rem_valve_s)
+        # Wire MIN_QUEUE_LIMIT_S (15 s) clamp floor so a warm pickup is never refused by arithmetic.
+        min_floor = min(base_q_limit, float(_gpu_mod.MIN_QUEUE_LIMIT_S))
+        queue_limit_s = min(base_q_limit, max(min_floor, rem_valve_s))
+        # Mid-job cold grant (max 2 cold workers per job): when /health reports
+        # workers.initializing > 0 on a later slice, allow up to min(cold_allowance_s, rem_valve_s + cold_allowance_s).
+        cold_allowance_cap_s: Optional[float] = None
+        if (not is_first_slice) and cold_grants_used < 2:
+            cand_cold_cap = min(cold_allow, rem_valve_s + cold_allow)
+            if cand_cold_cap > queue_limit_s:
+                cold_allowance_cap_s = cand_cold_cap
+        with self._lock:
+            self.gpu_last_queue_limit_s = round(queue_limit_s, 1)
 
         return {
             "adapted_ref": adapted_ref,
@@ -1977,6 +2030,7 @@ class VoxCPMEngine:
             "exec_timeout_s": exec_timeout_s,
             "slice_ord": slice_ord,
             "queue_limit_s": queue_limit_s,
+            "cold_allowance_cap_s": cold_allowance_cap_s,
         }
 
     def _record_gpu_slice_metrics(
@@ -1989,6 +2043,9 @@ class VoxCPMEngine:
         raw_cold_s = max(0.0, float(res.output.get("cold_start_s") or 0.0))
         worker_id = str(res.output.get("worker_id") or "")
         attributed_cold_s = 0.0
+        midjob_cold_granted = bool(getattr(res, "midjob_cold_granted", False))
+        health_init = int(getattr(res, "last_health_init", 0) or 0)
+        res_q_limit = float(getattr(res, "queue_limit_s", 0.0) or 0.0)
         with self._lock:
             if raw_cold_s > 0.0:
                 wk_key = worker_id or "__anon_first__"
@@ -1996,11 +2053,18 @@ class VoxCPMEngine:
                     self.gpu_seen_cold_workers.add(wk_key)
                     attributed_cold_s = raw_cold_s
 
+            pure_q_wait_s = round(max(0.0, float(res.queue_wait_s or 0.0) - attributed_cold_s), 3)
             self.gpu_execution_s_total = round(self.gpu_execution_s_total + res.execution_s, 3)
             self.gpu_delay_s_total = round(self.gpu_delay_s_total + res.delay_s, 3)
             self.gpu_queue_wait_s_total = round(self.gpu_queue_wait_s_total + res.queue_wait_s, 3)
+            self.gpu_pure_queue_wait_s_total = round(self.gpu_pure_queue_wait_s_total + pure_q_wait_s, 3)
             self.gpu_reported_s_total = round(self.gpu_reported_s_total + reported_gpu_s, 3)
             self.gpu_cold_start_s_total = round(self.gpu_cold_start_s_total + attributed_cold_s, 3)
+            if attributed_cold_s > 0.0 or midjob_cold_granted:
+                self.gpu_cold_grants_used += 1
+            self.gpu_last_health_init = health_init
+            if res_q_limit > 0.0:
+                self.gpu_last_queue_limit_s = round(res_q_limit, 1)
             if self.gpu_first_slice_delay_s is None:
                 self.gpu_first_slice_delay_s = res.delay_s
             self.gpu_slices_completed += 1
@@ -2101,6 +2165,9 @@ class VoxCPMEngine:
             self.gpu_slice_calls_made += 1
             call_idx = self.gpu_slice_calls_made
         raw_cancel = kwargs.get("gpu_cancel_check")
+        abort_evt = kwargs.get("abort_event")
+        if abort_evt is not None and abort_evt.is_set():
+            raise VoxCPMAbortedError("abort_event")
         cancel_fn: Optional[Callable[[], bool]] = (
             (lambda: bool(raw_cancel())) if callable(raw_cancel) else None
         )
@@ -2110,7 +2177,25 @@ class VoxCPMEngine:
                 queue_limit_s=prep["queue_limit_s"],
                 execution_timeout_s=prep["exec_timeout_s"],
                 cancel_check=cancel_fn,
+                cold_allowance_cap_s=prep.get("cold_allowance_cap_s"),
+                abort_event=abort_evt,
             )
+        except _gpu_mod.GpuUnavailableError as gue:
+            waited_f = float(getattr(gue, "waited_s", 0.0) or 0.0)
+            q_lim_f = float(getattr(gue, "queue_limit_s", 0.0) or 0.0)
+            h_init_f = int(getattr(gue, "last_health_init", 0) or 0)
+            with self._lock:
+                self.gpu_last_failing_wait_s = round(max(0.0, waited_f), 3)
+                if q_lim_f > 0.0:
+                    self.gpu_last_queue_limit_s = round(q_lim_f, 1)
+                self.gpu_last_health_init = h_init_f
+                if gue.kind == "queue_wait" and waited_f > 0.0:
+                    self.gpu_pure_queue_wait_s_total = round(
+                        self.gpu_pure_queue_wait_s_total + waited_f, 3
+                    )
+            if abort_evt is not None and abort_evt.is_set():
+                raise VoxCPMAbortedError("abort_event") from None
+            raise
         except _gpu_mod.GpuJobError as gje:
             if getattr(gje, "kind", "") == "output_too_large":
                 self._record_gpu_error_metrics(gje)
@@ -2993,7 +3078,10 @@ class VoxCPMEngine:
         unpinned_max_fit_jumped = False
         free_refusal_sub_budget_cut = False
         non_quota_error_spaces: dict[str, set[str]] = {}
+        abort_evt = kwargs.get("abort_event")
         for attempt, (space_name, active_token) in enumerate(pairs, 1):
+            if abort_evt is not None and abort_evt.is_set():
+                raise VoxCPMAbortedError("abort_event")
             only_if_pin_qd = (
                 pair_only_if_pin_quota_dead[attempt - 1]
                 if (attempt - 1) < len(pair_only_if_pin_quota_dead)
@@ -3239,6 +3327,9 @@ class VoxCPMEngine:
                         attempt_holder["job"] = g_job
                         attempt_holder["stage"] = "poll"
                         while not g_job.done():
+                            if abort_evt is not None and abort_evt.is_set():
+                                _cancel_gradio_job(g_job)
+                                raise VoxCPMAbortedError("abort_event")
                             # Part 4 (#1) + Part C2: cancel orphaned Gradio GPU runs BEFORE raising TimeoutError.
                             if time.time() - attempt_start > attempt_cap_sec:
                                 _cancel_gradio_job(g_job)
@@ -3296,7 +3387,29 @@ class VoxCPMEngine:
                 # Give inner poll loop a tiny 0.25s grace so poll-timeout cancels `g_job`
                 # synchronously before waking; if `get_client`/`submit`/`result` itself hangs,
                 # `wait` still abandons the hung call promptly at ~attempt_cap_sec (Part C2).
-                if not attempt_done_evt.wait(timeout=attempt_cap_sec + 0.25):
+                if abort_evt is not None:
+                    wait_deadline = time.monotonic() + attempt_cap_sec + 0.25
+                    finished = False
+                    while True:
+                        if abort_evt.is_set():
+                            if attempt_holder.get("job") is not None:
+                                _cancel_gradio_job(attempt_holder["job"])
+                            raise VoxCPMAbortedError("abort_event")
+                        rem_w = wait_deadline - time.monotonic()
+                        if rem_w <= 0.0:
+                            break
+                        if attempt_done_evt.wait(timeout=min(1.0, rem_w)):
+                            finished = True
+                            break
+                    if not finished:
+                        if attempt_holder.get("job") is not None:
+                            _cancel_gradio_job(attempt_holder["job"])
+                        if abort_evt.is_set():
+                            raise VoxCPMAbortedError("abort_event")
+                        raise TimeoutError(
+                            f"VoxCPM 2 Space '{space_name}' attempt timed out after {attempt_cap_sec:g}s"
+                        )
+                elif not attempt_done_evt.wait(timeout=attempt_cap_sec + 0.25):
                     if attempt_holder.get("job") is not None:
                         _cancel_gradio_job(attempt_holder["job"])
                     raise TimeoutError(
@@ -3370,6 +3483,8 @@ class VoxCPMEngine:
                     attempt_holder["malformed_empty"] = True
                     raise RuntimeError(f"VoxCPM 2 returned empty result from space '{space_name}'")
 
+            except VoxCPMAbortedError:
+                raise
             except Exception as e_pair:
                 last_err = e_pair
                 now_err = time.time()

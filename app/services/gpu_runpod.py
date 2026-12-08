@@ -1766,6 +1766,9 @@ class SliceResult:
     execution_s: float
     queue_wait_s: float
     status: str
+    last_health_init: int = 0
+    midjob_cold_granted: bool = False
+    queue_limit_s: float = 0.0
 
 
 class RunPodClient:
@@ -1945,6 +1948,8 @@ class RunPodClient:
         queue_limit_s: float,
         execution_timeout_s: float | None = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        cold_allowance_cap_s: float | None = None,
+        abort_event: Optional[threading.Event] = None,
     ) -> SliceResult:
         """Submit one slice and poll to a terminal state.
 
@@ -1962,10 +1967,17 @@ class RunPodClient:
         pending: Optional[BaseException] = None
         status = ""
         data: dict[str, Any] = {}
+        effective_q_limit = float(queue_limit_s)
+        last_health_init = 0
+        midjob_cold_granted = False
         while True:
             self._sleep(interval)
             interval = min(POLL_INTERVAL_MAX_S, interval + POLL_INTERVAL_STEP_S)
             now = self._mono()
+            if abort_event is not None and abort_event.is_set():
+                self.cancel(job_id)
+                pending = GpuUnavailableError("cancelled_by_caller", "job aborted")
+                break
             if cancel_check is not None:
                 try:
                     if cancel_check():
@@ -1997,22 +2009,44 @@ class RunPodClient:
             status = str(data.get("status") or "").upper()
             if status == "IN_QUEUE":
                 waited = now - t_submit
-                if waited > queue_limit_s:
-                    self.cancel(job_id)
-                    pending = GpuUnavailableError("queue_wait", f"no worker within {int(queue_limit_s)}s")
-                    break
                 if waited >= HEALTH_PROBE_AFTER_QUEUE_S and (now - last_health_probe) >= HEALTH_PROBE_INTERVAL_S:
                     last_health_probe = now
                     hp = self.health()
-                    if hp is not None and health_throttled_empty(hp):
-                        throttled_since = throttled_since if throttled_since is not None else now
-                        if (now - throttled_since) >= THROTTLED_EMPTY_SUSTAIN_S:
-                            self.cancel(job_id)
-                            self._trip_breaker("throttled_empty")
-                            pending = GpuUnavailableError("throttled", "endpoint throttled with no workers")
-                            break
-                    else:
-                        throttled_since = None
+                    if hp is not None:
+                        w_map = hp.get("workers") if isinstance(hp, Mapping) else None
+                        if isinstance(w_map, Mapping):
+                            try:
+                                last_health_init = max(0, int(w_map.get("initializing") or 0))
+                            except (TypeError, ValueError):
+                                last_health_init = 0
+                        if (
+                            last_health_init > 0
+                            and cold_allowance_cap_s is not None
+                            and float(cold_allowance_cap_s) > effective_q_limit
+                        ):
+                            effective_q_limit = float(cold_allowance_cap_s)
+                            midjob_cold_granted = True
+                        if health_throttled_empty(hp):
+                            throttled_since = throttled_since if throttled_since is not None else now
+                            if (now - throttled_since) >= THROTTLED_EMPTY_SUSTAIN_S:
+                                self.cancel(job_id)
+                                self._trip_breaker("throttled_empty")
+                                err_th = GpuUnavailableError("throttled", "endpoint throttled with no workers")
+                                err_th.waited_s = round(waited, 3)  # type: ignore[attr-defined]
+                                err_th.queue_limit_s = round(effective_q_limit, 1)  # type: ignore[attr-defined]
+                                err_th.last_health_init = last_health_init  # type: ignore[attr-defined]
+                                pending = err_th
+                                break
+                        else:
+                            throttled_since = None
+                if waited > effective_q_limit:
+                    self.cancel(job_id)
+                    err_qw = GpuUnavailableError("queue_wait", f"no worker within {int(effective_q_limit)}s")
+                    err_qw.waited_s = round(waited, 3)  # type: ignore[attr-defined]
+                    err_qw.queue_limit_s = round(effective_q_limit, 1)  # type: ignore[attr-defined]
+                    err_qw.last_health_init = last_health_init  # type: ignore[attr-defined]
+                    pending = err_qw
+                    break
                 continue
             if status == "IN_PROGRESS":
                 if t_progress is None:
@@ -2028,7 +2062,7 @@ class RunPodClient:
                 pending = _classify_terminal_failure(status, data)
                 break
             # Unknown / transitional status: keep polling but bound the total.
-            if (now - t_submit) > (queue_limit_s + eff_exec_s + EXEC_CLIENT_GRACE_S):
+            if (now - t_submit) > (effective_q_limit + eff_exec_s + EXEC_CLIENT_GRACE_S):
                 self.cancel(job_id)
                 pending = GpuUnavailableError("status_stuck", "no terminal status")
                 break
@@ -2060,6 +2094,9 @@ class RunPodClient:
             execution_s=_ms_to_s(data.get("executionTime")),
             queue_wait_s=round(max(queue_wait, _ms_to_s(data.get("delayTime"))), 3),
             status=status,
+            last_health_init=last_health_init,
+            midjob_cold_granted=midjob_cold_granted,
+            queue_limit_s=round(effective_q_limit, 1),
         )
 
 

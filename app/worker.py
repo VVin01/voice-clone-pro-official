@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import threading
 import time
 from typing import Any
 import wave
@@ -1322,6 +1323,16 @@ async def _complete_synthesized_voice_job(
                 _cleanup_staged_clone_completion(job_id)
                 return False, False
 
+            if db_status == JobStatus.FAILED.value:
+                logger.warning(
+                    "clone_worker_aborted job=%s reason=already_failed_before_completion db_status=FAILED slice=0/0",
+                    job_id,
+                )
+                await _end_clean_readonly_txn(session)
+                _sync_job_scalars(job, {"status": JobStatus.FAILED.value})
+                _cleanup_staged_clone_completion(job_id)
+                return False, False
+
             if db_status == JobStatus.SUCCESS.value:
                 meta["billed"] = True
                 meta["success_committed"] = True
@@ -1372,6 +1383,16 @@ async def _complete_synthesized_voice_job(
                             await refund_job_seconds(session, user_id, job_id)
                     await session.commit()
                     _sync_job_scalars(job, {"status": JobStatus.CANCELLED.value})
+                    _cleanup_staged_clone_completion(job_id)
+                    return False, False
+
+                if post_sync_status == JobStatus.FAILED.value:
+                    logger.warning(
+                        "clone_worker_aborted job=%s reason=already_failed_after_sync db_status=FAILED slice=0/0",
+                        job_id,
+                    )
+                    await _end_clean_readonly_txn(session)
+                    _sync_job_scalars(job, {"status": JobStatus.FAILED.value})
                     _cleanup_staged_clone_completion(job_id)
                     return False, False
 
@@ -1701,31 +1722,154 @@ async def _complete_synthesized_voice_job(
     return True, False
 
 
-async def _probe_job_cancelled_fresh(job_id: str) -> bool:
+CLONE_STALE_INACTIVITY_S: float = 600.0
+CLONE_SLICE_INACTIVITY_S: float = 600.0
+_CLONE_ABORT_CLEANUP_GRACE_S: float = 5.0
+_TERMINAL_JOB_STATUSES = frozenset(
+    {
+        JobStatus.CANCELLED.value,
+        JobStatus.FAILED.value,
+        JobStatus.SUCCESS.value,
+    }
+)
+
+_ACTIVE_CLONE_LOCK = threading.Lock()
+_ACTIVE_CLONE_LEASES: dict[str, float] = {}
+
+
+class _CloneSliceInactivityTimeoutError(RuntimeError):
+    """Raised when a clone job makes zero slice progress past ``CLONE_SLICE_INACTIVITY_S``.
+
+    Deliberately NOT a ``TimeoutError`` so it cannot be confused with HF ZeroGPU
+    ``TimeoutError`` congestion exceptions (in Python 3.11+, ``asyncio.TimeoutError is TimeoutError``).
+    """
+
+
+class _CloneJobAbortedError(RuntimeError):
+    """Raised inside ``_synthesize_voxcpm_voice_job`` when the job is aborted
+    (deadline ``abort_event`` or terminal DB status ``CANCELLED`` / ``FAILED`` / ``SUCCESS``).
+
+    Deliberately NOT a ``TimeoutError`` and contains zero HF congestion markers.
+    """
+
+    def __init__(
+        self,
+        reason: str,
+        *,
+        db_status: str | None = None,
+        slice_idx: int = 0,
+        slices_total: int = 0,
+    ) -> None:
+        self.reason = str(reason or "aborted")
+        self.db_status = str(db_status) if db_status else None
+        self.slice_idx = int(slice_idx or 0)
+        self.slices_total = int(slices_total or 0)
+        super().__init__(f"clone_worker_aborted[{self.reason}]")
+
+
+def register_active_clone_job(job_id: str, *, now_ts: float | None = None) -> None:
+    ts = time.time() if now_ts is None else float(now_ts)
+    with _ACTIVE_CLONE_LOCK:
+        _ACTIVE_CLONE_LEASES[str(job_id)] = ts
+
+
+def touch_active_clone_job(job_id: str, *, now_ts: float | None = None) -> None:
+    ts = time.time() if now_ts is None else float(now_ts)
+    with _ACTIVE_CLONE_LOCK:
+        if str(job_id) in _ACTIVE_CLONE_LEASES:
+            _ACTIVE_CLONE_LEASES[str(job_id)] = ts
+
+
+def unregister_active_clone_job(job_id: str) -> None:
+    with _ACTIVE_CLONE_LOCK:
+        _ACTIVE_CLONE_LEASES.pop(str(job_id), None)
+
+
+def is_clone_executor_alive(
+    job_id: str,
+    *,
+    now_ts: float | None = None,
+    inactivity_seconds: float = CLONE_STALE_INACTIVITY_S,
+) -> bool:
+    """True when ``job_id`` has positive clone liveness evidence: an active
+    in-process worker lease OR a ``dp_refs/<job_id>/manifest.json`` modified
+    within ``inactivity_seconds`` (mirroring Recap's ``_is_recap_executor_alive``)."""
+    now = time.time() if now_ts is None else float(now_ts)
+    inact = max(1.0, float(inactivity_seconds))
+    jid = str(job_id)
+    with _ACTIVE_CLONE_LOCK:
+        lease_ts = _ACTIVE_CLONE_LEASES.get(jid)
+    if lease_ts is not None and (now - lease_ts) < inact:
+        return True
+    try:
+        manifest_path = settings.storage_root / "dp_refs" / jid / "manifest.json"
+        if manifest_path.is_file():
+            mt = float(manifest_path.stat().st_mtime)
+            if (now - mt) < inact:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+async def _probe_job_status_fresh(job_id: str) -> str | None:
     try:
         async with AsyncSessionLocal() as s_chk:
             st = (
                 await s_chk.execute(select(Job.status).where(Job.id == str(job_id)))
             ).scalar_one_or_none()
-            return st == JobStatus.CANCELLED.value
+            return str(st) if st is not None else None
     except Exception:
-        return False
+        return None
 
 
-def _make_gpu_cancel_checker(loop: asyncio.AbstractEventLoop, job_id: str):
-    """Thread-safe throttled cancel check so an in-flight RunPod slice calls /cancel."""
+async def _probe_job_cancelled_fresh(job_id: str) -> bool:
+    st = await _probe_job_status_fresh(job_id)
+    return st == JobStatus.CANCELLED.value
+
+
+def _make_clone_terminal_checker(
+    loop: asyncio.AbstractEventLoop,
+    job_id: str,
+    *,
+    min_interval_s: float = 0.0,
+):
+    """Thread-safe DB status probe returning a terminal status string
+    (``CANCELLED`` | ``FAILED`` | ``SUCCESS``) or ``None`` while active/unknown."""
     last_probe = [0.0]
 
-    def _chk() -> bool:
-        now_m = time.monotonic()
-        if (now_m - last_probe[0]) < 5.0:
-            return False
-        last_probe[0] = now_m
+    def _chk() -> str | None:
+        if min_interval_s > 0.0:
+            now_m = time.monotonic()
+            if (now_m - last_probe[0]) < min_interval_s:
+                return None
+            last_probe[0] = now_m
         try:
-            fut = asyncio.run_coroutine_threadsafe(_probe_job_cancelled_fresh(str(job_id)), loop)
-            return bool(fut.result(timeout=2.0))
+            fut = asyncio.run_coroutine_threadsafe(_probe_job_status_fresh(str(job_id)), loop)
+            st = fut.result(timeout=2.0)
+            if st in _TERMINAL_JOB_STATUSES:
+                return st
+            return None
         except Exception:
-            return False
+            return None
+
+    return _chk
+
+
+def _make_gpu_cancel_checker(
+    loop: asyncio.AbstractEventLoop,
+    job_id: str,
+    *,
+    abort_event: threading.Event | None = None,
+):
+    """Thread-safe throttled terminal check so an in-flight RunPod slice calls /cancel
+    on ``CANCELLED``, ``FAILED``, ``SUCCESS``, or ``abort_event``."""
+    term_chk = _make_clone_terminal_checker(loop, job_id, min_interval_s=5.0)
+
+    def _chk() -> bool:
+        if abort_event is not None and abort_event.is_set():
+            return True
+        return term_chk() is not None
 
     return _chk
 
@@ -1751,6 +1895,9 @@ def _synthesize_voxcpm_voice_job(
     route: str | None = None,
     gpu_route_ctx: dict[str, Any] | None = None,
     user_id: int | None = None,
+    abort_event: threading.Event | None = None,
+    terminal_status_check: Any = None,
+    progress_heartbeat: Any = None,
 ) -> Path:
     """Batch CH + Prosody Phase 1 + HF Pool Phase 1: VoxCPM synthesis for a voice-clone job.
 
@@ -1857,12 +2004,54 @@ def _synthesize_voxcpm_voice_job(
     if _accepts_allow_fb:
         # Part 2 (#1): Edge/persona fallback is unconditionally forbidden on clone paths.
         _dp_kwargs["allow_fallback"] = False
+    if abort_event is not None and _accepts_var_kw:
+        _dp_kwargs["abort_event"] = abort_event
     if _is_gpu_route and _accepts_route:
         _dp_kwargs["route"] = "gpu"
         if gpu_route_ctx is not None and _accepts_var_kw:
             _dp_kwargs["gpu_route_ctx"] = gpu_route_ctx
             if callable(gpu_route_ctx.get("cancel_check")):
                 _dp_kwargs["gpu_cancel_check"] = gpu_route_ctx["cancel_check"]
+
+    _vox_aborted_cls = getattr(_vx_mod, "VoxCPMAbortedError", None)
+
+    def _check_abort_or_terminal(slice_idx: int, total_slices: int) -> None:
+        if abort_event is not None and abort_event.is_set():
+            logger.warning(
+                "clone_worker_aborted job=%s reason=abort_event db_status=unknown slice=%d/%d",
+                job_id,
+                slice_idx,
+                total_slices,
+            )
+            raise _CloneJobAbortedError(
+                "abort_event",
+                db_status=None,
+                slice_idx=slice_idx,
+                slices_total=total_slices,
+            )
+        if callable(terminal_status_check):
+            term_st = terminal_status_check()
+            if term_st:
+                logger.warning(
+                    "clone_worker_aborted job=%s reason=db_terminal db_status=%s slice=%d/%d",
+                    job_id,
+                    term_st,
+                    slice_idx,
+                    total_slices,
+                )
+                raise _CloneJobAbortedError(
+                    "db_terminal",
+                    db_status=str(term_st),
+                    slice_idx=slice_idx,
+                    slices_total=total_slices,
+                )
+
+    def _is_abort_exc(exc: BaseException) -> bool:
+        if isinstance(exc, _CloneJobAbortedError):
+            return True
+        if _vox_aborted_cls is not None and isinstance(exc, _vox_aborted_cls):
+            return True
+        return False
 
     def _call_unit_with_bounded_retry(
         call_kw: dict[str, Any], *, req_gate_s: float | None = None
@@ -1876,6 +2065,8 @@ def _synthesize_voxcpm_voice_job(
             return res
         except Exception as exc:
             _sync_home_key_state()
+            if _is_abort_exc(exc):
+                raise
             if checkpoint_progress is not None:
                 checkpoint_progress["pinned_space"] = getattr(engine, "pinned_space", None)
             if (
@@ -1897,7 +2088,11 @@ def _synthesize_voxcpm_voice_job(
                 raise
             backoff_s = float(getattr(_vx_mod, "TRANSIENT_RETRY_BACKOFF_SECONDS", 5.0) or 0.0)
             if backoff_s > 0:
-                time.sleep(backoff_s)
+                if abort_event is not None:
+                    if abort_event.wait(timeout=backoff_s):
+                        raise _CloneJobAbortedError("abort_event")
+                else:
+                    time.sleep(backoff_s)
             try:
                 res_retry = engine.synthesize(**call_kw)
                 return res_retry
@@ -2159,6 +2354,7 @@ def _synthesize_voxcpm_voice_job(
 
         try:
             for idx, slice_text in enumerate(slices, 1):
+                _check_abort_or_terminal(idx, len(slices))
                 saved_st = saved_slice_status.get(idx)
                 if checkpoint_dir is not None:
                     ckpt_slice_file = checkpoint_dir / f"slice{idx:02d}.wav"
@@ -2290,6 +2486,21 @@ def _synthesize_voxcpm_voice_job(
                     assembled_texts.append(slice_text)
                 except Exception as exc_sess:
                     part_s.unlink(missing_ok=True)
+                    if _is_abort_exc(exc_sess):
+                        if not isinstance(exc_sess, _CloneJobAbortedError):
+                            logger.warning(
+                                "clone_worker_aborted job=%s reason=%s db_status=unknown slice=%d/%d",
+                                job_id,
+                                getattr(exc_sess, "reason", "abort_event"),
+                                idx,
+                                len(slices),
+                            )
+                            raise _CloneJobAbortedError(
+                                getattr(exc_sess, "reason", "abort_event"),
+                                slice_idx=idx,
+                                slices_total=len(slices),
+                            ) from None
+                        raise
                     # Trap #4: disable <=385-char legacy-chunk slice fallback on the GPU route
                     # so a failing endpoint never amplifies billing; go straight to re-route.
                     if _is_gpu_route or isinstance(
@@ -2320,6 +2531,7 @@ def _synthesize_voxcpm_voice_job(
                     fb_parts_for_slice: list[Path] = []
                     try:
                         for fb_i, fb_txt in enumerate(fb_chunks, 1):
+                            _check_abort_or_terminal(idx, len(slices))
                             part_fb = output_wav.parent / f"{output_wav.stem}.slice{idx:02d}.fb{fb_i:02d}.wav"
                             fb_kw: dict[str, Any] = {
                                 "text": fb_txt,
@@ -2348,9 +2560,24 @@ def _synthesize_voxcpm_voice_job(
                                 fb_kw,
                             )
                             fb_parts_for_slice.append(part_fb)
-                    except Exception:
+                    except Exception as exc_fb:
                         for p_tmp in fb_parts_for_slice:
                             p_tmp.unlink(missing_ok=True)
+                        if _is_abort_exc(exc_fb):
+                            if not isinstance(exc_fb, _CloneJobAbortedError):
+                                logger.warning(
+                                    "clone_worker_aborted job=%s reason=%s db_status=unknown slice=%d/%d",
+                                    job_id,
+                                    getattr(exc_fb, "reason", "abort_event"),
+                                    idx,
+                                    len(slices),
+                                )
+                                raise _CloneJobAbortedError(
+                                    getattr(exc_fb, "reason", "abort_event"),
+                                    slice_idx=idx,
+                                    slices_total=len(slices),
+                                ) from None
+                            raise
                         _persist_session_checkpoint(completed_slices)
                         if checkpoint_progress is not None:
                             checkpoint_progress["completed_units"] = completed_slices
@@ -2380,12 +2607,18 @@ def _synthesize_voxcpm_voice_job(
 
                 completed_slices = idx
                 _persist_session_checkpoint(completed_slices)
+                if callable(progress_heartbeat):
+                    try:
+                        progress_heartbeat()
+                    except Exception:
+                        pass
                 if checkpoint_progress is not None:
                     checkpoint_progress["completed_units"] = idx
                     checkpoint_progress["pinned_space"] = getattr(engine, "pinned_space", None)
                     checkpoint_progress["session_fallback_used"] = bool(session_fallback_used)
                     checkpoint_progress["remaining_gpu_s"] = _rem_session_gpu_s(idx)
 
+            _check_abort_or_terminal(len(slices), len(slices))
             pinned_sp_str = str(getattr(engine, "pinned_space", None) or "none")
             space_fam_switched = bool(getattr(engine, "space_family_switched", False))
             speed_tempo = resolve_speed_tempo(speed)
@@ -2616,6 +2849,7 @@ def _synthesize_voxcpm_voice_job(
         extra_prompt_kw["prompt_text"] = reference_transcript
 
     if len(chunks) <= 1:
+        _check_abort_or_terminal(1, 1)
         single_kw = {
             "text": text,
             "output_wav": output_wav,
@@ -2672,6 +2906,7 @@ def _synthesize_voxcpm_voice_job(
 
     try:
         for idx, chunk in enumerate(chunks, 1):
+            _check_abort_or_terminal(idx, len(chunks))
             part = output_wav.parent / f"{output_wav.stem}.chunk{idx:02d}.wav"
             ckpt_chunk_file = (
                 checkpoint_dir / f"chunk{idx:02d}.wav" if checkpoint_dir is not None else None
@@ -2753,10 +2988,17 @@ def _synthesize_voxcpm_voice_job(
                     pass
             completed_so_far = idx
             _persist_checkpoint(completed_so_far)
+            if callable(progress_heartbeat):
+                try:
+                    progress_heartbeat()
+                except Exception:
+                    pass
             if checkpoint_progress is not None:
                 checkpoint_progress["completed_units"] = idx
                 checkpoint_progress["pinned_space"] = getattr(engine, "pinned_space", None)
             parts.append(part)
+
+        _check_abort_or_terminal(len(chunks), len(chunks))
 
         # Part 6: Re-scored retry pass across raw chunks (<=2/job, <=1/chunk, Normal band >40% only),
         # ranked worst-scoring first against the global job/reference anchor.
@@ -3253,6 +3495,9 @@ async def process_single_job(
     _gpu_cost_usd_final: float | None = None
     _gpu_reported_s_final: float = 0.0
     _gpu_calls_final: int = 0
+    _abort_event = threading.Event()
+    _synth_exec_fut: asyncio.Future[Any] | None = None
+    _clone_lease_registered = False
     _dp_is_admin = settings.is_admin(user_id)
     _dp_paid = bool(
         _dp_is_admin
@@ -3675,8 +3920,19 @@ async def process_single_job(
                 }
 
                 _vox_t0 = time.monotonic()
+                register_active_clone_job(str(job.id))
+                _clone_lease_registered = True
                 try:
+                    import inspect as _worker_inspect
+
                     loop = asyncio.get_running_loop()
+                    _last_progress_mono = [time.monotonic()]
+
+                    def _progress_hb() -> None:
+                        _last_progress_mono[0] = time.monotonic()
+                        touch_active_clone_job(str(job.id))
+
+                    _terminal_chk = _make_clone_terminal_checker(loop, str(job.id), min_interval_s=0.0)
                     _gpu_ctx: dict[str, Any] | None = None
                     if _use_gpu_route:
                         _gpu_ctx = {
@@ -3684,33 +3940,75 @@ async def process_single_job(
                             "is_paid": _dp_paid,
                             "is_admin": _dp_is_admin,
                             "claim_wait_s": _claim_wait_s,
-                            "cancel_check": _make_gpu_cancel_checker(loop, str(job.id)),
+                            "cancel_check": _make_gpu_cancel_checker(
+                                loop, str(job.id), abort_event=_abort_event
+                            ),
                         }
-                    await loop.run_in_executor(
+                    _synth_call_kw: dict[str, Any] = dict(
+                        job_id=str(job.id),
+                        text=clean_text,
+                        output_wav=converted_wav_path,
+                        reference_wav=ref_wav,
+                        control_instruction=control_instruction,
+                        preset_voice=getattr(job, "preset_voice", None),
+                        speed=job.speed_preset or DEFAULT_SPEED,
+                        progress_cb=tracker.set_custom_note,
+                        reference_transcript=reference_transcript,
+                        reference_seconds=reference_seconds,
+                        tier="paid" if _dp_paid else "free",
+                        allow_fallback=False,
+                        gender_preset=_job_gender,
+                        checkpoint_dir=_ckpt_dir,
+                        checkpoint_progress=_ckpt_progress,
+                        route="gpu" if _use_gpu_route else None,
+                        gpu_route_ctx=_gpu_ctx,
+                        user_id=job.user_id,
+                    )
+                    try:
+                        _sv_sig = _worker_inspect.signature(_synthesize_voxcpm_voice_job)
+                        _sv_var = any(
+                            p.kind == _worker_inspect.Parameter.VAR_KEYWORD
+                            for p in _sv_sig.parameters.values()
+                        )
+                        if _sv_var or "abort_event" in _sv_sig.parameters:
+                            _synth_call_kw["abort_event"] = _abort_event
+                        if _sv_var or "terminal_status_check" in _sv_sig.parameters:
+                            _synth_call_kw["terminal_status_check"] = _terminal_chk
+                        if _sv_var or "progress_heartbeat" in _sv_sig.parameters:
+                            _synth_call_kw["progress_heartbeat"] = _progress_hb
+                    except Exception:
+                        pass
+
+                    _synth_exec_fut = loop.run_in_executor(
                         None,
                         functools.partial(
                             _synthesize_voxcpm_voice_job,
                             engine_inst,
-                            job_id=str(job.id),
-                            text=clean_text,
-                            output_wav=converted_wav_path,
-                            reference_wav=ref_wav,
-                            control_instruction=control_instruction,
-                            preset_voice=getattr(job, "preset_voice", None),
-                            speed=job.speed_preset or DEFAULT_SPEED,
-                            progress_cb=tracker.set_custom_note,
-                            reference_transcript=reference_transcript,
-                            reference_seconds=reference_seconds,
-                            tier="paid" if _dp_paid else "free",
-                            allow_fallback=False,
-                            gender_preset=_job_gender,
-                            checkpoint_dir=_ckpt_dir,
-                            checkpoint_progress=_ckpt_progress,
-                            route="gpu" if _use_gpu_route else None,
-                            gpu_route_ctx=_gpu_ctx,
-                            user_id=job.user_id,
+                            **_synth_call_kw,
                         ),
                     )
+                    _inact_limit = float(CLONE_SLICE_INACTIVITY_S)
+                    while not _synth_exec_fut.done():
+                        _idle_s = time.monotonic() - _last_progress_mono[0]
+                        _rem_inact = _inact_limit - _idle_s
+                        if _rem_inact <= 0.0:
+                            _abort_event.set()
+                            logger.error(
+                                "Voice job %s exceeded %.0fs slice inactivity watchdog; aborting worker thread.",
+                                job.id,
+                                _inact_limit,
+                            )
+                            raise _CloneSliceInactivityTimeoutError(
+                                f"Voice job slice inactivity watchdog ({_inact_limit:.0f}s) exceeded"
+                            )
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(_synth_exec_fut),
+                                timeout=min(5.0, _rem_inact),
+                            )
+                        except asyncio.TimeoutError:
+                            continue
+                    _synth_exec_fut.result()
                     if _hf_in_flight_acquired:
                         _hf_ledger.release_in_flight_gpu(str(job.id))
                         _hf_in_flight_acquired = False
@@ -3724,6 +4022,12 @@ async def process_single_job(
                         _exec_s = float(getattr(engine_inst, "gpu_execution_s_total", 0.0) or 0.0)
                         _delay_s = float(getattr(engine_inst, "gpu_delay_s_total", 0.0) or 0.0)
                         _cold_s = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
+                        _pure_q_s = float(getattr(engine_inst, "gpu_pure_queue_wait_s_total", 0.0) or 0.0)
+                        _fail_w_s = float(getattr(engine_inst, "gpu_last_failing_wait_s", 0.0) or 0.0)
+                        _q_lim_s = float(getattr(engine_inst, "gpu_last_queue_limit_s", 0.0) or 0.0)
+                        _rem_v_s = float(getattr(engine_inst, "gpu_last_rem_valve_s", 0.0) or 0.0)
+                        _cold_wks = len(getattr(engine_inst, "gpu_seen_cold_workers", None) or ())
+                        _h_init = int(getattr(engine_inst, "gpu_last_health_init", 0) or 0)
                         _cost_usd = _gpu_mod.job_cost_estimate_usd(_exec_s, _cold_s)
                         _gpu_cost_usd_final = _cost_usd
                         _gpu_reported_s_final = _rep_s
@@ -3731,7 +4035,9 @@ async def process_single_job(
                         logger.info(
                             "gpu_job_summary job=%s user=%s outcome=completed gpu_rerouted=False "
                             "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
-                            "execution_s=%.3f delay_s=%.3f cold_start_s=%.2f cost_est_usd=%.6f "
+                            "execution_s=%.3f delay_s=%.3f pure_queue_wait_s=%.3f failing_call_wait_s=%.3f "
+                            "queue_limit_s=%.1f claim_wait_s=%.1f rem_valve_s=%.1f cold_start_s=%.2f "
+                            "cold_workers=%d last_health_init=%d cost_est_usd=%.6f "
                             "reroute_reason=none",
                             job.id,
                             job.user_id,
@@ -3741,7 +4047,14 @@ async def process_single_job(
                             _rep_s,
                             _exec_s,
                             _delay_s,
+                            _pure_q_s,
+                            _fail_w_s,
+                            _q_lim_s,
+                            _claim_wait_s,
+                            _rem_v_s,
                             _cold_s,
+                            _cold_wks,
+                            _h_init,
                             _cost_usd,
                         )
                     elif _was_gpu_rerouted:
@@ -3757,6 +4070,32 @@ async def process_single_job(
                     if _hf_in_flight_acquired:
                         _hf_ledger.release_in_flight_gpu(str(job.id))
                         _hf_in_flight_acquired = False
+
+                    from app.services.voxcpm_engine import VoxCPMAbortedError as _VxAborted
+
+                    if isinstance(e_vox, (_CloneJobAbortedError, _VxAborted)):
+                        _ab_status = getattr(e_vox, "db_status", None)
+                        if not _ab_status:
+                            try:
+                                _ab_status = (
+                                    await session.execute(select(Job.status).where(Job.id == job_id))
+                                ).scalar_one_or_none()
+                            except Exception:
+                                _ab_status = None
+                        if _ab_status == JobStatus.CANCELLED.value:
+                            _gpu_mod.clear_job_rerouted(str(job.id))
+                            if not settings.is_admin(job.user_id):
+                                res_ref = await refund_or_release_job(
+                                    session, job.user_id, str(job.id), reason="USER_CANCELLED"
+                                )
+                                if not res_ref.get("found"):
+                                    from app.services.ledger import refund_job_seconds
+                                    await refund_job_seconds(session, job.user_id, str(job.id))
+                                await session.commit()
+                        return False
+
+                    if isinstance(e_vox, _CloneSliceInactivityTimeoutError):
+                        raise
 
                     # §4.3: GPU availability/capacity failure -> RUNNING to QUEUED with
                     # sticky route=hf (D8), preserving finished slices & reference audio;
@@ -3867,13 +4206,21 @@ async def process_single_job(
                         _exec_s_part = float(getattr(engine_inst, "gpu_execution_s_total", 0.0) or 0.0)
                         _delay_s_part = float(getattr(engine_inst, "gpu_delay_s_total", 0.0) or 0.0)
                         _cold_s_part = float(getattr(engine_inst, "gpu_cold_start_s_total", 0.0) or 0.0)
+                        _pure_q_part = float(getattr(engine_inst, "gpu_pure_queue_wait_s_total", 0.0) or 0.0)
+                        _fail_w_part = float(getattr(engine_inst, "gpu_last_failing_wait_s", 0.0) or 0.0)
+                        _q_lim_part = float(getattr(engine_inst, "gpu_last_queue_limit_s", 0.0) or 0.0)
+                        _rem_v_part = float(getattr(engine_inst, "gpu_last_rem_valve_s", 0.0) or 0.0)
+                        _cold_wks_part = len(getattr(engine_inst, "gpu_seen_cold_workers", None) or ())
+                        _h_init_part = int(getattr(engine_inst, "gpu_last_health_init", 0) or 0)
                         _rep_s_part = float(getattr(engine_inst, "gpu_reported_s_total", 0.0) or 0.0)
                         _calls_part = int(getattr(engine_inst, "gpu_slice_calls_made", 0) or 0)
                         _cost_part = _gpu_mod.job_cost_estimate_usd(_exec_s_part, _cold_s_part)
                         logger.info(
                             "gpu_job_summary job=%s user=%s outcome=rerouted_to_hf gpu_rerouted=True "
                             "slices_done=%d slices_total=%d slice_calls=%d gpu_seconds_used=%.2f "
-                            "execution_s=%.3f delay_s=%.3f cold_start_s=%.2f cost_est_usd=%.6f "
+                            "execution_s=%.3f delay_s=%.3f pure_queue_wait_s=%.3f failing_call_wait_s=%.3f "
+                            "queue_limit_s=%.1f claim_wait_s=%.1f rem_valve_s=%.1f cold_start_s=%.2f "
+                            "cold_workers=%d last_health_init=%d cost_est_usd=%.6f "
                             "reroute_reason=%s",
                             job.id,
                             job.user_id,
@@ -3883,7 +4230,14 @@ async def process_single_job(
                             _rep_s_part,
                             _exec_s_part,
                             _delay_s_part,
+                            _pure_q_part,
+                            _fail_w_part,
+                            _q_lim_part,
+                            _claim_wait_s,
+                            _rem_v_part,
                             _cold_s_part,
+                            _cold_wks_part,
+                            _h_init_part,
                             _cost_part,
                             e_vox.kind,
                         )
@@ -4639,6 +4993,9 @@ async def process_single_job(
         return False
 
     finally:
+        _abort_event.set()
+        if _clone_lease_registered:
+            unregister_active_clone_job(job_id)
         if _hf_in_flight_acquired:
             _hf_ledger.release_in_flight_gpu(job_id)
         if not (parked or gpu_rerouted or completion_parked):
@@ -4650,25 +5007,68 @@ async def process_single_job(
                 pass
         if tracker:
             await tracker.stop_ticker()
-        # Safe cleanup of intermediate files
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        if not (parked or gpu_rerouted or completion_parked):
-            cur_src = _safe_orm_attr(job, "source_audio_path", job_source_audio_path)
-            _vc.cleanup_clone_park_artifacts(job_id, cur_src)
-            if cur_src:
-                try:
-                    p = Path(cur_src)
-                    if p.is_file() and ("temp" in str(p) or "dp_refs" in str(p)):
-                        p.unlink(missing_ok=True)
-                except Exception:
-                    pass
+        # Phase A1 (F4): defer temp_dir/dp_refs deletion until the executor future finishes
+        # or a 5 s grace elapses so cleanup never races a dying thread.
+        _preserve_artifacts = bool(parked or gpu_rerouted or completion_parked)
+        _cur_src_clean = _safe_orm_attr(job, "source_audio_path", job_source_audio_path)
+
+        def _cleanup_dirs() -> None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            if not _preserve_artifacts:
+                _vc.cleanup_clone_park_artifacts(job_id, _cur_src_clean)
+                if _cur_src_clean:
+                    try:
+                        p = Path(_cur_src_clean)
+                        if p.is_file() and ("temp" in str(p) or "dp_refs" in str(p)):
+                            p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+        if _synth_exec_fut is not None and not _synth_exec_fut.done():
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(_synth_exec_fut),
+                    timeout=_CLONE_ABORT_CLEANUP_GRACE_S,
+                )
+            except BaseException:
+                pass
+            if not _synth_exec_fut.done():
+                _synth_exec_fut.add_done_callback(lambda _f: _cleanup_dirs())
+        _cleanup_dirs()
 
 
-# Batch AJ (M11): a single voice job may run at most this long.
-# Synthesis normally takes seconds-to-minutes; a hung engine call
-# previously pinned the ONLY worker slot (and the job, and its
-# concurrency slot) forever — the worker loop is serial.
+# Batch AJ (M11): base voice job deadline (progress-aware scaling in _compute_voice_job_deadline_seconds).
 VOICE_JOB_DEADLINE_SECONDS = 1800
+VOICE_JOB_DEADLINE_MAX_SECONDS = 5400
+VOICE_JOB_DEADLINE_PER_SLICE_SECONDS = 150
+
+
+def _compute_voice_job_deadline_seconds(job: Job | None) -> float:
+    """Progress-aware voice-job deadline: ``min(5400, max(1800, planned_slices * 150))``.
+
+    Preserves tightened override/test values when ``VOICE_JOB_DEADLINE_SECONDS < 1800``.
+    """
+    base = float(VOICE_JOB_DEADLINE_SECONDS)
+    if base < 1800.0:
+        return base
+    planned_slices = 1
+    if job is not None:
+        raw_txt = getattr(job, "input_text", None) or ""
+        if raw_txt:
+            try:
+                planned_slices = max(1, len(plan_session_slices(str(raw_txt))))
+            except Exception:
+                planned_slices = 1
+        else:
+            vc = _vc.parse_choice_state(getattr(job, "voice_choice_state", None))
+            if vc and int(vc.get("total_units") or 0) > 1:
+                planned_slices = int(vc["total_units"])
+    return float(
+        min(
+            VOICE_JOB_DEADLINE_MAX_SECONDS,
+            max(int(base), planned_slices * VOICE_JOB_DEADLINE_PER_SLICE_SECONDS),
+        )
+    )
 
 
 async def _fail_timed_out_job(job_id: str) -> None:
@@ -4820,7 +5220,7 @@ async def claim_and_process_next_job(
         timeout_seconds = (
             getattr(settings, "recap_stale_job_timeout_seconds", 2700)
             if is_recap
-            else VOICE_JOB_DEADLINE_SECONDS
+            else _compute_voice_job_deadline_seconds(job)
         )
         try:
             return await asyncio.wait_for(
@@ -4880,15 +5280,15 @@ async def claim_and_process_next_job(
             active_recap_tasks.add(task)
         return True
 
-    timeout_seconds = (
-        getattr(settings, "recap_stale_job_timeout_seconds", 2700)
-        if is_recap
-        else VOICE_JOB_DEADLINE_SECONDS
-    )
     async with AsyncSessionLocal() as process_session:
         job = await process_session.get(Job, job_id)
         if job is None:
             return False
+        timeout_seconds = (
+            getattr(settings, "recap_stale_job_timeout_seconds", 2700)
+            if is_recap
+            else _compute_voice_job_deadline_seconds(job)
+        )
         try:
             return await asyncio.wait_for(
                 process_single_job(session=process_session, job=job, bot=bot),
@@ -5206,7 +5606,10 @@ async def run_worker_loop(
                         recovered = await recover_stale_running_jobs(
                             session=session,
                             bot=bot,
-                            stale_timeout_seconds=settings.stale_job_timeout_seconds,
+                            stale_timeout_seconds=min(
+                                int(settings.stale_job_timeout_seconds),
+                                int(CLONE_STALE_INACTIVITY_S),
+                            ),
                             recap_stale_timeout_seconds=getattr(settings, "recap_stale_job_timeout_seconds", 2700),
                         )
                         if recovered:

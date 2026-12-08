@@ -80,7 +80,11 @@ async def recover_stale_running_jobs(
 
     from app.services import voice_choice as _vc_rec
     from app.services.tts_service import has_staged_tts_completion
-    from app.worker import has_staged_clone_completion
+    from app.worker import (
+        CLONE_STALE_INACTIVITY_S,
+        has_staged_clone_completion,
+        is_clone_executor_alive,
+    )
 
     for job_id in candidate_ids:
         # Clone & TTS Completion Resilience (2026-12-07): if a stale RUNNING
@@ -124,6 +128,18 @@ async def recover_stale_running_jobs(
                     "re-queued for completion instead of failing.",
                     job_id,
                 )
+            continue
+
+        # Phase A2 (2026-12-08): never stale-fail a RUNNING clone job whose
+        # executor is genuinely alive (active in-process worker lease OR
+        # fresh dp_refs/<job_id>/manifest.json progress within CLONE_STALE_INACTIVITY_S).
+        if is_clone_executor_alive(
+            job_id, inactivity_seconds=min(float(timeout), float(CLONE_STALE_INACTIVITY_S))
+        ):
+            logger.info(
+                "Skipping stale recovery for voice job %s: clone executor is alive/progressing.",
+                job_id,
+            )
             continue
 
         # Step 2: Atomic state transition from RUNNING -> FAILED
