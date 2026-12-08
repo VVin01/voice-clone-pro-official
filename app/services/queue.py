@@ -137,13 +137,15 @@ async def create_voice_clone_job(
     intake_res = normalize_myanmar_intake_text(text or "")
     if intake_res.fired:
         logger.info(
-            "myanmar_intake_repair user=%s path=%s zawgyi_converted=%s mark_reordered=%s drift_sites_detected=%d drift_mode=%s",
+            "myanmar_intake_repair user=%s path=%s zawgyi_converted=%s mark_reordered=%s drift_sites_detected=%d drift_mode=%s corrupt_detected=%s corrupt_anomalies=%d",
             user_id,
             "queue.create_voice_clone_job",
             intake_res.zawgyi_converted,
             intake_res.mark_reordered,
             intake_res.drift_sites_detected,
             intake_res.drift_mode,
+            intake_res.corrupt_unicode_detected,
+            intake_res.corrupt_unicode_anomalies,
         )
     text = intake_res.text
 

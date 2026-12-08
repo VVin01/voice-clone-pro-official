@@ -221,6 +221,7 @@ SETTING_TYPES: dict[str, type] = {
     "nara_request_timeout_s": int,
     "ai_prompt_profile": str,
     "myanmar_drift_repair_mode": str,
+    "myanmar_corrupt_unicode_mode": str,
     "voxcpm_timeout": int,
     "groq_whisper_model": str,
     "recap_on_queue": bool,

@@ -459,6 +459,8 @@ class Settings(BaseSettings):
     ai_prompt_profile: str = Field(default="v2", alias="AI_PROMPT_PROFILE")
     # Myanmar intake impossible-collision syllable drift repair mode ("repair" | "log_only" | "off")
     myanmar_drift_repair_mode: str = Field(default="repair", alias="MYANMAR_DRIFT_REPAIR_MODE")
+    # Myanmar intake corrupted-Unicode (1x zg2uni(unicode)) log-only detector ("log" | "off")
+    myanmar_corrupt_unicode_mode: str = Field(default="log", alias="MYANMAR_CORRUPT_UNICODE_MODE")
 
     # Payment accounts
     payment_kpay_number: str = ""

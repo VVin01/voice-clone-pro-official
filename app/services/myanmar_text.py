@@ -117,10 +117,14 @@ _PREPOSED_RA_RE = re.compile(
     r"[\u103B\u107D-\u1084](?=[\u1000-\u1021])"
 )
 
-# U+103A followed by a vowel sign or a medial: impossible for the
-# Unicode asat (which is followed by a consonant, a tone mark, or the
-# end of the syllable), but exactly how the Zawgyi medial YA combines.
-_YA_POSITION_RE = re.compile(r"\u103A(?=[\u102B-\u1034\u1036\u103B-\u103E])")
+# U+103A followed by a vowel sign (excluding U+1031) or a medial:
+# impossible for the Unicode asat, but how Zawgyi medial YA combines.
+# U+1031 is deliberately excluded from the lookahead (2026-12-08 P0):
+# Zawgyi stores U+1031 strictly BEFORE the base consonant (never after
+# medial YA), whereas Unicode users typing on a visual-order IME
+# routinely emit coda + U+103A + U+1031 + next_base (e.g. "စိတ်ေမာ"),
+# which repair_burmese_mark_order fixes losslessly downstream.
+_YA_POSITION_RE = re.compile(r"\u103A(?=[\u102B-\u1030\u1032-\u1034\u1036\u103B-\u103E])")
 
 # Genuine Unicode proof guards (2026-11-29 intake self-corruption fix):
 # 1) Post-posed closed e-vowel (consonant + optional stack/medials + U+1031
@@ -139,7 +143,7 @@ _POSTPOSED_CLOSED_E_RE = re.compile(
 )
 _UNICODE_ONLY_CODA_RE = re.compile(
     r"[\u1004\u1005\u1007\u1009\u100A\u100B-\u1014\u101A-\u101D]\u1037?\u103A"
-    r"(?![\u102B-\u1034\u1036\u103B-\u103E])"
+    r"(?![\u102B-\u1030\u1032-\u1034\u1036\u103B-\u103E])"
 )
 
 
@@ -148,20 +152,42 @@ def is_probably_zawgyi(text: str) -> bool:
 
     Returns True only on patterns that valid Unicode Burmese cannot
     produce (see the pattern comments above). Proper Unicode -- even a
-    single kinzi fragment, or genuine Unicode prose with an isolated
-    visual-IME pre-posed e glitch -- returns False.
+    single kinzi fragment, or genuine Unicode prose with isolated
+    visual-IME glitches or stray Zawgyi codepoints -- returns False.
     """
-    if not text or len(_MY_BLOCK_RE.findall(text)) < 2:
+    if not text:
         return False
-    if _ZAWGYI_ONLY_RE.search(text):
-        return True
-    if _YA_POSITION_RE.search(text):
-        return True
+    my_count = len(_MY_BLOCK_RE.findall(text))
+    if my_count < 2:
+        return False
 
-    has_true_unicode_proof = bool(
-        _POSTPOSED_CLOSED_E_RE.search(text)
-        or _UNICODE_ONLY_CODA_RE.search(text)
+    unicode_proof_count = (
+        len(_POSTPOSED_CLOSED_E_RE.findall(text))
+        + len(_UNICODE_ONLY_CODA_RE.findall(text))
     )
+    has_true_unicode_proof = unicode_proof_count > 0
+
+    strong_zg_count = (
+        len(_ZAWGYI_ONLY_RE.findall(text))
+        + len(_YA_POSITION_RE.findall(text))
+    )
+    if strong_zg_count > 0:
+        # Short or pure Zawgyi strings have zero Unicode proof -> fire
+        # immediately (preserves single-cluster Zawgyi conversion).
+        if not has_true_unicode_proof:
+            return True
+        # Hardening (2026-12-08 P0): when the document carries genuine
+        # Unicode proof (post-posed closed U+1031 / Unicode-only U+103A
+        # codas), 1-3 isolated glitches (e.g. a stray U+1094 aukmyit or
+        # a visual-order U+103A+vowel typo in a 28k-char novel) must NOT
+        # flip the entire document into _convert(). Require strong Zawgyi
+        # signals to either match/exceed Unicode proof OR reach >=5% of
+        # Myanmar characters alongside Zawgyi U+1039 asat evidence;
+        # otherwise fall through to the Unicode-guarded checks below.
+        if strong_zg_count >= unicode_proof_count:
+            return True
+        if (strong_zg_count / my_count) >= 0.05 and _ASAT_POSITION_RE.search(text):
+            return True
 
     if _PREPOSED_E_RE.search(text) or _PREPOSED_RA_RE.search(text):
         # Genuine Unicode with an isolated visual-IME pre-posed e
@@ -815,6 +841,144 @@ def repair_burmese_syllable_drift(text: str) -> str:
     return repair_burmese_syllable_drift_with_count(text)[0]
 
 
+# ---------------------------------------------------------------------------
+# Corrupted-Unicode (1x zg2uni(unicode)) log-only detector (2026-12-08)
+# ---------------------------------------------------------------------------
+# Detects proper-Unicode Burmese text that was previously run once through an
+# external Zawgyi->Unicode converter (Rabbit/Paragu family), shifting:
+#   U+1039 -> U+103A, U+103A -> U+103B, U+103B -> U+103C, U+103C -> U+103D,
+#   {U+103D, U+103E} -> U+103E.
+# Strictly read-only / telemetry-only: never alters text.
+
+MYANMAR_CORRUPT_UNICODE_MODES: tuple[str, ...] = ("log", "off")
+
+# Obstruent + medial HA (U+103E): in proper Unicode U+103E only attaches to
+# sonorants/nasals/liquids (င ည ဏ န မ ယ ရ လ ဝ); obstruent+WA shifts here.
+_CORRUPT_IMPOSSIBLE_HA_RE = re.compile(
+    r"[\u1000-\u1003\u1005-\u1008\u1010-\u1013\u1015-\u1018\u101E]\u103E"
+)
+# Double medial HA (from U+103D U+103E, e.g. ရွှေ -> ရှှေ, လွှတ် -> လှှတျ).
+_CORRUPT_DOUBLE_HA_RE = re.compile(r"\u103E\u103E")
+# Medial YA + medial RA on one syllable (e.g. ချက် -> ခကျြ, ပျော် -> ပျြော).
+_CORRUPT_YA_RA_RE = re.compile(r"\u103B\u103C")
+# Corrupted kinzi (U+1004 U+103A U+1039 -> U+1004 U+103B U+103A = ငျ်).
+_CORRUPT_BAD_KINZI_RE = re.compile(r"\u1004\u103B\u103A")
+# Non-YA consonant + U+103B (excludes velars/labials/LA that take medial YA,
+# plus စ (စျ=ဈ), သ (သျှ), and ယ (valid ယျာ/ဇေယျာ checked separately below)).
+_CORRUPT_IMPOSSIBLE_YA_RE = re.compile(
+    r"[\u1004\u1007\u1009\u100A\u100B-\u1014\u101B\u101D\u101F-\u1021]\u103B"
+)
+# Bare/final ယျ without a following vowel sign (valid ယျာ/ဥယျာဉ်/ဇေယျာ always
+# take a vowel; bare ယျ/ယျ့/ယျး comes from ယ် -> ယျ).
+_CORRUPT_FINAL_YYA_RE = re.compile(r"\u101A\u103B(?![\u102B-\u1036])")
+
+_CORRUPT_MIN_MYANMAR_CHARS = 40
+_CORRUPT_MIN_HARD_ANOMALIES = 5
+_CORRUPT_MIN_ANOMALY_DENSITY = 0.025
+_CORRUPT_MIN_YA_COUNT = 4
+_CORRUPT_MAX_ASAT_RATIO = 0.15
+
+
+@dataclass(frozen=True)
+class CorruptUnicodeStats:
+    detected: bool
+    myanmar_chars: int
+    hard_anomalies: int
+    impossible_ha: int
+    double_ha: int
+    ya_ra: int
+    bad_kinzi: int
+    impossible_ya: int
+    final_yya: int
+    asat_count: int
+    ya_count: int
+    asat_ratio: float
+
+
+def detect_double_converted_myanmar(text: str) -> CorruptUnicodeStats:
+    """Inspect ``text`` for 1x zg2uni(unicode) corruption signatures.
+
+    Strictly read-only. Deliberately requires ``ya_count >= 4`` and
+    ``asat_ratio < 0.15`` (asat starvation into U+103B) alongside hard
+    anomaly count/density, scoping detection to 1x zg2uni(unicode)
+    (external web-converter corruption) and NOT 2x/3x-converted artifacts
+    (where U+103B itself has shifted out). Never flags Zawgyi text.
+    """
+    if not text:
+        return CorruptUnicodeStats(
+            detected=False,
+            myanmar_chars=0,
+            hard_anomalies=0,
+            impossible_ha=0,
+            double_ha=0,
+            ya_ra=0,
+            bad_kinzi=0,
+            impossible_ya=0,
+            final_yya=0,
+            asat_count=0,
+            ya_count=0,
+            asat_ratio=0.0,
+        )
+
+    myanmar_chars = len(_MY_BLOCK_RE.findall(text))
+    if myanmar_chars < _CORRUPT_MIN_MYANMAR_CHARS or is_probably_zawgyi(text):
+        asat_count = text.count("\u103A")
+        ya_count = text.count("\u103B")
+        denom = asat_count + ya_count
+        return CorruptUnicodeStats(
+            detected=False,
+            myanmar_chars=myanmar_chars,
+            hard_anomalies=0,
+            impossible_ha=0,
+            double_ha=0,
+            ya_ra=0,
+            bad_kinzi=0,
+            impossible_ya=0,
+            final_yya=0,
+            asat_count=asat_count,
+            ya_count=ya_count,
+            asat_ratio=(asat_count / denom) if denom > 0 else 0.0,
+        )
+
+    impossible_ha = len(_CORRUPT_IMPOSSIBLE_HA_RE.findall(text))
+    double_ha = len(_CORRUPT_DOUBLE_HA_RE.findall(text))
+    ya_ra = len(_CORRUPT_YA_RA_RE.findall(text))
+    bad_kinzi = len(_CORRUPT_BAD_KINZI_RE.findall(text))
+    impossible_ya = len(_CORRUPT_IMPOSSIBLE_YA_RE.findall(text))
+    final_yya = len(_CORRUPT_FINAL_YYA_RE.findall(text))
+    hard_anomalies = (
+        impossible_ha + double_ha + ya_ra + bad_kinzi + impossible_ya + final_yya
+    )
+
+    asat_count = text.count("\u103A")
+    ya_count = text.count("\u103B")
+    denom = asat_count + ya_count
+    asat_ratio = (asat_count / denom) if denom > 0 else 0.0
+    asat_starved = (
+        ya_count >= _CORRUPT_MIN_YA_COUNT and asat_ratio < _CORRUPT_MAX_ASAT_RATIO
+    )
+
+    detected = (
+        hard_anomalies >= _CORRUPT_MIN_HARD_ANOMALIES
+        and (hard_anomalies / myanmar_chars) >= _CORRUPT_MIN_ANOMALY_DENSITY
+        and asat_starved
+    )
+    return CorruptUnicodeStats(
+        detected=detected,
+        myanmar_chars=myanmar_chars,
+        hard_anomalies=hard_anomalies,
+        impossible_ha=impossible_ha,
+        double_ha=double_ha,
+        ya_ra=ya_ra,
+        bad_kinzi=bad_kinzi,
+        impossible_ya=impossible_ya,
+        final_yya=final_yya,
+        asat_count=asat_count,
+        ya_count=ya_count,
+        asat_ratio=asat_ratio,
+    )
+
+
 @dataclass(frozen=True)
 class MyanmarIntakeResult:
     text: str
@@ -823,6 +987,9 @@ class MyanmarIntakeResult:
     drift_sites_detected: int
     drift_sites_repaired: int
     drift_mode: str
+    corrupt_unicode_detected: bool = False
+    corrupt_unicode_anomalies: int = 0
+    corrupt_unicode_mode: str = "log"
 
     @property
     def fired(self) -> bool:
@@ -830,6 +997,7 @@ class MyanmarIntakeResult:
             self.zawgyi_converted
             or self.mark_reordered
             or self.drift_sites_detected > 0
+            or self.corrupt_unicode_detected
         )
 
 
@@ -845,10 +1013,23 @@ def _resolve_myanmar_drift_repair_mode(mode: str | None = None) -> str:
     return raw if raw in MYANMAR_DRIFT_REPAIR_MODES else "repair"
 
 
+def _resolve_myanmar_corrupt_unicode_mode(mode: str | None = None) -> str:
+    if mode is not None:
+        raw = str(mode).strip().lower()
+    else:
+        from app.config.settings import settings as _settings
+
+        raw = str(
+            getattr(_settings, "myanmar_corrupt_unicode_mode", "log") or "log"
+        ).strip().lower()
+    return raw if raw in MYANMAR_CORRUPT_UNICODE_MODES else "log"
+
+
 def normalize_myanmar_intake_text(
     text: str | MyanmarIntakeResult | None,
     *,
     mode: str | None = None,
+    corrupt_mode: str | None = None,
 ) -> MyanmarIntakeResult:
     """Unified Myanmar intake choke point (Voice Clone + TTS).
 
@@ -857,6 +1038,9 @@ def normalize_myanmar_intake_text(
       2) ``repair_burmese_mark_order`` (intra-syllable & pre-posed e mark canonicalisation)
       3) ``repair_burmese_syllable_drift_with_count`` when the impossible-collision
          gate matches, governed by ``myanmar_drift_repair_mode`` (``repair | log_only | off``).
+      4) ``detect_double_converted_myanmar`` (log-only telemetry, runs only when
+         ``zawgyi_converted is False``), governed by ``myanmar_corrupt_unicode_mode``
+         (``log | off``). Never mutates ``text``.
     """
     if text is None:
         raw = ""
@@ -866,6 +1050,7 @@ def normalize_myanmar_intake_text(
         raw = str(text)
 
     eff_mode = _resolve_myanmar_drift_repair_mode(mode)
+    eff_corrupt_mode = _resolve_myanmar_corrupt_unicode_mode(corrupt_mode)
     if not raw:
         return MyanmarIntakeResult(
             text=raw,
@@ -874,6 +1059,9 @@ def normalize_myanmar_intake_text(
             drift_sites_detected=0,
             drift_sites_repaired=0,
             drift_mode=eff_mode,
+            corrupt_unicode_detected=False,
+            corrupt_unicode_anomalies=0,
+            corrupt_unicode_mode=eff_corrupt_mode,
         )
 
     after_zg = convert_zawgyi_to_unicode(raw)
@@ -897,6 +1085,14 @@ def normalize_myanmar_intake_text(
         else:
             final_text, repaired = after_mark, 0
 
+    if eff_corrupt_mode == "log" and not zawgyi_converted:
+        corrupt_stats = detect_double_converted_myanmar(final_text)
+        corrupt_detected = corrupt_stats.detected
+        corrupt_anomalies = corrupt_stats.hard_anomalies
+    else:
+        corrupt_detected = False
+        corrupt_anomalies = 0
+
     return MyanmarIntakeResult(
         text=final_text,
         zawgyi_converted=zawgyi_converted,
@@ -904,4 +1100,7 @@ def normalize_myanmar_intake_text(
         drift_sites_detected=detected,
         drift_sites_repaired=repaired,
         drift_mode=eff_mode,
+        corrupt_unicode_detected=corrupt_detected,
+        corrupt_unicode_anomalies=corrupt_anomalies,
+        corrupt_unicode_mode=eff_corrupt_mode,
     )
