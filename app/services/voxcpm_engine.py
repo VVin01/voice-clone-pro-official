@@ -1969,7 +1969,9 @@ class VoxCPMEngine:
 
         exec_timeout_s = _gpu_mod.slice_timeout_s()
         slice_ord = int(gpu_slice_ordinal or (slices_done + 1))
-        is_first_slice = (slices_done == 0 and slice_ord <= 1)
+        # Phase C2 (Q7): check slices_done == 0 (not slice_ord <= 1) so a job
+        # re-escalating onto GPU mid-stream still receives cold allowance on its first GPU slice.
+        is_first_slice = (slices_done == 0)
         cold_allow = _gpu_mod.cold_allowance_s()
         later_override = (
             gpu_route_ctx.get("later_slice_cap_override_s")
@@ -2148,6 +2150,13 @@ class VoxCPMEngine:
         }
         if kwargs.get("seed") is not None:
             payload["seed"] = int(kwargs["seed"])
+        elif self.seed is not None and is_voxcpm_deterministic_seed_enabled():
+            try:
+                _s_gpu_int = int(self.seed)
+                if _s_gpu_int >= 0:
+                    payload["seed"] = _s_gpu_int
+            except (TypeError, ValueError):
+                pass
 
         client = _gpu_mod.make_client()
         if client is None:
@@ -2224,7 +2233,13 @@ class VoxCPMEngine:
                 raise RuntimeError("VoxCPM 2 returned empty result from GPU endpoint")
 
             if skip_mastering:
-                _apply_fast_atempo_only(raw_slice_path, out_path, speed=speed)
+                # Phase C2 (Q7): standalone clone slices apply speed ONCE during post-stitch
+                # master_voxcpm_audio (matching HF path); only recap full-GPU scalar mode
+                # expects per-segment fast atempo here.
+                if bool((kwargs.get("gpu_route_ctx") or {}).get("recap_full_mode")):
+                    _apply_fast_atempo_only(raw_slice_path, out_path, speed=speed)
+                else:
+                    shutil.copy2(raw_slice_path, out_path)
             else:
                 master_voxcpm_audio(
                     raw_slice_path,

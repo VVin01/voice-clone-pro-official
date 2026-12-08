@@ -342,6 +342,89 @@ GPU_STAY_MAX_RETRIES = 2
 GPU_STAY_LATER_CAP_S = 180.0
 GPU_STAY_VALVE_CAP_S = 900.0
 GPU_ROUTE_STATE_MAX_BYTES = 490
+REESCALATE_COOLDOWN_STREAK_S = 180.0
+REESCALATE_COOLDOWN_QUOTA_S = 30.0
+REESCALATE_PARK_MIN_AGE_S = 300.0
+NON_REESCALATABLE_REASONS = frozenset(
+    {
+        "reference_too_large",
+        "slice_call_cap",
+        "mode_off",
+        "not_paid",
+        "not_configured",
+        "killswitch_mode_off",
+        "killswitch_not_paid",
+        "killswitch_not_configured",
+        "killswitch_canary_mismatch",
+    }
+)
+
+
+def can_reescalate_to_gpu(
+    gr_state: Mapping[str, Any] | None,
+    *,
+    user_id: int,
+    is_paid: bool,
+    is_admin: bool = False,
+    trigger: str = "quota_exhausted",
+    now: float | None = None,
+    check_live_health: bool = False,
+) -> tuple[bool, str]:
+    """Phase C1 (F3): Bounded HF->GPU re-escalation guard for Paid Clone jobs.
+
+    Enforces:
+      - Paid Clone only (`is_paid=True`) and `gpu_route_for_user` allowed (mode/breaker/balance)
+      - `hops < MAX_ROUTE_HOPS` (2: gpu -> hf -> gpu; no ping-pong)
+      - Prior `reroute_reason` not structural/killswitch (`reference_too_large`, `slice_call_cap`,
+        `mode_off`, `not_paid`, `not_configured`, `killswitch_*`)
+      - Hop cooldown: >= 30 s for `quota_exhausted`, >= 180 s for streak/park triggers
+      - Optional live `/health` check confirming RunPod is not `throttled_empty`.
+    """
+    if not is_paid:
+        return False, "not_paid"
+    ts = time.time() if now is None else float(now)
+    st = gr_state if isinstance(gr_state, Mapping) else {}
+    hops = max(0, int(st.get("hops") or 0))
+    if hops >= MAX_ROUTE_HOPS:
+        return False, "max_route_hops"
+    prior_reason = str(st.get("reroute_reason") or "").strip().lower()
+    if prior_reason and (
+        prior_reason in NON_REESCALATABLE_REASONS
+        or prior_reason.startswith("killswitch_")
+    ):
+        return False, f"non_reescalatable_{prior_reason}"
+    dec = gpu_route_for_user(
+        int(user_id),
+        is_paid=True,
+        is_admin=bool(is_admin),
+        now=ts,
+    )
+    if not dec.allowed:
+        return False, f"gpu_blocked_{dec.reason}"
+    last_hop_ts = 0.0
+    try:
+        last_hop_ts = float(st.get("last_hop_ts") or 0.0)
+    except (TypeError, ValueError):
+        last_hop_ts = 0.0
+    min_cd = (
+        REESCALATE_COOLDOWN_QUOTA_S
+        if str(trigger).strip().lower() == "quota_exhausted"
+        else REESCALATE_COOLDOWN_STREAK_S
+    )
+    if last_hop_ts > 0.0 and (ts - last_hop_ts) < min_cd:
+        return False, "hop_cooldown"
+    if check_live_health:
+        acct = resolve_account()
+        if acct is None:
+            return False, "not_configured"
+        try:
+            cli = make_client(acct)
+            hp = cli.health() if cli is not None else None
+            if hp is not None and health_throttled_empty(hp):
+                return False, "gpu_throttled_empty"
+        except Exception:
+            pass
+    return True, "ok"
 
 
 def recap_gpu_escalation_enabled() -> bool:

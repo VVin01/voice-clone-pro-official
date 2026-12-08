@@ -1532,6 +1532,82 @@ async def _sweep_one(
                     float((sweep_ctx or {}).get("available_gpu_s") or 0.0),
                 )
             return
+        # Phase C1 Trigger 3 (F3): Park-time HF->GPU re-escalation for Paid Clone jobs
+        # whose HF pool still fails viability after park_age >= 300 s.
+        if state.get("kind") == KIND_CLONE and parked_at > 0.0:
+            from app.services import gpu_runpod as _gpu_mod
+
+            if (now - parked_at) >= _gpu_mod.REESCALATE_PARK_MIN_AGE_S:
+                _gr_park = _gpu_mod.parse_gpu_route_state(getattr(job, "gpu_route_state", None))
+                _re_ok, _re_reason = await asyncio.to_thread(
+                    _gpu_mod.can_reescalate_to_gpu,
+                    _gr_park,
+                    user_id=job.user_id,
+                    is_paid=True,
+                    is_admin=settings.is_admin(job.user_id),
+                    trigger="park_timeout",
+                    now=now,
+                    check_live_health=True,
+                )
+                if _re_ok:
+                    _gpu_mod.clear_job_rerouted(str(job.id))
+                    _mf_path = settings.storage_root / "dp_refs" / str(job.id) / "manifest.json"
+                    if _mf_path.is_file():
+                        try:
+                            _mf_d = json.loads(_mf_path.read_text(encoding="utf-8"))
+                            if isinstance(_mf_d, dict):
+                                _mf_d.pop("gpu_rerouted", None)
+                                _mf_d.pop("gpu_reroute_reason", None)
+                                _mf_path.write_text(
+                                    json.dumps(_mf_d, ensure_ascii=False), encoding="utf-8"
+                                )
+                        except Exception:
+                            pass
+                    _done_u_re = max(0, int(state.get("completed_units") or 0))
+                    _gr_re = dict(_gr_park)
+                    _gr_re["route"] = "gpu"
+                    _gr_re.pop("reroute_reason", None)
+                    _gr_re.pop("hybrid", None)
+                    _gr_re.pop("hybrid_since", None)
+                    _gr_re.pop("hybrid_escalated", None)
+                    _gr_re.pop("gpu_stay_retries", None)
+                    _gr_re["hops"] = int(_gr_park.get("hops") or 0) + 1
+                    _gr_re["last_hop_ts"] = round(now, 3)
+                    _gr_re["hop_history"] = _gpu_mod.append_hop_history(
+                        _gr_park,
+                        frm="hf",
+                        to="gpu",
+                        reason="park_reescalate_gpu",
+                        ts=now,
+                        slices=_done_u_re,
+                    )
+                    if await _flip_to_queued(
+                        session,
+                        job,
+                        state,
+                        gpu_route_state=_gpu_mod.dump_gpu_route_state(_gr_re),
+                    ):
+                        counts["resumed"] += 1
+                        if sweep_ctx is not None:
+                            sweep_ctx["resumed_paid"] += 1
+                        logger.info(
+                            "gpu_reroute_eval job=%s user=%s trigger=park_timeout decision=reescalate_gpu "
+                            "park_age_s=%.1f hop=%d done_units=%d",
+                            job.id,
+                            job.user_id,
+                            now - parked_at,
+                            _gr_re["hops"],
+                            _done_u_re,
+                        )
+                        logger.info(
+                            "dp_park_event action=resumed tier=%s kind=%s job=%s user=%s wait_s=%.1f route=reescalate_gpu",
+                            tier_lbl,
+                            kind_lbl,
+                            job.id,
+                            job.user_id,
+                            wait_s,
+                        )
+                    return
         if paid_valve_anchor > 0.0 and (now - paid_valve_anchor) > PARK_SAFETY_VALVE_SECONDS:
             await _expire_parked_job(session, job, state, bot)
             counts["expired"] += 1
