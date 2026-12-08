@@ -190,6 +190,8 @@ SETTING_TYPES: dict[str, type] = {
     "gpu_hybrid_escalate_s": int,
     "gpu_hybrid_min_solvent": int,
     "gpu_hybrid_min_total_s": int,
+    "gpu_hybrid_min_session_ready_tokens": int,
+    "gpu_hybrid_contention_yield_enabled": bool,
     # Paid recap per-segment HF -> RunPod GPU escalation (DARK by default; 2026-12-03)
     "recap_gpu_escalation_enabled": bool,
     "recap_gpu_escalate_after_s": int,

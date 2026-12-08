@@ -2476,6 +2476,354 @@ def has_solvent_token_at_gate(
     return False
 
 
+# Phase B1/B3/B4 (2026-12-08 GPU reroute valve): clone HF viability + Gate A/B constants.
+CLONE_VIABILITY_DRIFT_BUFFER_S = 15.0
+CLONE_VIABILITY_UNVERIFIED_AGE_S = 6.0 * 3600.0
+CLONE_VIABILITY_MIDJOB_MAX_REM_SLICES = 3
+CLONE_VIABILITY_CLEAN_MAX_TOTAL_SLICES = 5
+CLONE_VIABILITY_MAX_POOL_SHARE = 0.05
+CLONE_VIABILITY_HOME_KEY_MIN_REMAINING = 20
+
+
+def count_session_ready_tokens(
+    state: Mapping[str, Any] | None = None,
+    *,
+    gate_s: float = SESSION_READY_MIN_GPU_S,
+    now_ts: float | None = None,
+) -> int:
+    """Count non-dead, non-cooling, uncapped tokens with `remaining_s >= gate_s`
+    (default `SESSION_READY_MIN_GPU_S = 145.0 s`). Returns 0 on unseeded state."""
+    now = time.time() if now_ts is None else float(now_ts)
+    st = load_pool_state(now_ts=now) if state is None else normalize_pool_state(state, now_ts=now)
+    tokens_map = st.get("tokens") or {}
+    if not tokens_map:
+        return 0
+    eff_gate = max(45.0, float(gate_s or SESSION_READY_MIN_GPU_S))
+    ready = 0
+    for row in tokens_map.values():
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("status") or "ok").strip().lower() == "auth_dead":
+            continue
+        cd_ts = _parse_ts(row.get("cooldown_until"))
+        if cd_ts is not None and cd_ts > now:
+            continue
+        rg, _ru = _extract_active_ceiling(row, now)
+        if rg is not None and eff_gate >= rg:
+            continue
+        rem = max(0.0, float(row.get("remaining_s") or 0.0))
+        if rem >= eff_gate:
+            ready += 1
+    return ready
+
+
+@dataclass(frozen=True)
+class HfCloneViability:
+    ok: bool
+    reason: str
+    seeded: bool
+    door_s: float
+    rem_slices: int
+    total_slices: int
+    viable_tokens: int
+    viable_cap: int
+    avail_s: float
+    total_base_s: float
+    needed_rem_s: float
+    healthy_spaces: int
+    cooling_spaces: int
+    usable_fraction: float
+    home_keys_remaining: int | None = None
+
+    def to_compact_dict(self) -> dict[str, Any]:
+        return {
+            "ok": bool(self.ok),
+            "r": str(self.reason or "")[:36],
+            "d": round(float(self.door_s), 1),
+            "vt": int(self.viable_tokens),
+            "vc": int(self.viable_cap),
+            "av": round(float(self.avail_s), 1),
+        }
+
+
+def _resolve_gpu_spaces_for_viability(spaces: Sequence[str] | None = None) -> list[str]:
+    try:
+        from app.services.voxcpm_engine import (
+            get_configured_spaces,
+            is_cpu_demo_space,
+            is_voxcpm_v1_space,
+        )
+
+        raw_spaces = list(spaces) if spaces is not None else list(get_configured_spaces())
+        return [
+            str(sp).strip()
+            for sp in raw_spaces
+            if str(sp).strip()
+            and not is_voxcpm_v1_space(sp)
+            and not is_cpu_demo_space(sp)
+        ]
+    except Exception:
+        return [str(sp).strip() for sp in (spaces or ()) if str(sp).strip()]
+
+
+def evaluate_hf_viability_for_clone(
+    remaining_slices: Sequence[str] | Sequence[int] | int,
+    *,
+    state: Mapping[str, Any] | None = None,
+    force_reload: bool = True,
+    now_ts: float | None = None,
+    slices_on_gpu: int = 0,
+    total_slices: int | None = None,
+    check_gates: bool = True,
+    spaces: Sequence[str] | None = None,
+) -> HfCloneViability:
+    """Phase B1/B3/B4: Door-aware per-token HF viability + Gate A (length ceiling) +
+    Gate B (pool-share / post-watermark / home-key reserve) for a clone job's remaining slices.
+
+    - Permissive (`ok=True, reason='unseeded_permissive'`) when the pool ledger has no
+      seeded tokens (`tokens == {}`) and Gate A passes.
+    - Never called on the GPU happy path — only inside reroute/valve/claim/park decisions.
+    """
+    now = time.time() if now_ts is None else float(now_ts)
+    if isinstance(remaining_slices, int):
+        rem_lens = [1200] * max(1, int(remaining_slices))
+    else:
+        rem_lens = []
+        for item in (remaining_slices or ()):
+            if isinstance(item, (int, float)):
+                rem_lens.append(max(1, int(item)))
+            else:
+                rem_lens.append(max(1, len(str(item))))
+        if not rem_lens:
+            rem_lens = [1200]
+
+    rem_n = len(rem_lens)
+    done_gpu = max(0, int(slices_on_gpu or 0))
+    tot_n = max(rem_n, int(total_slices) if total_slices is not None else (done_gpu + rem_n))
+
+    door_list = [session_admission_gate_s(n) for n in rem_lens]
+    debit_list = [session_call_gate_s(n) for n in rem_lens]
+    base_req_door_s = float(max(door_list))
+    needed_rem_s = round(sum(debit_list) * PRE_JOB_SAFETY_MULTIPLIER, 2)
+    sorted_debits = sorted(debit_list)
+    mid_i = len(sorted_debits) // 2
+    median_debit_s = max(
+        1.0,
+        float(
+            sorted_debits[mid_i]
+            if len(sorted_debits) % 2 == 1
+            else (sorted_debits[mid_i - 1] + sorted_debits[mid_i]) / 2.0
+        ),
+    )
+
+    # Gate A (B3): structural length ceiling — GPU-native jobs never dump onto HF.
+    if check_gates:
+        if done_gpu >= 1 and rem_n > CLONE_VIABILITY_MIDJOB_MAX_REM_SLICES:
+            return HfCloneViability(
+                ok=False,
+                reason="gate_a_midjob_rem_slices",
+                seeded=True,
+                door_s=base_req_door_s,
+                rem_slices=rem_n,
+                total_slices=tot_n,
+                viable_tokens=0,
+                viable_cap=0,
+                avail_s=0.0,
+                total_base_s=0.0,
+                needed_rem_s=needed_rem_s,
+                healthy_spaces=0,
+                cooling_spaces=0,
+                usable_fraction=0.0,
+            )
+        if done_gpu == 0 and tot_n > CLONE_VIABILITY_CLEAN_MAX_TOTAL_SLICES:
+            return HfCloneViability(
+                ok=False,
+                reason="gate_a_clean_total_slices",
+                seeded=True,
+                door_s=base_req_door_s,
+                rem_slices=rem_n,
+                total_slices=tot_n,
+                viable_tokens=0,
+                viable_cap=0,
+                avail_s=0.0,
+                total_base_s=0.0,
+                needed_rem_s=needed_rem_s,
+                healthy_spaces=0,
+                cooling_spaces=0,
+                usable_fraction=0.0,
+            )
+
+    st = (
+        load_pool_state(force=force_reload, now_ts=now)
+        if state is None
+        else normalize_pool_state(state, now_ts=now)
+    )
+    tokens_map = st.get("tokens") or {}
+    if not tokens_map:
+        return HfCloneViability(
+            ok=True,
+            reason="unseeded_permissive",
+            seeded=False,
+            door_s=base_req_door_s,
+            rem_slices=rem_n,
+            total_slices=tot_n,
+            viable_tokens=0,
+            viable_cap=0,
+            avail_s=0.0,
+            total_base_s=0.0,
+            needed_rem_s=needed_rem_s,
+            healthy_spaces=0,
+            cooling_spaces=0,
+            usable_fraction=1.0,
+        )
+
+    gpu_spaces = _resolve_gpu_spaces_for_viability(spaces)
+    healthy_space_list = [sp for sp in gpu_spaces if not is_space_cooling(sp, state=st, now_ts=now)]
+    healthy_spaces = len(healthy_space_list)
+    cooling_spaces = len(gpu_spaces) - healthy_spaces
+
+    # Raise door_s to min learned session_space_floors across healthy Spaces when ALL exceed it.
+    req_door_s = base_req_door_s
+    if healthy_space_list:
+        learned_floors = [get_session_space_floor(sp, state=st) for sp in healthy_space_list]
+        if learned_floors and all(f > base_req_door_s for f in learned_floors):
+            req_door_s = float(min(learned_floors))
+
+    metrics = compute_pool_metrics(gate_s=req_door_s, state=st, now_ts=now)
+
+    reload_aux = bool(force_reload and state is None)
+    meta_map = _load_token_meta_map(reload_store=reload_aux, now_ts=now)
+    if reload_aux:
+        try:
+            raw_truth = botsetting_sync_read(TRUTH_TS_STORE_KEY)
+            if raw_truth:
+                parsed_t = json.loads(raw_truth)
+                if isinstance(parsed_t, Mapping):
+                    with _lock:
+                        for k_t, v_t in parsed_t.items():
+                            try:
+                                fv = float(v_t)
+                            except (TypeError, ValueError):
+                                continue
+                            if fv > 0:
+                                prev_t = _mem_truth_ts.get(str(k_t))
+                                _mem_truth_ts[str(k_t)] = max(prev_t, fv) if prev_t is not None else fv
+        except Exception:
+            pass
+    with _lock:
+        truth_snapshot = dict(_mem_truth_ts)
+
+    viable_tokens = 0
+    viable_cap = 0
+    for d_key, row in tokens_map.items():
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("status") or "ok").strip().lower() == "auth_dead":
+            continue
+        cd_ts = _parse_ts(row.get("cooldown_until"))
+        if cd_ts is not None and cd_ts > now:
+            continue
+        rg, _ru = _extract_active_ceiling(row, now)
+        if rg is not None and req_door_s >= rg:
+            continue
+
+        meta_row = meta_map.get(str(d_key)) or {}
+        taint_ts = float(meta_row.get("taint_ts") or 0.0)
+        ver_ts = float(meta_row.get("verified_ts") or 0.0)
+        t_ts = float(truth_snapshot.get(str(d_key)) or 0.0)
+        best_truth = max(t_ts, ver_ts)
+        upd_ts = _parse_ts(row.get("updated_at"))
+        is_tainted = taint_ts > 0.0 and taint_ts > best_truth
+        is_unverified_stale = (
+            best_truth <= 0.0
+            and upd_ts is not None
+            and (now - upd_ts) > CLONE_VIABILITY_UNVERIFIED_AGE_S
+        )
+        eff_door_s = req_door_s + (
+            CLONE_VIABILITY_DRIFT_BUFFER_S if (is_tainted or is_unverified_stale) else 0.0
+        )
+
+        rem_s = max(0.0, float(row.get("remaining_s") or 0.0))
+        if rem_s < eff_door_s:
+            continue
+        viable_tokens += 1
+        viable_cap += 1 + int((rem_s - eff_door_s) // median_debit_s)
+
+    def _result(ok_flag: bool, reason: str, hk_rem: int | None = None) -> HfCloneViability:
+        return HfCloneViability(
+            ok=ok_flag,
+            reason=reason,
+            seeded=True,
+            door_s=round(req_door_s, 2),
+            rem_slices=rem_n,
+            total_slices=tot_n,
+            viable_tokens=viable_tokens,
+            viable_cap=viable_cap,
+            avail_s=round(float(metrics.available_gpu_s), 2),
+            total_base_s=round(float(metrics.total_base_gpu_s), 2),
+            needed_rem_s=needed_rem_s,
+            healthy_spaces=healthy_spaces,
+            cooling_spaces=cooling_spaces,
+            usable_fraction=round(float(metrics.usable_fraction), 4),
+            home_keys_remaining=hk_rem,
+        )
+
+    # B1 viability checks
+    if gpu_spaces:
+        req_spaces = 2 if rem_n >= 8 else 1
+        if healthy_spaces < req_spaces:
+            return _result(False, "insufficient_healthy_spaces")
+
+    if metrics.band == BAND_DRY:
+        return _result(False, "dry_gate")
+    if metrics.available_gpu_s < needed_rem_s:
+        return _result(False, "insufficient_available_gpu_s")
+
+    req_tokens = 2 if rem_n == 1 else (3 if rem_n == 2 else min(rem_n, 3))
+    if viable_tokens < req_tokens:
+        return _result(False, "insufficient_viable_tokens")
+
+    req_cap = int(math.ceil(rem_n * 1.25))
+    if viable_cap < req_cap:
+        return _result(False, "insufficient_viable_cap")
+
+    # Gate B (B4): pool-share, post-reroute watermark, and home-key reserve protection
+    hk_after: int | None = None
+    if check_gates:
+        if needed_rem_s > (CLONE_VIABILITY_MAX_POOL_SHARE * float(metrics.available_gpu_s)):
+            return _result(False, "gate_b_pool_share")
+        if metrics.total_base_gpu_s > 0.0:
+            post_frac = (float(metrics.available_gpu_s) - needed_rem_s) / float(metrics.total_base_gpu_s)
+            if post_frac < WATERMARK_NORMAL_MIN:
+                return _result(False, "gate_b_post_watermark")
+        if is_hf_home_key_active_for_user(None):
+            hk_doc = load_home_keys_state(now_ts=now)
+            claims = hk_doc.get("claims") or {}
+            min_hk_rem = get_hf_home_key_min_rem_s()
+            untouched_near_full = 0
+            for d_key, row in tokens_map.items():
+                if not isinstance(row, Mapping):
+                    continue
+                if str(d_key) in claims:
+                    continue
+                if str(row.get("status") or "ok").strip().lower() == "auth_dead":
+                    continue
+                cd_ts = _parse_ts(row.get("cooldown_until"))
+                if cd_ts is not None and cd_ts > now:
+                    continue
+                rg, _ru = _extract_active_ceiling(row, now)
+                if rg is not None:
+                    continue
+                rem_s = max(0.0, float(row.get("remaining_s") or 0.0))
+                if rem_s >= min_hk_rem:
+                    untouched_near_full += 1
+            hk_after = untouched_near_full - int(math.ceil(rem_n / 2.0))
+            if hk_after < CLONE_VIABILITY_HOME_KEY_MIN_REMAINING:
+                return _result(False, "gate_b_home_key_reserve", hk_rem=hk_after)
+
+    return _result(True, "ok", hk_rem=hk_after)
+
+
 @dataclass(frozen=True)
 class AdmissionDecision:
     admitted: bool
@@ -3837,6 +4185,7 @@ __all__ = [
     "SPACE_TIMEOUT_COOLDOWN_SECONDS",
     "TOKEN_META_STORE_KEY",
     "TRUTH_TS_STORE_KEY",
+    "HfCloneViability",
     "TokenUncertainty",
     "acquire_in_flight_gpu",
     "apply_calibration_followup_admitted",
@@ -3849,9 +4198,11 @@ __all__ = [
     "compute_method1_debit_s",
     "compute_pool_metrics",
     "congestion_resume_eta_label",
+    "count_session_ready_tokens",
     "effective_session_admission_gate_s",
     "estimate_refill_eta_label",
     "estimate_voxcpm_units_and_budget",
+    "evaluate_hf_viability_for_clone",
     "evaluate_voxcpm_admission",
     "format_yangon_time_i18n",
     "next_yangon_midnight_utc",
