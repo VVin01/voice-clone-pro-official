@@ -1075,7 +1075,7 @@ def run_rolling_probe_sweep(
                         )
                         probed_count += 1
                         consecutive_transport_errors = 0
-                    elif _is_pair_space_timeout(exc) or _is_pair_transport_error(exc):
+                    elif _is_pair_space_timeout(exc, err_lower) or _is_pair_transport_error(exc, err_lower):
                         consecutive_transport_errors += 1
                         if consecutive_transport_errors >= int(max_consecutive_transport_errors):
                             aborted_reason = "transport_errors"
