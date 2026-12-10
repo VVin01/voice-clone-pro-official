@@ -723,7 +723,7 @@ const translations = {
         recap_dock_s1: "အဆင့် ၁ · ဗီဒီယို ထည့်ရန်",
         recap_dock_s2: "အဆင့် ၂ · ဆက်တင် ချိန်ရန်",
         recap_dock_s3: "အဆင့် ၃ · အသံ ရွေးရန်",
-        recap_dock_s4: "အဆင့် ၄ · အတည်ပြု စစ်ဆေး",
+        recap_dock_s4: "အဆင့် ၄ · အတည်ပြု စစ်ဆေးရန်",
         recap_dock_next_1: "ဆက်တင် ချိန်မည်",
         recap_dock_next_2: "အသံ ရွေးမည်",
         recap_dock_next_3: "စစ်ဆေးမည်",
@@ -4052,6 +4052,10 @@ function vcpRenderUiTextWithIcons(el, text) {
     let lead = "";
     let trail = "";
     let body = raw;
+    if (/^(?:🔗|📁)\s+/.test(body) && el.closest && el.closest(".source-tab-btn") && el.closest(".source-tab-btn").querySelector(".vcp-ico")) {
+        el.innerText = body.replace(/^(?:🔗|📁)\s+/, "");
+        return;
+    }
     if (/^✕\s+/.test(body)) {
         lead = _VCP_SVG_ICONS.x;
         body = body.replace(/^✕\s+/, "");
