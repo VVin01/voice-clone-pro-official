@@ -1131,9 +1131,11 @@
         <!-- Mode Selector: URL Link vs Direct File Upload -->
         <div class="source-mode-toggle">
             <button type="button" class="source-tab-btn active" id="btn-source-mode-url">
+                <svg class="vcp-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
                 <span data-i18n="recap_source_tab_url">🔗 ဗီဒီယို လင့်ခ်</span>
             </button>
             <button type="button" class="source-tab-btn" id="btn-source-mode-file">
+                <svg class="vcp-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
                 <span data-i18n="recap_source_tab_file">📁 ဗီဒီယိုဖိုင် တင်ရန်</span>
             </button>
         </div>
@@ -1141,8 +1143,15 @@
         <!-- Mode 1: URL Input -->
         <div class="source-panel-url mt-2" id="panel-source-url">
             <div class="input-with-btn">
-                <input type="url" id="recap-url-input" data-i18n-ph="recap_url_placeholder" placeholder="ဗီဒီယို Link ကူးထည့်ပါ">
-                <button class="btn mini-btn" id="btn-fetch-recap-info" data-i18n="btn_analyze">စစ်ဆေးမည်</button>
+                <div class="vcp-m-url-well" id="recap-url-well">
+                    <input type="url" id="recap-url-input" data-i18n-ph="recap_url_placeholder" placeholder="ဗီဒီယို Link ကူးထည့်ပါ">
+                    <button type="button" class="vcp-m-clear-btn" id="btn-recap-url-clear" aria-label="Clear"><svg class="vcp-glyph-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+                    <button type="button" class="k3d-sec vcp-m-paste-key" id="btn-recap-url-paste">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>
+                        <span data-i18n="btn_paste_link">Paste</span>
+                    </button>
+                </div>
+                <button class="btn primary-btn k3d-pri" id="btn-fetch-recap-info" data-i18n="btn_analyze_video">ဗီဒီယို စစ်ဆေးမည်</button>
             </div>
         </div>
 
@@ -1275,9 +1284,26 @@
                             <div class="box-resize-handle top"></div>
                             <div class="box-resize-handle left"></div>
                             <span class="drag-grip-icon sub-grip" data-i18n="sub_box_short_label">Subtitle</span>
+                            <span class="vcp-sub-pill-preview-text" id="vcp-sub-pill-live-text" data-i18n="recap_sub_pill_sample">ဒီဇာတ်လမ်းကို ကြည့်ကြရအောင်</span>
                             <div class="box-resize-handle right"></div>
                             <div class="box-resize-handle bottom"></div>
                         </div>
+                    </div>
+                </div>
+            </div>
+            <div class="vcp-live-player-bar hidden" id="vcp-live-player-bar">
+                <button type="button" class="vcp-lpb-play hidden" id="vcp-lpb-play" aria-label="Play / Pause">▶</button>
+                <input type="range" class="vcp-lpb-range hidden" id="vcp-lpb-range" min="0" max="1000" value="0" aria-label="Seek">
+                <span class="vcp-lpb-time hidden" id="vcp-lpb-time">0:00 / 0:00</span>
+                <span class="vcp-lpb-spacer" id="vcp-lpb-spacer"></span>
+                <button type="button" class="vcp-lpb-btn" id="vcp-lpb-fs" aria-label="Fullscreen">⛶</button>
+                <div class="vcp-ratio-dd-wrap" id="vcp-ratio-dd-wrap">
+                    <button type="button" class="vcp-lpb-btn" id="vcp-ratio-dd-btn" aria-haspopup="listbox" aria-expanded="false"><span id="vcp-ratio-dd-lbl">9:16</span> <svg class="vcp-glyph-svg vcp-glyph-down" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+                    <div class="vcp-ratio-dd-menu" id="vcp-ratio-dd-menu" role="listbox">
+                        <button type="button" class="vcp-ratio-opt active" data-r="9:16" role="option"><span data-i18n="ratio_9_16">9:16</span><small data-i18n="ratio_9_16_sub">TikTok / Reels / Shorts</small></button>
+                        <button type="button" class="vcp-ratio-opt" data-r="16:9" role="option"><span data-i18n="ratio_16_9">16:9</span><small data-i18n="ratio_16_9_sub">YouTube / အလျားလိုက်</small></button>
+                        <button type="button" class="vcp-ratio-opt" data-r="1:1" role="option"><span data-i18n="ratio_1_1">1:1</span><small data-i18n="ratio_1_1_sub">Square</small></button>
+                        <button type="button" class="vcp-ratio-opt" data-r="Original" role="option"><span data-i18n="ratio_original">Original</span><small data-i18n="ratio_original_sub">မူရင်းအချိုး</small></button>
                     </div>
                 </div>
             </div>
@@ -1439,7 +1465,7 @@
                                 <span data-i18n="slider_sub_y">အောက်ခြေမှ အကွာအဝေး (%):</span>
                                 <span class="slider-val" id="val-sub-y">5%</span>
                             </div>
-                            <input type="range" min="0" max="60" value="5" class="studio-slider" id="slider-sub-y">
+                            <input type="range" min="0" max="92" value="5" class="studio-slider" id="slider-sub-y">
                         </div>
 
                         <!-- Row 8: Mini-expander "အသေးစိတ်" -->
@@ -1510,9 +1536,6 @@
                                     <span class="style-lbl" data-i18n="sub_mode_label">စာတန်းထုတ် နည်းလမ်း:</span>
                                     <select id="recap-sub-render-mode" class="studio-select glass-dropdown" data-i18n-aria="sub_mode_label" aria-label="စာတန်းထုတ် နည်းလမ်း:">
                                         <option value="timeline" data-sub-mode="timeline" data-i18n="sub_mode_timeline" selected>Timeline (PNG)</option>
-                                        <option value="ass" data-sub-mode="ass" data-i18n="sub_mode_ass">Vector (ASS)</option>
-                                        <option value="karaoke" data-sub-mode="karaoke" data-i18n="sub_mode_karaoke">Karaoke</option>
-                                        <option value="soft" data-sub-mode="soft" data-i18n="sub_mode_soft">Soft CC (MP4)</option>
                                         <option value="png" data-sub-mode="png" data-i18n="sub_mode_png">Classic PNG</option>
                                     </select>
                                 </div>
@@ -1922,7 +1945,37 @@
                                         </div><!-- /.story-style-block -->
         </div>
         <div class="dd-acc-group recap-step3-acc mt-2" id="recap-pace-acc" data-acc-title-key="recap_pace_acc_title" data-no-acc-val="1">
-        <div class="recap-adv-group hidden" id="recap-preview-speed-group">
+        <div class="vcp-voice-tune-card" id="vcp-voice-tune-card">
+            <div class="vcp-vt-row" id="vcp-vt-speed-row">
+                <div class="vcp-vt-head">
+                    <span data-i18n="recap_tune_speed_lbl">အမြန်နှုန်း</span>
+                    <span class="vcp-vt-val" id="vcp-vt-speed-val" data-i18n="speed_12_capsule">+12% အကြံပြု</span>
+                </div>
+                <div class="vcp-vt-ctrl">
+                    <button type="button" class="k3d-sec vcp-vt-step" id="vcp-vt-sp-m" aria-label="Decrease speed">−</button>
+                    <input type="range" class="vcp-vt-range studio-slider" id="vcp-vt-sp-r" min="-12" max="40" step="1" value="12" aria-label="Speed">
+                    <button type="button" class="k3d-sec vcp-vt-step" id="vcp-vt-sp-p" aria-label="Increase speed">+</button>
+                </div>
+            </div>
+            <div class="vcp-vt-row" id="vcp-vt-pitch-row">
+                <div class="vcp-vt-head">
+                    <span data-i18n="recap_tune_pitch_lbl">အသံနိမ့်မြင့်</span>
+                    <span class="vcp-vt-val" id="vcp-vt-pitch-val">+0 Hz</span>
+                </div>
+                <div class="vcp-vt-ctrl">
+                    <button type="button" class="k3d-sec vcp-vt-step" id="vcp-vt-pt-m" aria-label="Decrease pitch">−</button>
+                    <input type="range" class="vcp-vt-range studio-slider" id="vcp-vt-pt-r" min="-12" max="12" step="1" value="0" aria-label="Pitch">
+                    <button type="button" class="k3d-sec vcp-vt-step" id="vcp-vt-pt-p" aria-label="Increase pitch">+</button>
+                </div>
+                <p class="vcp-vt-note hidden" id="vcp-vt-pitch-note" data-i18n="recap_tune_pitch_unsupported">ဤ Engine တွင် အသံနိမ့်မြင့် ပြောင်း၍ မရပါ (Edge TTS တွင်သာ ရပါသည်)</p>
+            </div>
+            <button type="button" class="preview-recap-voice-btn k3d-sec vcp-vt-sample-btn" id="vcp-vt-sample-btn" onclick="playRecapTunedSample(event)">
+                <span class="preview-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg></span>
+                <span class="preview-btn-label" id="vcp-vt-sample-lbl" data-i18n="recap_tune_sample_btn">ချိန်ညှိထားသော အသံ Sample နားထောင်မည်</span>
+            </button>
+            <p class="vcp-vt-note hidden" id="vcp-vt-sample-note" data-i18n="recap_tune_no_sample">ရွေးထားသော အသံအတွက် သိမ်းထားသော နမူနာဖိုင် မရှိသေးပါ</p>
+        </div>
+        <div class="recap-adv-group hidden" id="recap-preview-speed-group" aria-hidden="true">
             <div class="card-label" data-i18n="recap_speed_label">ဇာတ်လမ်းပြောနှုန်း:</div>
             <div class="speed-capsule recap-speed-grid" id="recap-speed-picker">
                 <button type="button" class="speed-seg" data-speed="-6%"><span class="seg-short">-6%</span><span class="seg-full" data-i18n="speed_m6">-6% နှေး</span></button>
@@ -2038,6 +2091,9 @@
         <button id="btn-recap-send-telegram" class="btn send-telegram-gold-btn" onclick="sendRecapToTelegram()">
             <span class="btn-icon">📱</span> <span data-i18n="btn_send_recap_telegram">Telegram သို့ ပို့မည်</span>
         </button>
+        <button type="button" id="btn-recap-new" class="btn gold-gradient-btn mt-2" onclick="startNewRecap()">
+            <span data-i18n="btn_new_recap">🎬 Recap အသစ် ဖန်တီးမည်</span>
+        </button>
         <a id="btn-recap-dl-video" href="#" download="recap_video.mp4" class="btn gold-gradient-btn mt-2" data-i18n="btn_dl_recap_video">🎬 ဗီဒီယို အပြည့် (MP4)</a>
         <p id="recap-oversize-note" class="hidden mt-2" data-i18n="note_over_50mb_download" style="font-size:12px; opacity:0.9;">📥 ဒီဖိုင်က 50 MB ထက် ကြီးနေလို့ Telegram နဲ့ တိုက်ရိုက် ပို့လို့ မရပါ — Download ရယူပါ။</p>
         <div class="dl-sub-buttons mt-2">
@@ -2080,6 +2136,34 @@
                 <button type="button" class="hub-link mt-4" onclick="openHistoryHub()">
                     <span data-i18n="history_view_all">မှတ်တမ်း အကုန် ကြည့်ရန်</span><span class="hub-link-arrow">→</span>
                 </button>
+
+                <!-- Bottom Step Navigation Dock (ONLY visible stepper — §3.0 Owner Decision 2026-12-09) -->
+                <div class="vcp-step-flow-bar" id="vcp-step-flow-bar" role="navigation" aria-label="Recap steps">
+                    <div class="vcp-sf-left">
+                        <button type="button" class="k3d-sec vcp-sf-back is-hidden" id="vcp-sf-back" data-i18n-title="recap_dock_back" title="နောက်သို့" aria-label="Back">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                        </button>
+                        <div class="vcp-sf-meta">
+                            <span class="vcp-sf-title" id="vcp-sf-title" data-i18n="recap_dock_s1">အဆင့် ၁ · ဗီဒီယို ထည့်ရန်</span>
+                            <div class="vcp-sf-dots" id="vcp-sf-dots">
+                                <button type="button" class="vcp-sf-dot is-active" data-dock-step="1" aria-label="1 ဗီဒီယို ထည့်သွင်းပါ"></button>
+                                <button type="button" class="vcp-sf-dot is-locked" data-dock-step="2" aria-label="2 ဆက်တင် ချိန်ရန်" aria-disabled="true"></button>
+                                <button type="button" class="vcp-sf-dot is-locked" data-dock-step="3" aria-label="3 အသံ" aria-disabled="true"></button>
+                                <button type="button" class="vcp-sf-dot is-locked" data-dock-step="4" aria-label="4 စစ်ဆေးရန်" aria-disabled="true"></button>
+                            </div>
+                        </div>
+                    </div>
+                    <button type="button" class="vcp-sf-next k3d-sec" id="vcp-sf-next">
+                        <span id="vcp-sf-next-lbl" data-i18n="recap_dock_next_1">ဆက်တင် ချိန်မည်</span>
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+                    </button>
+                </div>
+
+                <!-- Step 2 Fullscreen Preview Modal -->
+                <div class="vcp-fs-modal" id="vcp-fs-modal" role="dialog" aria-modal="true" aria-hidden="true">
+                    <div id="vcp-fs-slot"></div>
+                    <button type="button" class="k3d-sec vcp-fs-close" id="vcp-fs-close"><svg class="vcp-glyph-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg> <span data-i18n="recap_fs_close">ပိတ်မည်</span></button>
+                </div>
             </section>
 
             <!-- ════ TAB 3: DOWNLOADER ════ -->
