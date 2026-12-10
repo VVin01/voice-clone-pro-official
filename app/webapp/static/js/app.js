@@ -123,7 +123,18 @@ function mapErrorToToast(raw, flow = 'generic') {
     )) {
         return typeof localizeServerText === "function" ? localizeServerText(rawStr) : rawStr;
     }
-    // (b) Voice pre-charge rejections pass localized Burmese API copy directly.
+    // (b) Voice submit rejections that happen BEFORE any charge
+    // (_voice_job_error_detail's closed Burmese set: balance, daily
+    // limit, concurrency, character limit, model/file problems). None
+    // of them may wear err_voice_failed's "balance was refunded" copy.
+    // R40 deck M1: the client used to hardcode a COPY of those
+    // sentences as match markers — a twin that drifts from the API.
+    // Now the API is the single source: pass through any detail that
+    // is verifiably our localized copy (Burmese script present, no
+    // technical-error markers) and let everything else fall through
+    // to the generics below, unchanged. The flow gate still binds:
+    // recap-shaped texts (parts/credits phrasing) are NOT voice copy
+    // and must never pass on the voice flow.
     if (flow === 'voice'
         && /[\u1000-\u109F]/.test(rawStr)
         && !has('http', 'traceback', '.py', 'yt-dlp', 'exception', 'recap', 'အပိုင်း', 'စုစုပေါင်း')) {
@@ -139,7 +150,13 @@ function mapErrorToToast(raw, flow = 'generic') {
     if (has('quota', 'zerogpu', '402', 'gpu')) {
         return flow === 'recap' ? t('err_recap_failed') : t('err_engine_busy');
     }
-    // Link-block family: map refused source fetches to working upload/download advice.
+    // Link-block family: the SOURCE site refused the fetch (TikTok /
+    // VidMate / Douyin anti-bot walls, YouTube sign-in wall, HTTP 403,
+    // "no video formats"). Name the source when the raw error carries
+    // one and always give the flow's working alternative — never send
+    // the user back to retry the same blocked link (2026-10-31 journey
+    // audit: a new user burned 8 attempts on blocked links whose
+    // failure copy only said "try again").
     const linkInfo = blockedLinkInfo(rawStr);
     if (linkInfo.blocked && (flow === 'recap' || flow === 'download')) {
         const head = linkInfo.source ? tf('err_link_blocked_named', { source: linkInfo.source }) : t('err_link_blocked');
@@ -161,7 +178,14 @@ function mapErrorToToast(raw, flow = 'generic') {
 }
 window.mapErrorToToast = mapErrorToToast;
 
-// Blocked-link detection shared by mapErrorToToast and refused-link UI flows.
+// Blocked-link detection shared by the toast mapper above and the
+// flows that react to a refused link (e.g. auto-switching Recap to
+// the file-upload tab — the path that always works). A link counts as
+// blocked when the raw error carries a refusal signal ("no video
+// formats", HTTP 403, sign-in wall, unsupported URL…) or names a
+// known source next to an extractor failure. Kept directly beside
+// the mapper: the predeploy-minifix node harness slices this whole
+// region out of app.js and executes it.
 const LINK_SOURCE_NAMES = [
     ['tiktok', 'TikTok'], ['douyin', 'Douyin'], ['vidmate', 'VidMate'],
     ['youtube', 'YouTube'], ['youtu.be', 'YouTube'],
@@ -174,8 +198,22 @@ function blockedLinkInfo(raw) {
     const blocked = has(
         'no video formats', 'unsupported url', 'unable to extract',
         'sign in to confirm', 'fresh cookies', 'http error 403', 'error 403', 'forbidden',
+        // IP blocked (round-3: job rc_1793505308_08cd6b failed with
+        // "[TikTok] …: Your IP address is blocked from accessing this
+        // post" and fell through to the generic copy because none of
+        // the needles above matched it).
         'ip address is blocked', 'ip is blocked', 'blocked from accessing',
+        // Our own server-classified blocked-fetch copy (downloader.py
+        // classify_source_error, the 403 / IP-block branch): once the
+        // server stores that clean Burmese sentence on the job, none
+        // of the raw extractor needles above exist in the string any
+        // more. This marker keeps the stored form recognised, so the
+        // recap poll keeps the named toast + upload-tab auto-switch
+        // it already had for the raw form.
         'ဆာဗာမှ ဗီဒီယို ဆွဲယူခြင်းကို ပိတ်ထားပါသည်',
+        // Same treatment for the R39 direct-host refusal copy
+        // (classify_source_error's host-refusal branch): a media
+        // file's host refused our server's fetch of it.
         'ဆွဲယူခြင်းကို ငြင်းပယ်ထားပါသည်',
         // Login walls.
         'login required', 'log in to', 'sign in to', 'please log in',
@@ -196,7 +234,21 @@ function blockedLinkInfo(raw) {
 }
 window.blockedLinkInfo = blockedLinkInfo;
 
-// displayJobError(raw): converts stored job errors into safe user-facing card text.
+// displayJobError(raw): the ONLY way a STORED job error becomes card
+// text (admin queue card, admin history card, retry status box).
+// Stored errors are technical text — a raw yt-dlp dump must never
+// reach the card (owner screenshot 2026-11-02: two History rows
+// showing "ERROR: [TikTok] … Your IP address is blocked from
+// accessing this post" verbatim). Three cases:
+//   1. our own server-classified copy (⚠️ prefix — downloader.py
+//      classify_source_error) is already user-safe: show it, minus
+//      the prefix (the cards add their own ⚠️);
+//   2. a raw error from the blocked-source family maps to the same
+//      named blocked message + upload advice the toast mapper
+//      composes for this family;
+//   3. anything else stays raw — admin detail keeps the technical
+//      text for non-source errors, as before.
+// Returns '' for empty input.
 function displayJobError(raw) {
     const s = (raw == null ? '' : String(raw)).trim();
     if (!s) return '';
@@ -344,8 +396,6 @@ const state = {
     recapZoom: 1.1,
     recapSeekSec: 5,
     recapSpeed: "+12%",
-    recapPitch: "+0Hz",
-    recapPreviewStreamUrl: "",
     recapStoryStyle: "pov",
     recapBurnSubs: true,
     recapBlurSubs: true,
@@ -2671,9 +2721,7 @@ let userPrefsLastSavedJson = null;
 function prefsSnapshotJson(prefs) {
     try { return JSON.stringify(prefs); } catch (e) { return null; }
 }
-async function saveAccountPrefsNow(opts) {
-    const silent = !!(opts && opts.silent) || userPrefsPendingSilent;
-    userPrefsPendingSilent = false;
+async function saveAccountPrefsNow() {
     const prefs = collectAccountPrefs();
     const prefsJson = prefsSnapshotJson(prefs);
     if (prefsJson !== null && prefsJson === userPrefsLastSavedJson) {
@@ -2690,31 +2738,35 @@ async function saveAccountPrefsNow(opts) {
         });
         if (res.ok) {
             userPrefsLastSavedJson = prefsJson;
-            if (!silent) showPrefsSavedNote();
+            showPrefsSavedNote();
         }
     } catch (e) {
         // Silent: the cache already holds the change; next launch syncs.
     }
 }
-function saveAccountPrefsSoon(ev) {
-    if (ev && ev.target) userPrefsPendingSilent = isRecapSilentBoxPrefEvent(ev);
+function saveAccountPrefsSoon() {
     if (userPrefsSaveTimer) clearTimeout(userPrefsSaveTimer);
-    userPrefsSaveTimer = setTimeout(() => saveAccountPrefsNow({ silent: userPrefsPendingSilent }), 600);
+    userPrefsSaveTimer = setTimeout(saveAccountPrefsNow, 600);
 }
 window.saveAccountPrefsSoon = saveAccountPrefsSoon;
-let userPrefsPendingSilent = false;
-function isRecapSilentBoxPrefEvent(ev) {
-    if (state._lastBoxMoveTs && (Date.now() - state._lastBoxMoveTs) < 800) return true;
-    if (!ev || !ev.target) return false;
-    const el = ev.target;
-    if (el.id && ["slider-sub-x", "slider-sub-y", "slider-sub-w", "slider-blur-x", "slider-blur-y", "slider-blur-w", "slider-blur-h", "sub-pos-picker", "btn-blur-box-add", "btn-blur-box-del"].includes(el.id)) return true;
-    return !!(typeof el.closest === "function" && el.closest("#preview-sub-box, #preview-blur-box, #recap-mockup-frame, #btn-preview-corner-reset"));
-}
-window.isRecapSilentBoxPrefEvent = isRecapSilentBoxPrefEvent;
 function setupAccountPrefs() {
     const recapTab = document.getElementById("tab-recap");
     if (recapTab) {
-        // Batch BT: pointerup joins the list for canvas drag parity.
+        // Batch BT: pointerup joins the list. The canvas drag
+        // helpers (enableVerticalDrag / enableHorizontalDrag) drive
+        // the margin / sub_x / sub_w / title-position values through
+        // raw mouse + touch events with preventDefault, so a drag
+        // ends in a pointerup but NO click/change/input ever reaches
+        // the tab. The settings-snapshot saver has always listened
+        // for pointerup, so a dragged subtitle margin landed in the
+        // local snapshot — but never in the account prefs, and the
+        // next launch's prefs apply then overwrote the restored
+        // value with the server's stale one (live 2026-11-06: a
+        // dragged 20% margin came back as the 5% default, while the
+        // click-toggled Blur setting — which does reach this saver —
+        // persisted across the same loads). The BB-8 change
+        // comparison keeps a pointer-only save silent when nothing
+        // actually changed.
         ["click", "change", "input", "pointerup"].forEach(evt => recapTab.addEventListener(evt, saveAccountPrefsSoon));
     }
     const voiceTab = document.getElementById("tab-voice");
@@ -3170,6 +3222,13 @@ document.addEventListener("click", (e) => {
 });
 
 // ── Tutorial Video Link Controller (Voice Clone & Movie Recap) ───────────────
+// Tutorial registry (premium polish): every tutorial lives as a message in
+// the @VoiceClonePro channel; msg 38 is the index post linking all 10.
+// Resolution is settings-first for EVERY key — all links are editable in
+// Admin → Settings: video/voice/recap use their dedicated tutorialConfig
+// slots below, the rest use tutorialLinkOverrides (fed by /api/user/me).
+// These registry values are the fallback defaults, so no in-app entry can
+// point at a dead link.
 const TUTORIAL_LINKS = {
     index: "https://t.me/VoiceClonePro/38",
     bot: "https://t.me/VoiceClonePro/28",
@@ -3668,7 +3727,6 @@ function switchTab(tabId) {
     // Tab switches start at the top of the new pane (premium polish).
     window.scrollTo({ top: 0, behavior: "auto" });
     refreshStickyCtas();
-    if (typeof refreshRecapStepDock === "function") refreshRecapStepDock();
     moveNavPill();
     moveSpeedPills();
     moveSegPills();
@@ -3905,8 +3963,6 @@ async function toggleLanguage() {
     if (typeof refreshPlanPrices === "function") refreshPlanPrices();
     updateRecapSplitCostHint();
     if (typeof window.refreshRecapInfoMetaLanguage === "function") window.refreshRecapInfoMetaLanguage();
-    if (typeof refreshRecapStepDock === "function") refreshRecapStepDock();
-    if (typeof syncRecapTuneCardUi === "function") syncRecapTuneCardUi();
 }
 
 // ── Navigation (Tabs) ───────────────────────────────────────────────────────
@@ -4621,17 +4677,11 @@ function setPreviewButtonState(buttonEl, mode) {
         if (icon) icon.innerText = "⏸️";
         if (label) label.innerText = t("preview_playing");
     } else {
-        if (icon) {
-            if (buttonEl.id === "vcp-vt-sample-btn") {
-                icon.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>';
-            } else {
-                icon.innerText = buttonEl.classList.contains("mini") ? "▶️" : "🔊";
-            }
-        }
+        if (icon) icon.innerText = buttonEl.classList.contains("mini") ? "▶️" : "🔊";
         if (label) {
             const k = label.getAttribute("data-i18n");
-            label.innerText = k
-                ? t(k)
+            label.innerText = k === "btn_preview_short"
+                ? t("btn_preview_short")
                 : (buttonEl.classList.contains("mini") ? t("preview_voice") : t("btn_preview_voice"));
         }
     }
@@ -4644,7 +4694,6 @@ function stopCurrentVoicePreview() {
         currentVoiceAudio.onerror = null;
         try { currentVoiceAudio.pause(); } catch (_) {}
         try { currentVoiceAudio.currentTime = 0; } catch (_) {}
-        try { currentVoiceAudio.playbackRate = 1.0; } catch (_) {}
         currentVoiceAudio = null;
     }
     if (currentPreviewButton) {
@@ -4653,14 +4702,16 @@ function stopCurrentVoicePreview() {
     }
 }
 
-async function runSharedVoicePreview(audioUrl, buttonEl, labelTag, opts) {
+async function runSharedVoicePreview(audioUrl, buttonEl, labelTag) {
     const seq = ++previewFetchSeq;
+    // Synchronously prime the shared Audio element INSIDE the user gesture
+    // before any await, so mobile Telegram WebViews / strict autoplay keep
+    // playback unlocked even when the authenticated fetch takes 2+ seconds.
     const audio = primeSharedPreviewAudio();
     currentPreviewButton = buttonEl;
     setPreviewButtonState(buttonEl, "loading");
     try {
-        const isBlob = String(audioUrl || "").startsWith("blob:");
-        const authUrl = isBlob ? audioUrl : await fetchAuthImageUrl(audioUrl);
+        const authUrl = await fetchAuthImageUrl(audioUrl);
         if (seq !== previewFetchSeq) return;
         if (!authUrl) {
             stopCurrentVoicePreview();
@@ -4677,12 +4728,10 @@ async function runSharedVoicePreview(audioUrl, buttonEl, labelTag, opts) {
             stopCurrentVoicePreview();
             showStudioToast(t("preview_load_failed"), "error");
         };
-        const rate = (opts && Number.isFinite(opts.playbackRate)) ? opts.playbackRate : 1.0;
         audio.muted = false;
         audio.src = authUrl;
         try { audio.currentTime = 0; } catch (_) {}
         audio.load();
-        try { audio.preservesPitch = true; audio.mozPreservesPitch = true; audio.webkitPreservesPitch = true; audio.playbackRate = rate; } catch (_) {}
         currentVoiceAudio = audio;
         currentPreviewButton = buttonEl;
         setPreviewButtonState(buttonEl, "playing");
@@ -4765,7 +4814,7 @@ function previewSelectedGeminiVoice(e) {
     try {
         if (e) e.stopPropagation();
         const btn = document.getElementById("btn-preview-gemini-voice") || (e && e.currentTarget) || null;
-        playRecapTunedSample(e, btn, "gemini");
+        playGeminiVoicePreview(resolveGeminiPreviewVoice(), btn);
     } catch (err) {
         console.warn("previewSelectedGeminiVoice error:", err);
         stopCurrentVoicePreview();
@@ -4790,8 +4839,10 @@ window.previewSelectedVoiceTabPersona = function(e) {
 window.previewSelectedRecapPersona = function(e) {
     try {
         if (e) e.stopPropagation();
+        const sel = document.getElementById("recap-persona-select");
+        const id = (sel && sel.value) || state.recapVoice || "komin";
         const btn = document.getElementById("btn-recap-persona-preview") || (e && e.currentTarget) || null;
-        playRecapTunedSample(e, btn, "voxcpm");
+        playVoicePreview(id, btn);
     } catch (err) {
         console.warn("previewSelectedRecapPersona error:", err);
         stopCurrentVoicePreview();
@@ -4861,63 +4912,16 @@ window.playEdgeVoicePreview = playEdgeVoicePreview;
 window.previewSelectedRecapEdgeVoice = function(e) {
     try {
         if (e) e.stopPropagation();
+        const sel = document.getElementById("recap-edge-voice-select");
+        const key = normalizeEdgeVoiceKey((sel && sel.value) || state.recapEdgeVoice || "thiha");
         const btn = document.getElementById("btn-recap-edge-preview") || (e && e.currentTarget) || null;
-        playRecapTunedSample(e, btn, "edge");
+        playEdgeVoicePreview(key, btn);
     } catch (err) {
         console.warn("previewSelectedRecapEdgeVoice error:", err);
         stopCurrentVoicePreview();
         showStudioToast(t("preview_load_failed"), "error");
     }
 };
-
-const VCP_CPU_FREE_SLUGS = ["kobanyar", "htetmyat", "shoon", "thazin"];
-let _recapOwnSampleBlobUrl = null;
-async function playRecapTunedSample(e, overrideBtn, forceEngine) {
-    try {
-        if (e && typeof e.stopPropagation === "function") e.stopPropagation();
-        haptic("light");
-        const btn = overrideBtn || document.getElementById("vcp-vt-sample-btn") || (e && e.currentTarget) || null;
-        if (currentPreviewButton && currentPreviewButton === btn) { stopCurrentVoicePreview(); return; }
-        stopCurrentVoicePreview();
-        const eng = forceEngine || state.recapTtsEngine || "voxcpm";
-        const rate = state.recapSpeed || "+12%", pitch = state.recapPitch || "+0Hz";
-        if (eng === "edge") {
-            const sel = document.getElementById("recap-edge-voice-select");
-            const key = normalizeEdgeVoiceKey((sel && sel.value) || state.recapEdgeVoice || "thiha");
-            await runSharedVoicePreview(`/api/voices/edge-sample/${encodeURIComponent(key)}?rate=${encodeURIComponent(rate)}&pitch=${encodeURIComponent(pitch)}`, btn, `edge:${key}`);
-            return;
-        }
-        if (eng === "gemini") {
-            const vName = resolveGeminiPreviewVoice();
-            await runSharedVoicePreview(`${GEMINI_VOICE_PREVIEW_DIR}/preview_${vName.toLowerCase()}.mp3`, btn, `gemini:${vName}`, { playbackRate: speedTempoFactor(rate) });
-            return;
-        }
-        if (state.recapOwnVoiceSelected && !forceEngine) {
-            const f = state.recapOwnVoiceFile || state.selectedReferenceFile;
-            if (f) {
-                if (_recapOwnSampleBlobUrl) { try { URL.revokeObjectURL(_recapOwnSampleBlobUrl); } catch (_) {} }
-                _recapOwnSampleBlobUrl = URL.createObjectURL(f);
-                await runSharedVoicePreview(_recapOwnSampleBlobUrl, btn, "own:local", { playbackRate: speedTempoFactor(rate) });
-                return;
-            }
-            const refId = state.recapOwnVoiceRefId || state.savedCustomVoiceId;
-            if (refId) { await runSharedVoicePreview(`/api/recap/voice-ref/${encodeURIComponent(refId)}/sample`, btn, `own:${refId}`, { playbackRate: speedTempoFactor(rate) }); return; }
-            if (typeof syncRecapTuneCardUi === "function") syncRecapTuneCardUi();
-            return;
-        }
-        const pSel = document.getElementById("recap-persona-select");
-        const slug = String((pSel && pSel.value) || state.recapVoice || "komin").trim().toLowerCase();
-        if (VCP_CPU_FREE_SLUGS.includes(slug)) {
-            await runSharedVoicePreview(`/api/voices/free-sample/${encodeURIComponent(slug)}?rate=${encodeURIComponent(rate)}`, btn, `cpu:${slug}`);
-            return;
-        }
-        await runSharedVoicePreview(`/api/voices/sample/${encodeURIComponent(slug)}`, btn, `persona:${slug}`, { playbackRate: speedTempoFactor(rate) });
-    } catch (err) {
-        stopCurrentVoicePreview();
-        showStudioToast(t("preview_load_failed"), "error");
-    }
-}
-window.playRecapTunedSample = playRecapTunedSample;
 
 window.previewSelectedTtsVoice = function(e) {
     try {
@@ -5881,7 +5885,6 @@ function syncRecapEngineAreas() {
     if (personaRow) personaRow.classList.toggle("hidden", eng !== "voxcpm" || ownActive);
     if (typeof syncVoicePoolLockUi === "function") syncVoicePoolLockUi();
     if (typeof updateRecapPersonaVipGate === "function") updateRecapPersonaVipGate();
-    if (typeof syncRecapTuneCardUi === "function") syncRecapTuneCardUi();
 }
 function switchRecapCloneMode(mode) {
     haptic("selection");
@@ -5954,7 +5957,6 @@ function syncRecapOwnVoiceCard() {
         status.innerText = text;
         status.classList.toggle("hidden", !text);
     }
-    if (typeof syncRecapTuneCardUi === "function") syncRecapTuneCardUi();
 }
 
 function selectRecapOwnVoice() {
@@ -6643,6 +6645,23 @@ function recapNormalMaxSeconds() {
 }
 
 // ── Batch CI: duration-cap gate at the EARLIEST point ─────────────
+// The server enforces the FREE 120 s / VIP 600 s SOURCE cap only at
+// submit (POST /api/recap/generate → HTTP 400), where the reason
+// surfaced as a seconds-long toast: a FREE user with a 2:01 source
+// walked all four wizard steps, saw a normal quote at Step 4,
+// pressed 1-Click and could not tell why nothing happened. The gate
+// below evaluates the SAME facts the moment the client learns the
+// duration (upload completion / link probe paint through
+// updateRecapSplitCostHint, which calls the painter) and keeps the
+// explanation on screen:
+//   free-blocked — persistent notice on Step 1 (and under the Step-4
+//     CTA), advancing past Step 1 refused in showRecapStep, the
+//     1-Click button disabled (the sticky CTA mirrors its disabled
+//     state), so the user fixes the source instead of the submit.
+//   vip-notice — persistent Step-1 notice with the split guidance;
+//     never a block (the split path is chosen later in the wizard).
+//   clear — in-limit, duration unknown, or admin (server-exempt).
+// The server checks stay untouched as the backstop.
 function recapDurationGateState(durationSeconds, maxSeconds, isVip, isAdmin) {
     if (isAdmin) return "clear";
     const dur = Number(durationSeconds) || 0;
@@ -6775,6 +6794,10 @@ window.repaintRecapCtaPrice = updateRecapSplitCostHint;
 // empty canvas. Visibility only: no payloads or defaults change here.
 function setRecapPreviewState(mode) {
     state.recapPreviewState = mode;
+    // Batch CP: the drop zone's file input is a full-cover overlay hit
+    // target; it may only intercept taps while the zone is empty —
+    // during loading/ready the progress UI and Cancel button inside
+    // the zone must receive the clicks instead.
     const dzFileInput = document.getElementById("recap-video-file-input");
     if (dzFileInput) dzFileInput.style.pointerEvents = mode === "empty" ? "" : "none";
     const ready = mode === "ready";
@@ -6802,9 +6825,6 @@ function setRecapPreviewState(mode) {
     if (controlsGroup) controlsGroup.classList.toggle("hidden", !(ready || recapHasSource()));
     if (ratioGroup) ratioGroup.classList.toggle("hidden", !ready);
     if (speedGroup) speedGroup.classList.toggle("hidden", !ready);
-    const lpb = document.getElementById("vcp-live-player-bar");
-    if (lpb) lpb.classList.toggle("hidden", !ready);
-    if (typeof window.syncRecapLivePlayerSource === "function") window.syncRecapLivePlayerSource();
     if ((ready || recapHasSource()) && typeof applyActiveRecapStep2Category === "function") {
         applyActiveRecapStep2Category();
     }
@@ -6882,7 +6902,6 @@ function showRecapUrlError() {
 function resetRecapUrlVerification(opts) {
     const options = opts || {};
     state.recapVerifiedSourceUrl = null;
-    state.recapPreviewStreamUrl = "";
     state.recapThumbnailUrl = null;
     state.recapSourceWidth = null;
     state.recapSourceHeight = null;
@@ -6907,7 +6926,6 @@ function resetRecapUrlVerification(opts) {
         if (recapCurrentStep > 1) showRecapStep(1);
     }
     setRecapPreviewState((state.uploadedVideoPath && !state.recapUploadPending) ? "ready" : "empty");
-    if (typeof syncRecapVerifyBtnUi === "function") syncRecapVerifyBtnUi(false);
     if (typeof updateCanvasMockupVisuals === "function") updateCanvasMockupVisuals();
     if (typeof updateRecapDurationGate === "function") updateRecapDurationGate();
 }
@@ -6950,38 +6968,6 @@ function recapFirstIncompleteBefore(n) {
     return null;
 }
 
-function refreshRecapStepDock() {
-    const bar = document.getElementById("vcp-step-flow-bar"), pane = document.getElementById("tab-recap");
-    const active = !!(pane && pane.classList.contains("active"));
-    const isVis = (id) => { const el = document.getElementById(id); return !!(el && !el.classList.contains("hidden")); };
-    const modalOpen = isVis("recap-result-box") || isVis("recap-failed-box") || isVis("recap-script-box");
-    const jobRunning = typeof recapJobActive === "function" && recapJobActive();
-    if (document.body && document.body.setAttribute) {
-        document.body.setAttribute("data-vcp-recap-step", String(recapCurrentStep));
-        document.body.classList.toggle("vcp-on-step-2", active && recapCurrentStep === 2 && !modalOpen);
-    }
-    if (!bar) return;
-    bar.classList.toggle("hidden", !active || modalOpen || jobRunning);
-    const backBtn = document.getElementById("vcp-sf-back");
-    if (backBtn) backBtn.classList.toggle("is-hidden", recapCurrentStep === 1);
-    const titleEl = document.getElementById("vcp-sf-title");
-    if (titleEl) titleEl.textContent = t("recap_dock_s" + recapCurrentStep);
-    const nextLbl = document.getElementById("vcp-sf-next-lbl");
-    if (nextLbl) nextLbl.textContent = t("recap_dock_next_" + recapCurrentStep);
-    const nextBtn = document.getElementById("vcp-sf-next");
-    if (nextBtn) { const pri = recapCurrentStep >= 2 || !!RECAP_STEP_DONE[1]; nextBtn.classList.toggle("k3d-pri", pri); nextBtn.classList.toggle("k3d-sec", !pri); }
-    const keys = { 1: "recap_step1_title", 2: "recap_step_nav_preview", 3: "recap_step_nav_voice", 4: "recap_step4_title" };
-    document.querySelectorAll("[data-dock-step]").forEach(dot => {
-        const m = parseInt(dot.getAttribute("data-dock-step"), 10), locked = recapFirstIncompleteBefore(m) !== null;
-        dot.classList.toggle("is-active", m === recapCurrentStep);
-        dot.classList.toggle("is-done", !!RECAP_STEP_DONE[m]);
-        dot.classList.toggle("is-locked", locked);
-        if (keys[m]) dot.setAttribute("aria-label", m + " " + t(keys[m]));
-        if (locked) dot.setAttribute("aria-disabled", "true"); else dot.removeAttribute("aria-disabled");
-    });
-}
-window.refreshRecapStepDock = refreshRecapStepDock;
-
 function refreshRecapStepIndicator() {
     document.querySelectorAll('#recap-steps-nav [data-step-toggle]').forEach(item => {
         const m = parseInt(item.getAttribute("data-step-toggle"), 10);
@@ -6992,7 +6978,6 @@ function refreshRecapStepIndicator() {
         if (locked) item.setAttribute("aria-disabled", "true");
         else item.removeAttribute("aria-disabled");
     });
-    refreshRecapStepDock();
 }
 window.refreshRecapStepIndicator = refreshRecapStepIndicator;
 
@@ -7064,42 +7049,6 @@ window.customizeRecapFromStep1 = function() {
     }
     showRecapStep(2);
 };
-
-function startNewRecap() {
-    if (typeof haptic === "function") haptic("medium");
-    const resBox = document.getElementById("recap-result-box");
-    const failBox = document.getElementById("recap-failed-box");
-    const resPlayer = document.getElementById("recap-result-player");
-    if (resPlayer) {
-        try { resPlayer.pause(); resPlayer.removeAttribute("src"); if (typeof resPlayer.load === "function") resPlayer.load(); } catch (e) {}
-        resPlayer.classList.add("hidden");
-    }
-    if (resBox) resBox.classList.add("hidden");
-    if (failBox) failBox.classList.add("hidden");
-    state.recapVerifiedSourceUrl = null;
-    state.lastRecapInfo = null;
-    state.recapVideoTitle = "";
-    state.recapJobId = null;
-    state.recapPreviewStreamUrl = "";
-    state.uploadedVideoPath = null;
-    state.recapUploadPending = false;
-    state.recapUploadFile = null;
-    state.recapStepsSourceFlowDone = false;
-    try { localStorage.removeItem("vcp_active_recap_job_id"); } catch (e) {}
-    if (typeof recapSubmitGuard !== "undefined" && recapSubmitGuard) recapSubmitGuard.submittedFingerprint = null;
-    const urlInp = document.getElementById("recap-url-input");
-    if (urlInp) urlInp.value = "";
-    const clrBtn = document.getElementById("btn-recap-url-clear");
-    if (clrBtn) clrBtn.classList.remove("show");
-    if (typeof window.resetRecapUploadPreview === "function") window.resetRecapUploadPreview(false);
-    resetRecapUrlVerification({ clearInfo: true, hideError: true });
-    [1, 2, 3].forEach(s => markRecapStepDone(s, false));
-    showRecapStep(1);
-    refreshStickyCtas();
-    refreshRecapStepDock();
-    if (typeof window.scrollTo === "function") window.scrollTo({ top: 0, behavior: "smooth" });
-}
-window.startNewRecap = startNewRecap;
 
 function markRecapStepDone(n, done) {
     // Session-truth (AX-3R): Step 4 never shows ✓, and completion is
@@ -7483,28 +7432,6 @@ function initRecapSteps() {
             showRecapStep(target);
         });
     });
-    document.querySelectorAll("[data-dock-step]").forEach(dot => {
-        dot.addEventListener("click", () => showRecapStep(parseInt(dot.getAttribute("data-dock-step"), 10)));
-    });
-    const dockBack = document.getElementById("vcp-sf-back");
-    if (dockBack) {
-        dockBack.addEventListener("click", () => {
-            if (recapCurrentStep > 1) showRecapStep(recapCurrentStep - 1);
-        });
-    }
-    const dockNext = document.getElementById("vcp-sf-next");
-    if (dockNext) {
-        dockNext.addEventListener("click", () => {
-            if (recapCurrentStep < 4) {
-                const curStep = recapCurrentStep, target = curStep + 1;
-                if ((curStep === 2 || curStep === 3) && recapHasSource() && !RECAP_STEP_DONE[curStep]) markRecapStepDone(curStep, true);
-                showRecapStep(target);
-            } else {
-                const startBtn = document.getElementById("btn-start-recap");
-                if (startBtn && !startBtn.disabled) startBtn.click();
-            }
-        });
-    }
     const img = document.getElementById("canvas-composite-img");
     if (img && "MutationObserver" in window) {
         new MutationObserver(() => { if (isRecapStepOpen(4)) refreshRecapStep4Thumb(); })
@@ -7818,7 +7745,6 @@ function setupRecapVisualEditor() {
         }
         setRecapPreviewState(recapHasSource() ? "ready" : "empty");
     }
-    window.resetRecapUploadPreview = resetRecapUploadPreview;
 
     function startRecapUpload(file) {
         const els = recapUploadEls();
@@ -8288,7 +8214,6 @@ function setupRecapVisualEditor() {
     }
     // Batch AM (M3 residual): the canvas's explicit preparing state,
     function setRecapPreviewLoading(on) {
-        if (on && canvasVideo && !canvasVideo.classList.contains("hidden") && !canvasVideo.paused) return;
         const el = document.getElementById("canvas-preview-loading");
         if (el) el.classList.toggle("hidden", !on);
     }
@@ -8486,6 +8411,15 @@ function setupRecapVisualEditor() {
         if (valBlurH) valBlurH.innerText = `${Math.round(h)}%`;
         if (valBlurX) valBlurX.innerText = `${Math.round(x)}%`;
         if (valBlurW) valBlurW.innerText = `${Math.round(w)}%`;
+        // Batch AA: the box is painted PICTURE-relative (Batch P
+        // machinery): with translateY(-50%) the centre lands at
+        // oy + blur_y × ph of the canvas and the height is
+        // blur_h × ph — the same conversion the render applies
+        // (core.user_blur_box_to_canvas_box), so the drawn box is
+        // the rendered box.
+        // Batch AG: left/width are painted EXPLICITLY from the same
+        // conversion (ox + blur_x × pw, blur_w × pw) instead of the
+        // CSS pin (left/right 4%) the box used to rely on.
         const geom = blurBoxCanvasGeom(y, h, x, w);
         previewBlur.style.top = `${(geom.centre * 100).toFixed(3)}%`;
         previewBlur.style.height = `${(geom.height * 100).toFixed(3)}%`;
@@ -8539,11 +8473,6 @@ function setupRecapVisualEditor() {
         previewSub.style.transform = "translate(-50%, -50%)";
         previewSub.style.bottom = "auto";
         previewSub.classList.toggle("is-near-top", subtitleAnchorCanvasFrac(centre) < 0.18);
-        const pillTxt = document.getElementById("vcp-sub-pill-live-text");
-        if (pillTxt) {
-            if (state.recapTextColor) pillTxt.style.color = state.recapTextColor;
-            pillTxt.style.fontSize = Math.max(9, Math.min(16, Math.round((state.recapFontSize || 13) * 0.72))) + "px";
-        }
         syncBlurBoxVisual();
         scheduleRecapCompositeRefresh();
     }
@@ -8586,9 +8515,21 @@ function setupRecapVisualEditor() {
         });
     }
 
+    // Batch O: blur strength slider — the value rides the submit
+    // payload into the engine's boxblur radius; the canvas mockup's
+    // backdrop blur scales with it so the preview hints at the
+    // strength the render will use (default 18 ≈ the shipped 6px).
     function syncBlurStrengthVisual() {
         const v = sliderBlurStrength ? parseInt(sliderBlurStrength.value) : 18;
         if (valBlurStrength) valBlurStrength.textContent = String(Number.isFinite(v) ? v : 18);
+        // Batch CA: this used to scale a CSS backdrop frosting on
+        // the blur box (an inline backdrop filter) — retired with
+        // the frosting itself, which washed the composited subtitle
+        // under the box. Strength is payload geometry: the settled
+        // engine-composited frame carries the true blur, so a
+        // strength change schedules it like every other geometry
+        // control (this slider previously never refreshed the
+        // composite at all — the frosting was its only feedback).
         scheduleRecapCompositeRefresh();
     }
     if (sliderBlurStrength) {
@@ -8649,7 +8590,6 @@ function setupRecapVisualEditor() {
 
         function moveDrag(clientY) {
             if (!isDragging) return;
-            state._lastBoxMoveTs = Date.now();
             const canvasRect = canvas.getBoundingClientRect();
             if (canvasRect.height <= 0) return;
 
@@ -8668,7 +8608,6 @@ function setupRecapVisualEditor() {
         function endDrag() {
             if (!isDragging) return;
             isDragging = false;
-            state._lastBoxMoveTs = Date.now();
             boxElement.classList.remove("is-dragging");
         }
 
@@ -8691,10 +8630,18 @@ function setupRecapVisualEditor() {
             window.addEventListener("mouseup", onMouseUp);
         });
 
+        // Mobile Touch Drag — R40 item 5: DELIBERATE grabs only. The
+        // drag used to start on ANY touch landing on the (very wide)
+        // box: a page scroll that happened to begin on the subtitle
+        // silently dragged sub_y with it, and the change was then
+        // persisted by the settings snapshot — the exact mechanism
+        // behind a real user's sub_y=67 mystery. Now a touch drag can
+        // only start on the box's ⠿ grip handle; touches elsewhere on
+        // the box body fall through to normal page scrolling (the CSS
+        // gives the box touch-action: pan-y and the grip none).
         const grip = boxElement.querySelector(".drag-grip-icon");
-        const touchTarget = boxElement;
+        const touchTarget = grip || boxElement;
         touchTarget.addEventListener("touchstart", (e) => {
-            if (e.target && e.target.closest && e.target.closest(".box-resize-handle")) return;
             if (e.touches && e.touches.length > 0) {
                 e.stopPropagation();
                 startDrag(e.touches[0].clientY);
@@ -8732,7 +8679,6 @@ function setupRecapVisualEditor() {
 
         function moveDrag(clientX) {
             if (!isDragging) return;
-            state._lastBoxMoveTs = Date.now();
             const canvasRect = canvas.getBoundingClientRect();
             if (canvasRect.width <= 0) return;
             const deltaPx = clientX - startClientX;
@@ -8746,7 +8692,6 @@ function setupRecapVisualEditor() {
         function endDrag() {
             if (!isDragging) return;
             isDragging = false;
-            state._lastBoxMoveTs = Date.now();
             boxElement.classList.remove("is-dragging");
         }
 
@@ -8769,9 +8714,8 @@ function setupRecapVisualEditor() {
         });
 
         const grip = boxElement.querySelector(".drag-grip-icon");
-        const touchTarget = boxElement;
+        const touchTarget = grip || boxElement;
         touchTarget.addEventListener("touchstart", (e) => {
-            if (e.target && e.target.closest && e.target.closest(".box-resize-handle")) return;
             if (e.touches && e.touches.length > 0) {
                 e.stopPropagation();
                 startDrag(e.touches[0].clientX);
@@ -8823,7 +8767,7 @@ function setupRecapVisualEditor() {
         // box follows the finger 1:1 instead of lagging behind it.
         const r = recapPictureRect();
         return -(((r.oy + r.ph) < 1 - 0.002 && r.ph > 0) ? 1 / r.ph : 1);
-    }, () => [0, 92]);
+    }, () => [0, 60]);
 
     // Batch AG: horizontal drag for both boxes (2-axis with the
     enableHorizontalDrag(previewBlur, (x) => {
@@ -9121,7 +9065,16 @@ function setupRecapVisualEditor() {
     // ── Helper: Real-time Live Canvas Mockup Visual Updater ──
     window.updateCanvasMockupVisuals = updateCanvasMockupVisuals;
 
-    // Batch AS (AS-2): ONE stage-shape authority.
+    // Batch AS (AS-2): ONE stage-shape authority. The preview stage
+    // adopts the SELECTED output ratio — 9:16 portrait, 16:9 wide,
+    // 1:1 square — and for "Original" it adopts the SOURCE's own
+    // ratio: the probed source dimensions when known, otherwise the
+    // composited frame's natural aspect (for Original the engine
+    // canvas IS the source shape, so the composite is ground truth).
+    // Before AS, "Original" depended on a bucket re-derivation in
+    // step 4 that never ran when the source dimensions were missing,
+    // so the stage stayed at the 9:16 default while the picture
+    // inside it changed — the stage lied about the output.
     function recapStageAspect() {
         if (state.recapRatio === "16:9") return { cls: "ratio-16-9", css: "16 / 9" };
         if (state.recapRatio === "1:1") return { cls: "ratio-1-1", css: "1 / 1" };
@@ -9232,12 +9185,35 @@ function setupRecapVisualEditor() {
                 rSource = canvasVideo.videoWidth / canvasVideo.videoHeight;
             }
 
+            // If user selected "Original", canvas dynamically matches the source aspect ratio
             if (state.recapRatio === "Original" && rSource) {
                 rCanvas = rSource;
+                // Batch AS (AS-2): the stage's own shape is set once
+                // in step 1 via recapStageAspect() — it is no longer
+                // re-derived here, so the frame and the fit math can
+                // never claim different shapes.
+                // No source dimensions known: rCanvas keeps its neutral
+                // 9/16 default rather than asserting a landscape canvas
+                // we cannot know — the unverified state is the info
+                // card's job.
             }
+
+            // Fallback source ratio if media not yet analyzed
+            // (Batch AK: no opposite-orientation guess — the canvas
+            // ratio stands until the real aspect is known).
             if (!rSource) {
                 rSource = rCanvas;
             }
+
+            // Fit aspect for the inset: when neither the extract nor a
+            // <video> reported the source's real dimensions but the
+            // preview thumbnail has loaded, fit to the picture actually
+            // on screen (its natural aspect). The fallback guess above
+            // assumes the opposite orientation of the canvas, which
+            // squeezed 16:9 into a narrow strip flanked by disjoint
+            // backdrop slices. Presentation only — reported state
+            // dimensions still win, and the "Original" frame shape is
+            // still driven by rSource alone.
             let rFit = rSource;
             if (!state.recapSourceWidth && !(canvasVideo && canvasVideo.videoWidth)) {
                 const loadedThumb = document.getElementById("canvas-thumb-img");
@@ -9347,6 +9323,23 @@ function setupRecapVisualEditor() {
             if (sourceLabel) sourceLabel.classList.add("hidden");
             let mediaVisible = false;
             if (compositeImg && state.recapCompositeUrl) {
+                // Batch AK: the engine composite IS the canvas — it
+                // already carries the ratio, fill, crop, zoom,
+                // mirror, blur, subtitles and title exactly as the
+                // render burns them, so it fills the frame plainly
+                // (no CSS fit math) and every other media layer
+                // hides. The CSS boxes stay on top as drag handles.
+                // Batch AS (AS-3a): the composite ALREADY contains
+                // the engine's mirror flip — the CSS .mirrored flip
+                // (which exists to mirror the RAW layers: video /
+                // thumbnail / frame grab) must not flip it a second
+                // time. While the double flip stood, the picture
+                // silently un-mirrored and every overlay the engine
+                // had burned READABLY — the title above all — showed
+                // MIRRORED in the preview while the real output was
+                // correct. Step 2 rebuilds the class from state on
+                // every call, so stripping it here is deterministic:
+                // raw layers (other branches) keep the flip.
                 canvas.classList.remove("mirrored");
                 mediaVisible = true;
                 if (noThumbEl) noThumbEl.classList.add("hidden");
@@ -9512,129 +9505,18 @@ function setupRecapVisualEditor() {
         scheduleRecapCompositeRefresh();
     }
 
+    // 2. Aspect Ratio Selector (9:16, 16:9, 1:1, Original)
     const ratioBtns = document.querySelectorAll("#recap-ratio-picker .ratio-btn");
-    function syncRecapRatioDropdownUi() {
-        const r = state.recapRatio || "9:16", ddLbl = document.getElementById("vcp-ratio-dd-lbl") || document.getElementById("vcp-ratio-dd-btn");
-        if (ddLbl) ddLbl.textContent = (r === "Original" ? t("ratio_original") : r);
-        document.querySelectorAll("#vcp-ratio-dd-menu .vcp-ratio-opt").forEach(o => o.classList.toggle("active", o.getAttribute("data-r") === r));
-    }
-    function applyRecapRatioChoice(nextRatio) {
-        const r = ["9:16", "16:9", "1:1", "Original"].includes(nextRatio) ? nextRatio : "9:16";
-        state.recapRatio = r;
-        ratioBtns.forEach(b => b.classList.toggle("active", b.getAttribute("data-ratio") === r));
-        syncRecapRatioDropdownUi(); syncLockedRecapDefaultsToState(); updateCanvasMockupVisuals();
-    }
-    window.applyRecapRatioChoice = applyRecapRatioChoice;
-    ratioBtns.forEach(btn => btn.addEventListener("click", () => { haptic("selection"); applyRecapRatioChoice(btn.getAttribute("data-ratio") || "9:16"); }));
-
-    (function setupRecapLivePlayerBar() {
-        const $ = (id) => document.getElementById(id);
-        const pBtn = $("vcp-lpb-play"), pRng = $("vcp-lpb-range"), pTime = $("vcp-lpb-time"), pSpacer = $("vcp-lpb-spacer"), pFs = $("vcp-lpb-fs");
-        const rBtn = $("vcp-ratio-dd-btn"), rMenu = $("vcp-ratio-dd-menu"), fsModal = $("vcp-fs-modal"), fsSlot = $("vcp-fs-slot"), fsClose = $("vcp-fs-close");
-        const fmt = (s) => { const v = (Number.isFinite(s) && s >= 0) ? Math.floor(s) : 0; return Math.floor(v / 60) + ":" + String(v % 60).padStart(2, "0"); };
-        const setPlayVis = (ok) => { [pBtn, pRng, pTime].forEach(el => { if (el) el.classList.toggle("hidden", !ok); }); if (pSpacer) pSpacer.classList.toggle("hidden", !!ok); if (!ok && pBtn) pBtn.textContent = "▶"; };
-        window.syncRecapLivePlayerSource = function() {
-            syncRecapRatioDropdownUi();
-            if (!canvasVideo) { setPlayVis(false); return; }
-            const streamUrl = recapCanvasVideoObjectUrl || state.recapPreviewStreamUrl || "";
-            if (!streamUrl || state.recapPreviewState !== "ready") {
-                if (!recapCanvasVideoObjectUrl && canvasVideo.getAttribute("data-stream-src")) {
-                    try { canvasVideo.pause(); } catch (_) {}
-                    canvasVideo.removeAttribute("src"); canvasVideo.removeAttribute("data-stream-src"); canvasVideo.classList.add("hidden");
-                }
-                setPlayVis(Boolean(recapCanvasVideoObjectUrl && state.recapPreviewState === "ready"));
-                return;
-            }
-            const noStill = !state.recapCompositeUrl && !state.recapFrameUrl && !state.recapThumbnailUrl;
-            if (!recapCanvasVideoObjectUrl && canvasVideo.getAttribute("data-stream-src") !== streamUrl) {
-                canvasVideo.setAttribute("data-stream-src", streamUrl); canvasVideo.src = streamUrl; canvasVideo.muted = false; canvasVideo.classList.toggle("hidden", !noStill);
-            } else if (noStill && canvasVideo.src) canvasVideo.classList.remove("hidden");
-            if (noStill && typeof updateCanvasMockupVisuals === "function") updateCanvasMockupVisuals();
-            setPlayVis(true);
-            if (pTime) pTime.textContent = fmt(canvasVideo.currentTime || 0) + " / " + fmt(canvasVideo.duration || state.recapSourceDuration || 0);
-        };
-        if (pBtn && canvasVideo) {
-            pBtn.addEventListener("click", () => {
-                if (!canvasVideo.src) { setPlayVis(false); return; }
-                canvasVideo.classList.remove("hidden"); canvasVideo.muted = false;
-                if (canvasVideo.paused) {
-                    setRecapPreviewLoading(false);
-                    canvasVideo.play().catch(() => { if (!recapCanvasVideoObjectUrl) { canvasVideo.classList.add("hidden"); setPlayVis(false); } });
-                } else canvasVideo.pause();
-            });
-            canvasVideo.addEventListener("play", () => { pBtn.textContent = "⏸"; canvasVideo.classList.remove("hidden"); setRecapPreviewLoading(false); });
-            canvasVideo.addEventListener("pause", () => { pBtn.textContent = "▶"; });
-            canvasVideo.addEventListener("loadedmetadata", () => { if (pTime) pTime.textContent = fmt(canvasVideo.currentTime || 0) + " / " + fmt(canvasVideo.duration || state.recapSourceDuration || 0); });
-            canvasVideo.addEventListener("timeupdate", () => {
-                const dur = canvasVideo.duration || state.recapSourceDuration || 0;
-                if (dur > 0 && pRng) pRng.value = String(Math.round((canvasVideo.currentTime / dur) * 1000));
-                if (pTime) pTime.textContent = fmt(canvasVideo.currentTime) + " / " + fmt(dur);
-            });
-            canvasVideo.addEventListener("error", () => { if (!recapCanvasVideoObjectUrl) { canvasVideo.classList.add("hidden"); setPlayVis(false); } });
-        }
-        if (pRng && canvasVideo) pRng.addEventListener("input", () => {
-            const dur = canvasVideo.duration || state.recapSourceDuration || 0;
-            if (dur > 0 && canvasVideo.src) { canvasVideo.classList.remove("hidden"); canvasVideo.currentTime = (parseFloat(pRng.value) / 1000) * dur; }
+    ratioBtns.forEach(btn => {
+        btn.addEventListener("click", () => {
+            haptic("selection");
+            ratioBtns.forEach(b => b.classList.remove("active"));
+            btn.classList.add("active");
+            state.recapRatio = btn.getAttribute("data-ratio") || "9:16";
+            syncLockedRecapDefaultsToState();
+            updateCanvasMockupVisuals();
         });
-        document.querySelectorAll(".seek-pill-btn[data-sec]").forEach(sb => sb.addEventListener("click", () => {
-            const dur = canvasVideo?.duration || state.recapSourceDuration || 0, sec = parseFloat(sb.getAttribute("data-sec") || "0");
-            if (dur <= 0) return;
-            const tgt = Math.max(0, Math.min(dur, sec));
-            if (canvasVideo && canvasVideo.src) { canvasVideo.classList.remove("hidden"); canvasVideo.currentTime = tgt; }
-            if (pRng) pRng.value = String(Math.round((tgt / dur) * 1000));
-            if (pTime) pTime.textContent = fmt(tgt) + " / " + fmt(dur);
-        }));
-        if (rBtn && rMenu) {
-            rBtn.addEventListener("click", (ev) => { ev.stopPropagation(); rBtn.setAttribute("aria-expanded", rMenu.classList.toggle("open") ? "true" : "false"); });
-            document.addEventListener("click", () => { rMenu.classList.remove("open"); rBtn.setAttribute("aria-expanded", "false"); });
-            rMenu.querySelectorAll(".vcp-ratio-opt").forEach(opt => opt.addEventListener("click", (ev) => {
-                ev.stopPropagation(); haptic("selection"); rMenu.classList.remove("open"); rBtn.setAttribute("aria-expanded", "false");
-                applyRecapRatioChoice(opt.getAttribute("data-r") || "9:16");
-            }));
-        }
-        if (pFs && fsModal && fsSlot && fsClose) {
-            pFs.addEventListener("click", () => { const f = $("recap-mockup-frame"); if (f) { fsSlot.appendChild(f); fsModal.classList.add("open"); fsModal.setAttribute("aria-hidden", "false"); } });
-            fsClose.addEventListener("click", () => { const f = $("recap-mockup-frame"), w = $("recap-mockup-wrap"); if (f && w) w.appendChild(f); fsModal.classList.remove("open"); fsModal.setAttribute("aria-hidden", "true"); });
-        }
-    })();
-
-    const parseTunePct = (raw) => { const m = String(raw == null ? "+12%" : raw).match(/([+-]?\d+)/); return m ? Math.max(-12, Math.min(40, parseInt(m[1], 10))) : 12; };
-    const parseTuneHz = (raw) => { const m = String(raw == null ? "+0Hz" : raw).match(/([+-]?\d+)/); return m ? Math.max(-12, Math.min(12, parseInt(m[1], 10))) : 0; };
-    function formatRecapTuneSpeedLabel(pct) {
-        const n = Math.max(-12, Math.min(40, Math.round(pct))), sign = (n >= 0 ? "+" : "") + n + "%";
-        const sfx = n < 0 ? t("speed_sfx_slow") : n === 0 ? t("speed_sfx_normal") : n <= 15 ? t("speed_sfx_rec") : n <= 22 ? t("speed_sfx_fast") : t("speed_sfx_ultra");
-        return sign + " " + sfx;
-    }
-    window.formatRecapTuneSpeedLabel = formatRecapTuneSpeedLabel;
-    function syncRecapTuneCardUi() {
-        const $ = (id) => document.getElementById(id), spPct = parseTunePct(state.recapSpeed), ptHz = parseTuneHz(state.recapPitch);
-        const spR = $("vcp-vt-sp-r"), spV = $("vcp-vt-speed-val"), ptR = $("vcp-vt-pt-r"), ptV = $("vcp-vt-pitch-val"), ptM = $("vcp-vt-pt-m"), ptP = $("vcp-vt-pt-p");
-        const ptRow = $("vcp-vt-pitch-row"), ptNote = $("vcp-vt-pitch-note"), smBtn = $("vcp-vt-sample-btn"), smNote = $("vcp-vt-sample-note");
-        if (spR) spR.value = String(spPct);
-        if (spV) spV.textContent = formatRecapTuneSpeedLabel(spPct);
-        if (ptR) ptR.value = String(ptHz);
-        if (ptV) ptV.textContent = (ptHz >= 0 ? "+" : "") + ptHz + " Hz";
-        const canPitch = (state.recapTtsEngine === "edge");
-        [ptR, ptM, ptP].forEach(el => { if (el) el.disabled = !canPitch; });
-        if (ptRow) ptRow.classList.toggle("is-disabled", !canPitch);
-        if (ptNote) ptNote.classList.toggle("hidden", canPitch);
-        const noOwnSample = (state.recapTtsEngine === "voxcpm" && !!state.recapOwnVoiceSelected && !state.recapOwnVoiceFile && !state.selectedReferenceFile && !state.recapOwnVoiceRefId && !state.savedCustomVoiceId);
-        if (smBtn) smBtn.disabled = noOwnSample;
-        if (smNote) smNote.classList.toggle("hidden", !noOwnSample);
-    }
-    window.syncRecapTuneCardUi = syncRecapTuneCardUi;
-    (function wireRecapTuneCard() {
-        const $ = (id) => document.getElementById(id), spR = $("vcp-vt-sp-r"), spM = $("vcp-vt-sp-m"), spP = $("vcp-vt-sp-p"), ptR = $("vcp-vt-pt-r"), ptM = $("vcp-vt-pt-m"), ptP = $("vcp-vt-pt-p");
-        const setSp = (pct) => { const c = Math.max(-12, Math.min(40, Math.round(pct))); state.recapSpeed = (c >= 0 ? "+" : "") + c + "%"; syncRecapTuneCardUi(); if (typeof refreshRecapStep2Summary === "function") refreshRecapStep2Summary(); };
-        const setPt = (hz) => { const c = Math.max(-12, Math.min(12, Math.round(hz))); state.recapPitch = (c >= 0 ? "+" : "") + c + "Hz"; syncRecapTuneCardUi(); };
-        if (spR) spR.addEventListener("input", () => setSp(parseInt(spR.value, 10) || 0));
-        if (spM) spM.addEventListener("click", () => { haptic("selection"); setSp(parseTunePct(state.recapSpeed) - 2); });
-        if (spP) spP.addEventListener("click", () => { haptic("selection"); setSp(parseTunePct(state.recapSpeed) + 2); });
-        if (ptR) ptR.addEventListener("input", () => setPt(parseInt(ptR.value, 10) || 0));
-        if (ptM) ptM.addEventListener("click", () => { haptic("selection"); setPt(parseTuneHz(state.recapPitch) - 1); });
-        if (ptP) ptP.addEventListener("click", () => { haptic("selection"); setPt(parseTuneHz(state.recapPitch) + 1); });
-        syncRecapTuneCardUi();
-    })();
+    });
 
     // 6. Narration Speed & Pacing (-6%, +0%, +12%, +20%, +25%)
     const speedBtns = document.querySelectorAll("#recap-speed-picker .speed-seg");
@@ -9906,13 +9788,11 @@ function setupRecapVisualEditor() {
     }
 
     function syncSubtitleModeUi() {
-        const rawMode = state.recapSubRenderMode || "timeline";
-        const mode = (rawMode === "png" || rawMode === "timeline") ? rawMode : "timeline";
-        state.recapSubRenderMode = mode;
+        const mode = state.recapSubRenderMode || "timeline";
         const modeSel = document.getElementById("recap-sub-render-mode");
         if (modeSel) modeSel.value = mode;
         const fxRow = document.getElementById("recap-sub-effect-row");
-        if (fxRow) fxRow.classList.remove("hidden");
+        if (fxRow) fxRow.classList.toggle("hidden", mode === "soft");
         const fxSel = document.getElementById("recap-sub-effect");
         if (fxSel) fxSel.value = state.recapSubEffect || "none";
         const softCb = document.getElementById("toggle-embed-soft-subs");
@@ -9922,8 +9802,9 @@ function setupRecapVisualEditor() {
     if (subModeSel) {
         subModeSel.addEventListener("change", () => {
             haptic("selection");
-            const picked = subModeSel.value || "timeline";
-            state.recapSubRenderMode = (picked === "png" || picked === "timeline") ? picked : "timeline";
+            state.recapSubRenderMode = subModeSel.value || "timeline";
+            if (state.recapSubRenderMode === "karaoke") state.recapSubEffect = "karaoke";
+            else if (state.recapSubRenderMode === "ass" && state.recapSubEffect === "none") state.recapSubEffect = "fade";
             syncSubtitleModeUi();
             scheduleRecapCompositeRefresh();
             if (typeof refreshRecapStep2Summary === "function") refreshRecapStep2Summary();
@@ -9935,6 +9816,7 @@ function setupRecapVisualEditor() {
         subFxSel.addEventListener("change", () => {
             haptic("selection");
             state.recapSubEffect = subFxSel.value || "none";
+            if (state.recapSubEffect === "karaoke" && state.recapSubRenderMode === "timeline") state.recapSubRenderMode = "karaoke";
             syncSubtitleModeUi();
             if (typeof refreshRecapStep2Summary === "function") refreshRecapStep2Summary();
             if (typeof saveRecapSettingsSoon === "function") saveRecapSettingsSoon();
@@ -10573,56 +10455,8 @@ function setupRecapVisualEditor() {
 
     // 14. Analyze / Video Info Check Button (Part C strict URL gate)
     const btnAnalyze = document.getElementById("btn-fetch-recap-info");
-    const btnUrlClear = document.getElementById("btn-recap-url-clear");
-    const btnUrlPaste = document.getElementById("btn-recap-url-paste");
     const recapInfoBox = document.getElementById("recap-video-info-box");
     let recapUrlTimer = null;
-    function syncRecapUrlClearBtn() {
-        const inp = document.getElementById("recap-url-input");
-        if (btnUrlClear && inp) btnUrlClear.classList.toggle("show", !!inp.value.trim());
-    }
-    function syncRecapVerifyBtnUi(verified) {
-        if (!btnAnalyze) return;
-        const key = verified ? "btn_reanalyze_video" : "btn_analyze_video";
-        btnAnalyze.setAttribute("data-i18n", key);
-        btnAnalyze.innerText = t(key);
-        btnAnalyze.classList.toggle("k3d-pri", !verified);
-        btnAnalyze.classList.toggle("primary-btn", !verified);
-        btnAnalyze.classList.toggle("k3d-sec", !!verified);
-        btnAnalyze.classList.toggle("secondary-btn", !!verified);
-    }
-    window.syncRecapVerifyBtnUi = syncRecapVerifyBtnUi;
-    if (btnUrlClear) {
-        btnUrlClear.addEventListener("click", () => {
-            const inp = document.getElementById("recap-url-input");
-            if (inp) { inp.value = ""; inp.focus(); }
-            syncRecapUrlClearBtn();
-            resetRecapUrlVerification({ clearInfo: true, hideError: true });
-        });
-    }
-    if (btnUrlPaste) {
-        btnUrlPaste.addEventListener("click", async () => {
-            const inp = document.getElementById("recap-url-input");
-            if (!inp) return;
-            try {
-                if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
-                    const txt = String((await navigator.clipboard.readText()) || "").trim();
-                    if (txt) {
-                        inp.value = txt;
-                        syncRecapUrlClearBtn();
-                        inp.dispatchEvent(new Event("input", { bubbles: true }));
-                        const sp = btnUrlPaste.querySelector("[data-i18n]");
-                        if (sp) {
-                            sp.textContent = t("btn_pasted_ok");
-                            setTimeout(() => { sp.textContent = t("btn_paste_link"); }, 1100);
-                        }
-                        return;
-                    }
-                }
-            } catch (_) {}
-            inp.focus();
-        });
-    }
     if (btnAnalyze) {
         btnAnalyze.addEventListener("click", async () => {
             if (recapUrlTimer) { clearTimeout(recapUrlTimer); recapUrlTimer = null; }
@@ -10646,11 +10480,10 @@ function setupRecapVisualEditor() {
             if (urlInput && urlInput.value.trim() !== url) {
                 urlInput.value = url;
             }
-            syncRecapUrlClearBtn();
             haptic("medium");
             btnAnalyze.disabled = true;
+            const originalText = btnAnalyze.innerText;
             btnAnalyze.innerText = "⏳...";
-            btnAnalyze.innerText = t("btn_analyzing_video");
             hideRecapUrlError();
             state.uploadedVideoPath = null;
             state.recapUploadPending = false;
@@ -10711,7 +10544,6 @@ function setupRecapVisualEditor() {
                 state.recapSourceDuration = Number(data.duration_seconds) || 0;
                 state.lastRecapInfo = data;
                 state.recapVerifiedSourceUrl = data.url || url;
-                state.recapPreviewStreamUrl = String(data.preview_stream_url || "");
                 updateRecapSplitCostHint();
                 const maxAllowed = recapNormalMaxSeconds();
                 let isOverLimit = (state.recapSourceDuration > maxAllowed);
@@ -10781,7 +10613,7 @@ function setupRecapVisualEditor() {
                 console.warn("Recap URL verification failed:", err);
             } finally {
                 btnAnalyze.disabled = false;
-                syncRecapVerifyBtnUi(Boolean(state.recapVerifiedSourceUrl && isVerifiedRecapInfoPayload(state.lastRecapInfo)));
+                btnAnalyze.innerText = originalText;
                 if (recapHasSource()) {
                     scheduleRecapCompositeRefresh();
                 }
@@ -10794,7 +10626,6 @@ function setupRecapVisualEditor() {
     if (urlInput) {
         urlInput.addEventListener("input", () => {
             clearTimeout(recapUrlTimer);
-            syncRecapUrlClearBtn();
             const val = urlInput.value.trim();
             // Editing URL text ALWAYS clears verified state and re-locks Steps 2/3
             // until a new check passes (Part C requirement 4).
@@ -10902,7 +10733,7 @@ function setupRecapVisualEditor() {
         recapSourceLanguage: ["auto", "en", "zh", "ko", "th", "ja", "hi", "my", "es", "fr", "de", "id", "vi", "ru", "ar", "it", "pt", "tr"],
         recapRenderQuality: ["standard", "high", "max"],
         recapTtsEngine: ["voxcpm", "gemini", "edge", "none"],
-        recapSubRenderMode: ["png", "timeline"],
+        recapSubRenderMode: ["png", "timeline", "ass", "karaoke", "soft"],
         recapSubEffect: ["none", "fade", "pop", "karaoke"],
     };
     // Batch DD: the title keys are gone with the feature — legacy
@@ -10950,8 +10781,6 @@ function setupRecapVisualEditor() {
         // Batch DD: free style controls + blur-box list + custom
         // font handle ride the snapshot (protection rides the enums).
         snap.recapTextColor = state.recapTextColor || "";
-        snap.recapPitch = state.recapPitch || "+0Hz";
-        snap.recapTuneSpeed = state.recapSpeed || "+12%";
         snap.recapOutlineColor = state.recapOutlineColor || "";
         snap.recapBgColor = state.recapBgColor || "";
         snap.recapOutlineWidth = state.recapOutlineWidth;
@@ -11019,8 +10848,19 @@ function setupRecapVisualEditor() {
             saved.recapBlurAutoDetect = false;
             saved.recapSettingsVersion = 3;
         }
+        // Batch Q font choice: legacy snapshot values from before the
+        // four-key registry are migrated on restore ("Serif" was
+        // Noto Serif Myanmar and keeps that meaning; "Default" was
+        // the old factory value — Batch T, Ulfa 2026-11-04: those
+        // savers move to the new premium default, Padauk).
         const LEGACY_SUB_FONTS = { "default": "padauk", "serif": "noto_serif" };
         if (LEGACY_SUB_FONTS[saved.recapSubFont]) saved.recapSubFont = LEGACY_SUB_FONTS[saved.recapSubFont];
+        // Batch AK settings migration — runs once, versioned. A
+        // pre-AK snapshot stores the subtitle anchor as recapSubY
+        // (centre-% of the picture height); convert it
+        // plate-height-aware to the bottom-edge margin so the
+        // restored subtitle lands where it always was, and stamp
+        // version 2 so it never re-runs.
         if ((parseInt(saved.recapSettingsVersion) || 0) < 2 && saved.recapSubMargin == null
             && Number.isFinite(parseInt(saved.recapSubY))) {
             saved.recapSubMargin = convertSubCentreToMargin(
@@ -11031,7 +10871,6 @@ function setupRecapVisualEditor() {
             saved.recapSettingsVersion = 2;
         }
         if (saved.recapSpeed != null) saved.recapSpeed = normalizeSpeedOption(saved.recapSpeed);
-        if (typeof saved.recapPitch === "string" && /^[+-]?\d+Hz$/i.test(saved.recapPitch)) state.recapPitch = saved.recapPitch;
         Object.entries(RECAP_SETTING_ENUMS).forEach(([k, allowed]) => {
             if (allowed.includes(saved[k])) state[k] = saved[k];
         });
@@ -11058,6 +10897,9 @@ function setupRecapVisualEditor() {
         if (Array.isArray(saved.recapBlurBoxes)) state.recapBlurBoxes = saved.recapBlurBoxes.filter(b => b && typeof b === "object").slice(0, 5);
         if (["top", "center", "bottom"].includes(saved.recapSubPosBand)) state.recapSubPosBand = saved.recapSubPosBand;
         syncLockedRecapDefaultsToState();
+        // Batch DD migration-on-read: a legacy snapshot with a
+        // deliberately-set single box (recapBlurBoxTouched) and NO
+        // list becomes a one-element list.
         if ((!state.recapBlurBoxes || !state.recapBlurBoxes.length) && saved.recapBlurBoxTouched) {
             state.recapBlurBoxes = [{
                 x: Number.isFinite(parseInt(saved.recapBlurX)) ? parseInt(saved.recapBlurX) : 4,
@@ -11070,11 +10912,8 @@ function setupRecapVisualEditor() {
 
         // ── Re-sync every control so the UI shows the restored state ──
         syncPillGroup("#recap-ratio-picker .ratio-btn", "data-ratio", state.recapRatio);
-        syncRecapRatioDropdownUi();
         if (canvas) canvas.classList.toggle("mirrored", !!state.recapMirror);
-        if (typeof saved.recapTuneSpeed === "string" && /^[+-]?\d+%$/.test(saved.recapTuneSpeed)) state.recapSpeed = saved.recapTuneSpeed;
         syncPillGroup("#recap-speed-picker .speed-seg", "data-speed", state.recapSpeed);
-        syncRecapTuneCardUi();
         refreshRecapQualityLock();
         syncPillGroup("#recap-quality-picker .pill-btn", "data-quality", state.recapRenderQuality);
         refreshRecapEngineLock();
@@ -11093,17 +10932,27 @@ function setupRecapVisualEditor() {
         syncToggleBtn("btn-toggle-subs", state.recapBurnSubs);
         syncToggleBtn("btn-toggle-blur", state.recapBlurSubs);
         syncToggleBtn("btn-toggle-logo", state.recapLogo);
+        // Batch AM (S9 cosmetic): the greyed-slider state follows
+        // the restored Blur toggle, here and on every re-sync.
         syncBlurSlidersEnabled();
         if (previewSub) previewSub.style.display = state.recapBurnSubs ? "block" : "none";
         if (previewBlur) previewBlur.style.display = state.recapBlurSubs ? "block" : "none";
+        // The plate exists only where the render draws one: blur on
+        // AND burn on (blur safefix 2026-11-03).
+        // AZ-11: the subtitle-style picker is a <select> now — sync
+        // its value directly (same state field as before).
         const subStyleSel = document.getElementById("sub-style-picker");
         if (subStyleSel) subStyleSel.value = state.recapSubStyle;
         if (typeof updateSubtitleVisualPreview === "function") updateSubtitleVisualPreview();
+        // Batch AK: the handle's classes are fixed (the style lives
+        // in the composited frame, not in CSS classes).
         if (previewSub) previewSub.className = "preview-sub-box draggable-box";
         if (typeof ddSyncCustomFontUi === "function") ddSyncCustomFontUi();
         const logoPosSelEl = document.getElementById("recap-logo-pos-picker");
         if (logoPosSelEl) logoPosSelEl.value = state.recapLogoPos || "top-right";
         if (previewLogo) previewLogo.className = `preview-logo-watermark ${state.recapLogoPos}`;
+        // Logo chip visibility follows the central rule (paid +
+        // uploaded + toggle on), not the persisted toggle alone.
         refreshLogoUi();
         const by = document.getElementById("slider-blur-y");
         const bh = document.getElementById("slider-blur-h");
@@ -11175,14 +11024,6 @@ function setupRecapVisualEditor() {
                 by.value = 76;
                 syncBlurBoxVisual();
             }
-        }
-        const paceAcc = document.getElementById("recap-pace-acc");
-        if (paceAcc) {
-            paceAcc.classList.add("open");
-            const pBody = paceAcc.querySelector(".dd-acc-body");
-            const pHead = paceAcc.querySelector(".dd-acc-head");
-            if (pBody) pBody.classList.remove("hidden");
-            if (pHead) pHead.setAttribute("aria-expanded", "true");
         }
         if (typeof ddSyncControlsFromState === "function") ddSyncControlsFromState();
         if (typeof resyncRecapPersonaSelect === "function") resyncRecapPersonaSelect();
@@ -11343,7 +11184,19 @@ window.toggleSectionAccordion = function(btn) {
 
 // Batch AV: window.toggleAdvancedRecapStudio was retired with the
 
-// Active while polling or parked in SCRIPT_READY.
+// A recap job is active while its status-polling timer runs: the
+// timer is created in startRecapJobPolling and cleared on every
+// terminal state (SCRIPT_READY / SUCCESS / FAILED). Used to stop the
+// Analyze/Upload success paths from re-enabling the Start button
+// mid-job and to refuse a parallel submit (double-submit fix, hunt
+// #2 R1 — a second submit charged a second credit and left the first
+// job untracked).
+//
+// SCRIPT_READY counts as active too (hunt #3 E8): polling stops while
+// the script awaits review, but the job still owns the user's recap
+// slot (the server counts it as active), so the poller records it in
+// state.recapScriptReadyJobId and it keeps blocking a parallel submit
+// until the user renders it.
 function recapJobIsActive() {
     return !!state.recapPollTimer || !!state.recapScriptReadyJobId;
 }
@@ -11381,7 +11234,6 @@ function buildRecapConfig(url) {
         mirror_video: state.recapMirror !== false,
         zoom_factor: RECAP_LOCKED_ZOOM,
         voice_speed: state.recapSpeed || "+12%",
-        ...(activeEngine === "edge" && state.recapPitch && state.recapPitch !== "+0Hz" && state.recapPitch !== "0Hz" ? { voice_pitch: state.recapPitch } : {}),
         blur_subtitles: state.recapBlurSubs !== false,
         blur_y: sliderBlurY ? parseInt(sliderBlurY.value) : 85,
         blur_h: sliderBlurH ? parseInt(sliderBlurH.value) : 7,
@@ -11774,6 +11626,18 @@ function startRecapJobPolling(jobId) {
     const storeJobOnStart = LiveJobs.jobs.get(jobId);
     if (storeJobOnStart) renderRecapFormProgress(storeJobOnStart);
 
+    // Poll health bookkeeping (hunt #7): this loop used to swallow
+    // every failure silently (non-OK -> return, throw -> console.warn)
+    // and had NO cap, so a dead connection or a long server outage
+    // left a frozen progress box for the whole session — and via
+    // recapJobIsActive() it blocked every future recap submit too.
+    // Now: consecutive failures surface a "reconnecting" cue on the
+    // status line after 3 strikes; a job the server no longer knows
+    // (404 three polls in a row — purged, or never persisted) stops
+    // the loop and releases the UI; and a hard cap stops the loop
+    // after 60 minutes while the job itself keeps running
+    // server-side (the bot notifies on completion, /user/me resumes
+    // this poller on the next profile load, History has the result).
     let recapPollFailures = 0;
     let recapPollNotFound = 0;
     let recapPollTicks = 0;
@@ -11839,11 +11703,29 @@ function startRecapJobPolling(jobId) {
             const data = await res.json();
             recapPollFailures = 0;
             recapPollNotFound = 0;
+            // Batch BR: a successful tick hands the progress lines
+            // back to the store renderer (clearing any health notice
+            // a failure streak had parked on the status line). The
+            // detail payload's only remaining contribution to those
+            // lines is the ETA extra the bulk endpoint does not
+            // carry (Batch L) — cache it, then repaint FROM THE
+            // STORE JOB, never from this response, so the step/stage
+            // text is the pill's own merged values by construction.
             recapFormNotice = null;
+            // Batch CB: the ETA extra is now the remaining RANGE +
+            // the overrun flag (the bulk endpoint carries its own
+            // copy for the pill/sheet; the detail payload's richer
+            // estimator feeds this form).
             recapFormEtaRange = Array.isArray(data.eta_range_seconds) ? data.eta_range_seconds : null;
             recapFormEtaOverrun = !!data.eta_overrun;
             const storeJobForPaint = LiveJobs.jobs.get(jobId);
             if (storeJobForPaint) renderRecapFormProgress(storeJobForPaint);
+            // Batch AK (Addition C): on a terminal status the
+            // progress lines must not keep the last in-progress
+            // step — replace them with the outcome label before the
+            // branch handlers run. (Batch BR: this write stays, and
+            // stays honest, because it uses the identical text
+            // source as the store renderer — liveJobStageText.)
             if (["SUCCESS", "FAILED", "CANCELLED"].includes(data.status)) {
                 if (statusMsg) statusMsg.innerText = liveJobStageText({ status: data.status, kind: "recap" });
                 if (stepText) stepText.innerText = "";
@@ -11892,7 +11774,6 @@ function startRecapJobPolling(jobId) {
                 }
                 if (typeof setSubmitButtonState === "function") setSubmitButtonState("recap");
                 refreshStickyCtas();
-                if (typeof refreshRecapStepDock === "function") refreshRecapStepDock();
 
                 const btnTg = document.getElementById("btn-recap-send-telegram");
                 if (btnTg) {
@@ -11958,12 +11839,21 @@ function startRecapJobPolling(jobId) {
                     } else {
                         partsWrap.classList.add("hidden");
                     }
+                    // Blur no-coverage warning (blur safefix 2026-11-03):
+                    // the job finished, but the engine found no source
+                    // subtitle band to blur — tell the user to check
+                    // the blur box position.
                     const blurWarnEl = document.getElementById("recap-blur-warning");
                     if (blurWarnEl) {
                         const hasBlurWarn = Array.isArray(data.warnings) && data.warnings.includes("blur_no_source_band");
                         blurWarnEl.textContent = hasBlurWarn ? t("warn_blur_no_source_band") : "";
                         blurWarnEl.classList.toggle("hidden", !hasBlurWarn);
                     }
+                    // Batch O: persistent fallback disclosure on the
+                    // result card (the completion toast alone was easy
+                    // to miss). The status payload carries the total
+                    // segment count, so a job whose EVERY segment fell
+                    // back gets the full-fallback wording.
                     const fbNoteEl = document.getElementById("recap-fallback-note");
                     if (fbNoteEl) {
                         const fbCount = (data.fallback_segments || []).length;
@@ -12032,7 +11922,6 @@ function startRecapJobPolling(jobId) {
                 if (btn) btn.disabled = false;
                 if (typeof setSubmitButtonState === "function") setSubmitButtonState("recap");
                 refreshStickyCtas();
-                if (typeof refreshRecapStepDock === "function") refreshRecapStepDock();
                 haptic("error");
                 if (progressBox) progressBox.classList.add("hidden");
                 const jobPaneFailed = document.getElementById("tab-recap-job");
@@ -12061,6 +11950,15 @@ function startRecapJobPolling(jobId) {
                     });
                 }
                 showStudioToast(failToast, 'error', 6000);
+                // Batch L: the failed card is the retry surface —
+                // the same curated error text as the toast (mapped,
+                // never raw), the refund confirmation when proven,
+                // and a one-tap retry (a NEW charged job built from
+                // the stored config; the server enforces it). When
+                // the server reports the source is gone
+                // (can_retry === false — an upload whose file was
+                // purged), the button is disabled and the honest
+                // re-upload note shows instead of the charge note.
                 const failedBox = document.getElementById("recap-failed-box");
                 if (failedBox) {
                     failedBox.classList.remove("hidden");
@@ -12123,7 +12021,6 @@ function startRecapJobPolling(jobId) {
                 if (btn) btn.disabled = false;
                 if (typeof setSubmitButtonState === "function") setSubmitButtonState("recap");
                 refreshStickyCtas();
-                if (typeof refreshRecapStepDock === "function") refreshRecapStepDock();
                 if (progressBox) progressBox.classList.add("hidden");
                 const jobPaneCancelled = document.getElementById("tab-recap-job");
                 if (jobPaneCancelled && jobPaneCancelled.classList.contains("active") && typeof window.backToStudio === "function") {
@@ -14552,7 +14449,6 @@ async function openRecapInPlayer(recapJobId) {
             if (resultBox) {
                 resultBox.classList.remove("hidden");
                 refreshStickyCtas();
-                if (typeof refreshRecapStepDock === "function") refreshRecapStepDock();
                 resultBox.scrollIntoView({ behavior: "smooth" });
             }
             if (player && data.download_urls?.video) {
@@ -14603,10 +14499,6 @@ async function checkStartupDeepLinks() {
 
         if (tabParam) {
             switchTab(tabParam);
-            if (tabParam === "tab-recap" && urlParams.get("new") === "1") {
-                startNewRecap();
-                return;
-            }
         }
 
         if (state.tg?.initDataUnsafe?.start_param) {

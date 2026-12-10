@@ -7154,17 +7154,14 @@ def _edge_voice_sample_text(voice_key: str) -> str:
 @api_router.get("/voices/edge-sample/{voice_key}")
 async def get_edge_voice_sample_audio(
     voice_key: str,
-    rate: Optional[str] = None,
-    pitch: Optional[str] = None,
     user: User = Depends(get_current_user),
 ):
     """Serve an audio preview for each of the 8 Microsoft Edge TTS voices.
 
-    When default rate/pitch are requested, prefers the bundled static MP3
-    under app/webapp/static/audio/edge/; when custom speed/pitch are passed
-    from the Step 3 Tune Card, synthesizes the short fixed preview sentence
-    live via edge_tts with the chosen rate & pitch (cached per tuple).
-    Never creates a job or deducts any balance.
+    Prefers the bundled static MP3 under app/webapp/static/audio/edge/,
+    then a cached Edge-synthesized MP3 under storage/cache/edge_samples/,
+    synthesizing via edge_tts on demand if needed. Never substitutes a
+    different voice's persona clip on failure.
     """
     from app.services.tts_service import EDGE_TTS_VOICES
 
@@ -7176,106 +7173,32 @@ async def get_edge_voice_sample_audio(
     if not key or key not in EDGE_TTS_VOICES:
         raise HTTPException(status_code=404, detail="Edge voice sample not found")
 
-    eff_rate = "+0%"
-    if rate is not None and str(rate).strip():
-        m_r = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*%", str(rate).strip())
-        if m_r:
-            pct = max(-12, min(45, int(round(float(m_r.group(1))))))
-            eff_rate = f"{pct:+d}%"
-
-    eff_pitch = "+0Hz"
-    if pitch is not None and str(pitch).strip():
-        m_p = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*hz", str(pitch).strip(), re.IGNORECASE)
-        if m_p:
-            hz = max(-12, min(12, int(round(float(m_p.group(1))))))
-            eff_pitch = f"{hz:+d}Hz"
-
-    is_default_tune = eff_rate in ("+0%", "0%") and eff_pitch in ("+0Hz", "0Hz")
     full_voice = EDGE_TTS_VOICES[key]
     static_mp3 = settings.root / "app" / "webapp" / "static" / "audio" / "edge" / f"preview_{key}.mp3"
-    if is_default_tune and static_mp3.is_file() and static_mp3.stat().st_size >= 256:
+    if static_mp3.is_file() and static_mp3.stat().st_size >= 256:
         return FileResponse(str(static_mp3), media_type="audio/mpeg", headers={"Cache-Control": "no-cache"})
 
     cache_dir = settings.storage_root / "cache" / "edge_samples"
-    cache_suffix = "" if is_default_tune else f"_{eff_rate.replace('%', 'pct').replace('+', 'p').replace('-', 'm')}_{eff_pitch.lower().replace('+', 'p').replace('-', 'm')}"
-    cache_mp3 = cache_dir / f"preview_{key}{cache_suffix}.mp3"
+    cache_mp3 = cache_dir / f"preview_{key}.mp3"
     if not cache_mp3.is_file() or cache_mp3.stat().st_size < 256:
         try:
             import edge_tts
 
             cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp_mp3 = cache_dir / f"preview_{key}{cache_suffix}.{uuid.uuid4().hex[:8]}.tmp.mp3"
-            comm_kwargs = {"rate": eff_rate}
-            if eff_pitch not in ("+0Hz", "0Hz"):
-                comm_kwargs["pitch"] = eff_pitch
-            comm = edge_tts.Communicate(_edge_voice_sample_text(key), full_voice, **comm_kwargs)
+            tmp_mp3 = cache_dir / f"preview_{key}.{uuid.uuid4().hex[:8]}.tmp.mp3"
+            comm = edge_tts.Communicate(_edge_voice_sample_text(key), full_voice, rate="+0%")
             await asyncio.wait_for(comm.save(str(tmp_mp3)), timeout=20)
             if tmp_mp3.is_file() and tmp_mp3.stat().st_size >= 256:
                 tmp_mp3.replace(cache_mp3)
             else:
                 tmp_mp3.unlink(missing_ok=True)
         except Exception as exc:
-            logger.warning("Edge voice sample synth failed for %s (%s, %s, %s): %s", key, full_voice, eff_rate, eff_pitch, exc)
+            logger.warning("Edge voice sample synth failed for %s (%s): %s", key, full_voice, exc)
 
     if cache_mp3.is_file() and cache_mp3.stat().st_size >= 256:
         return FileResponse(str(cache_mp3), media_type="audio/mpeg", headers={"Cache-Control": "no-cache"})
 
     raise HTTPException(status_code=503, detail="Edge voice sample unavailable")
-
-
-@api_router.get("/voices/free-sample/{slug}")
-@api_router.get("/voices/nara-sample/{slug}")
-async def get_nara_voice_sample_audio(
-    slug: str,
-    rate: Optional[str] = None,
-    user: User = Depends(get_current_user),
-):
-    """Synthesize a live speed-tuned short preview for the 4 local CPU Nara voices.
-
-    Uses the voice's fixed short sample sentence from curated_voices.py and
-    chosen speed rate ([-12%, +45%]). Never calls VoxCPM or Gemini pools,
-    never creates a job, and never deducts any balance.
-    """
-    from app.services.curated_voices import get_curated_voice
-    from app.services.recap_engine.nara_tts_engine import NARA_SLUG_TO_CANONICAL, NaraTTSEngine
-
-    clean_slug = (slug or "").strip().lower()
-    if clean_slug not in NARA_SLUG_TO_CANONICAL:
-        raise HTTPException(status_code=404, detail="Nara voice sample not found")
-
-    meta = get_curated_voice(clean_slug) or {}
-    sample_text = str(meta.get("sample_text") or _EDGE_VOICE_SAMPLE_TEXT).strip()[:160]
-
-    eff_rate = "+12%"
-    if rate is not None and str(rate).strip():
-        m_r = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*%", str(rate).strip())
-        if m_r:
-            pct = max(-12, min(45, int(round(float(m_r.group(1))))))
-            eff_rate = f"{pct:+d}%"
-
-    cache_dir = settings.storage_root / "cache" / "nara_samples"
-    rate_tag = eff_rate.replace("%", "pct").replace("+", "p").replace("-", "m")
-    cache_wav = cache_dir / f"preview_{clean_slug}_{rate_tag}.wav"
-    if not cache_wav.is_file() or cache_wav.stat().st_size < 1000:
-        try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            eng = NaraTTSEngine(work_dir=cache_dir, rate=eff_rate)
-            await asyncio.wait_for(
-                asyncio.to_thread(
-                    eng.generate_channel99_voice,
-                    sample_text,
-                    clean_slug,
-                    output_path=cache_wav,
-                ),
-                timeout=20,
-            )
-        except Exception as exc:
-            logger.warning("Nara live voice sample synth failed for %s (%s): %s", clean_slug, eff_rate, exc)
-
-    if cache_wav.is_file() and cache_wav.stat().st_size >= 1000:
-        return FileResponse(str(cache_wav), media_type="audio/wav", headers={"Cache-Control": "no-cache"})
-
-    raise HTTPException(status_code=503, detail="Nara voice sample unavailable")
 
 
 # ── 4. Quick Downloader & Video Info ───────────────────────────────────────
@@ -7485,27 +7408,6 @@ async def extract_media_info(
             if info.get("has_subtitles"):
                 formats_available.append("SRT (Subtitles)")
 
-        preview_stream_url = ""
-        for _cand in (raw_info.get("play_url"), raw_info.get("url")):
-            if isinstance(_cand, str) and _cand.startswith(("https://", "http://")) and ".m3u8" not in _cand.lower():
-                preview_stream_url = _cand
-                break
-        if not preview_stream_url:
-            for _fmt in reversed(raw_formats):
-                if not isinstance(_fmt, dict):
-                    continue
-                _fu = _fmt.get("url")
-                _proto = str(_fmt.get("protocol") or "").lower()
-                if (
-                    isinstance(_fu, str)
-                    and _fu.startswith(("https://", "http://"))
-                    and _proto in ("", "https", "http")
-                    and str(_fmt.get("ext") or "").lower() in ("mp4", "webm", "mov")
-                    and _fmt.get("vcodec") not in (None, "none")
-                ):
-                    preview_stream_url = _fu
-                    break
-
         _set_cached_verified_url_info(user.id, canonical_url, info, MediaDownloader)
 
         return {
@@ -7515,7 +7417,6 @@ async def extract_media_info(
             "title": clean_title,
             "uploader": info.get("uploader", "Creator"),
             "thumbnail": info.get("thumbnail", ""),
-            "preview_stream_url": preview_stream_url,
             "width": info.get("width"),
             "height": info.get("height"),
             "estimated_duration": duration_str,
@@ -7970,16 +7871,6 @@ async def upload_recap_voice_ref(
         "filename": Path(reference_audio.filename).name,
         "size_bytes": saved_bytes,
     }
-
-
-@api_router.get("/recap/voice-ref/{ref_id}/sample")
-async def get_recap_voice_ref_sample(
-    ref_id: str,
-    user: User = Depends(get_current_user),
-):
-    """Serve an already-uploaded own-voice sample file for local speed-tuned preview (zero synthesis)."""
-    path = _resolve_recap_voice_ref(ref_id, user)
-    return FileResponse(path, headers={"Cache-Control": "private, max-age=300"})
 
 
 @api_router.post("/recap/upload_sub_font")
@@ -8822,8 +8713,7 @@ class RecapConfigRequest(BaseModel):
     crop_right: int = Field(0, ge=0, le=35)
     mirror_video: bool = True
     zoom_factor: float = 1.1
-    voice_speed: str = DEFAULT_SPEED   # canonical options or Recap tune slider [-12%..+45%]
-    voice_pitch: str = "+0Hz"          # Edge TTS pitch offset [-12Hz..+12Hz]
+    voice_speed: str = DEFAULT_SPEED   # -6%, +0%, +12%, +20%, +25%
     blur_subtitles: bool = True
     blur_y: int = Field(85, ge=0, le=100)
     blur_h: int = Field(7, ge=1, le=50)
@@ -9044,33 +8934,9 @@ class RecapConfigRequest(BaseModel):
     @classmethod
     def _norm_recap_voice_speed(cls, v) -> str:
         norm = normalize_api_speed(v)
-        if norm is not None:
-            return norm
-        if v is not None:
-            m = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*%", str(v).strip())
-            if m is not None:
-                pct = int(round(float(m.group(1))))
-                if -12 <= pct <= 45:
-                    return f"{pct:+d}%"
-        raise ValueError(f"Unsupported voice_speed: {v!r}")
-
-    @field_validator("voice_pitch")
-    @classmethod
-    def _norm_recap_voice_pitch(cls, v) -> str:
-        if v is None or not str(v).strip():
-            return "+0Hz"
-        s = str(v).strip()
-        m = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*(?:hz)?", s, re.IGNORECASE)
-        if m is None:
-            return "+0Hz"
-        hz = max(-12, min(12, int(round(float(m.group(1))))))
-        return f"{hz:+d}Hz"
-
-    @field_validator("sub_render_mode")
-    @classmethod
-    def _norm_png_only_sub_render_mode(cls, v) -> str:
-        s = str(v or "timeline").strip().lower()
-        return s if s in ("timeline", "png") else "timeline"
+        if norm is None:
+            raise ValueError(f"Unsupported voice_speed: {v!r}")
+        return norm
 
     @field_validator("sub_font_custom_id")
     @classmethod
@@ -12014,7 +11880,6 @@ async def _execute_recap_background_job(
             voice=selected_voice,
             narrative_style=req.story_style,
             voice_speed=req.voice_speed,
-            voice_pitch=getattr(req, "voice_pitch", "+0Hz") or "+0Hz",
             tts_engine=tts_engine,
             # Batch DP: paid tier (VIP or admin) drives the reserve
             # walk + park-and-ask; a resumed run carries the owner's
