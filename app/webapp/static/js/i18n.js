@@ -4052,8 +4052,9 @@ function vcpRenderUiTextWithIcons(el, text) {
     let lead = "";
     let trail = "";
     let body = raw;
-    if (/^(?:🔗|📁)\s+/.test(body) && el.closest && el.closest(".source-tab-btn") && el.closest(".source-tab-btn").querySelector(".vcp-ico")) {
-        el.innerText = body.replace(/^(?:🔗|📁)\s+/, "");
+    let p = el.closest && (el.closest(".source-tab-btn") || el.closest(".recap-notes-collapse"));
+    if (/^(?:🔗|📁|ℹ️)\s+/.test(body) && p && p.querySelector(".vcp-ico")) {
+        el.innerText = body.replace(/^(?:🔗|📁|ℹ️)\s+/, "");
         return;
     }
     if (/^✕\s+/.test(body)) {

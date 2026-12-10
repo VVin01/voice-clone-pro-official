@@ -8858,6 +8858,307 @@ html[data-theme] body #vcp-sf-next.vcp-sf-next,
     font-size: 13px;
 }
 
+/* ── Recap Full Demo Design Port (2026-12-11): Steps 1–3 & Bottom Dock ── */
+/* Step 1: Compact padding, clean notes SVG alignment, hide inline fast-path buttons (dock handles next) */
+html[data-theme] body #tab-recap #recap-step-1,
+#tab-recap #recap-step-1 {
+    padding: 16px !important;
+}
+#tab-recap #recap-step-1 #recap-fast-path-bar {
+    display: none !important;
+}
+#tab-recap details.recap-notes-collapse > summary .vcp-notes-summary-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+#tab-recap details.recap-notes-collapse > summary .vcp-notes-ico {
+    flex-shrink: 0;
+    opacity: 0.78;
+}
+
+/* Step 2: Floating corner Reset, compact bezel, hide legacy ratio accordion & hint tag, pure Monolith Noir controls */
+#tab-recap #recap-step2-sticky-preview #canvas-source-label,
+#tab-recap #recap-step2-sticky-preview #preview-hint-tag,
+#tab-recap #recap-preview-ratio-group {
+    display: none !important;
+}
+html[data-theme] body.vcp-on-step-2 #tab-recap #recap-step2-sticky-preview .vcp-preview-stage-bar,
+#tab-recap #recap-step2-sticky-preview .vcp-preview-stage-bar {
+    position: absolute !important;
+    top: 4px !important;
+    left: 2px !important;
+    right: 2px !important;
+    z-index: 70 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    min-height: 0 !important;
+    display: flex !important;
+    justify-content: flex-end !important;
+    align-items: center !important;
+    pointer-events: none !important;
+    background: transparent !important;
+    border: none !important;
+}
+#tab-recap #recap-step2-sticky-preview .vcp-preview-stage-bar > * {
+    pointer-events: auto !important;
+}
+html[data-theme] body #tab-recap #btn-preview-corner-reset,
+#tab-recap #btn-preview-corner-reset {
+    background: var(--k-sec-bg) !important;
+    color: var(--k-sec-text) !important;
+    border: 1px solid var(--m-bd) !important;
+    box-shadow: var(--k-sec-rim), 0 2px 0 var(--k-sec-lip) !important;
+    border-radius: 12px !important;
+    font-size: 11px !important;
+    font-weight: 700 !important;
+    padding: 5px 10px !important;
+    min-height: 30px !important;
+}
+html[data-theme] body #tab-recap #recap-mockup-wrap.mockup-screen-container,
+#tab-recap #recap-mockup-wrap {
+    margin: 0 !important;
+    padding: 0 !important;
+    min-height: 0 !important;
+    height: auto !important;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    display: flex !important;
+    justify-content: center !important;
+    align-items: center !important;
+}
+html[data-theme] body #tab-recap #recap-mockup-frame.mockup-screen,
+#tab-recap #recap-mockup-frame {
+    margin: 0 auto !important;
+    width: 144px !important;
+    height: 256px !important;
+    max-width: 96% !important;
+    border-radius: 16px !important;
+    overflow: hidden !important;
+    border: 1px solid var(--m-bd-hi) !important;
+    box-shadow: var(--m-preview-frame-shadow) !important;
+}
+html[data-theme] body #tab-recap #recap-mockup-frame.vcp-r-16-9,
+html[data-theme] body #tab-recap #recap-mockup-frame.ratio-16-9,
+#tab-recap #recap-mockup-frame.vcp-r-16-9,
+#tab-recap #recap-mockup-frame.ratio-16-9 {
+    width: 280px !important;
+    height: 158px !important;
+}
+html[data-theme] body #tab-recap #recap-mockup-frame.vcp-r-1-1,
+html[data-theme] body #tab-recap #recap-mockup-frame.ratio-1-1,
+#tab-recap #recap-mockup-frame.vcp-r-1-1,
+#tab-recap #recap-mockup-frame.ratio-1-1 {
+    width: 204px !important;
+    height: 204px !important;
+}
+html[data-theme] body #tab-recap #preview-blur-box,
+#tab-recap #preview-blur-box {
+    background: rgba(15, 15, 20, 0.28) !important;
+    border: 1.5px dashed rgba(255, 255, 255, 0.72) !important;
+    border-radius: 8px !important;
+    box-shadow: none !important;
+}
+#tab-recap #preview-blur-box .drag-grip-icon,
+#tab-recap #preview-blur-box .box-resize-handle {
+    display: none !important;
+}
+html[data-theme] body #tab-recap #recap-mirror-row,
+#tab-recap #recap-mirror-row {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    margin: 0 !important;
+    padding: 4px 2px !important;
+}
+html[data-theme] body #tab-recap #recap-mirror-group.dd-acc-group {
+    padding: 8px 12px !important;
+}
+html[data-theme] body #tab-recap #recap-fine-body .toggle-pill-btn,
+html[data-theme] body #tab-recap #recap-fine-body .mini-toggle,
+html[data-theme] body #tab-recap #recap-fine-body .pill-btn,
+html[data-theme] body #tab-recap #recap-fine-body .recap-btn-pill {
+    background: var(--k-sec-bg) !important;
+    color: var(--k-sec-text) !important;
+    border: 1px solid var(--m-bd) !important;
+    box-shadow: var(--k-sec-rim), 0 2px 0 var(--k-sec-lip) !important;
+    border-radius: 12px !important;
+}
+html[data-theme] body #tab-recap #recap-fine-body .toggle-pill-btn.active,
+html[data-theme] body #tab-recap #recap-fine-body .mini-toggle.active,
+html[data-theme] body #tab-recap #recap-fine-body .pill-btn.active,
+html[data-theme] body #tab-recap #recap-fine-body .recap-btn-pill.active {
+    background: var(--k-pri-bg) !important;
+    color: var(--k-pri-text) !important;
+    border-color: var(--k-pri-bd) !important;
+}
+html[data-theme] body #tab-recap .studio-select,
+#tab-recap .studio-select {
+    background: var(--m-input) !important;
+    color: var(--m-text) !important;
+    border: 1px solid var(--m-input-bd) !important;
+    border-radius: 14px !important;
+}
+html[data-theme] body #tab-recap input[type="range"].studio-slider,
+html[data-theme] body #tab-recap input[type="range"].vcp-vt-range {
+    -webkit-appearance: auto !important;
+    appearance: auto !important;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    height: 6px !important;
+    min-height: 20px !important;
+    accent-color: var(--m-bar-active, #fafafa) !important;
+    cursor: pointer !important;
+}
+
+/* Step 3: Compact Monolith layout, 3D voice sample keycaps, hide duplicate continue button */
+html[data-theme] body #tab-recap #recap-step-3,
+#tab-recap #recap-step-3 {
+    padding: 10px 14px !important;
+}
+#tab-recap #recap-step-3-body {
+    gap: 0 !important;
+}
+#tab-recap #recap-step-3 .capsule-field {
+    gap: 4px !important;
+    margin-bottom: 0 !important;
+}
+html[data-theme] body #tab-recap #recap-step-3 .studio-select,
+#tab-recap #recap-step-3 .studio-select {
+    min-height: 38px !important;
+    height: 38px !important;
+    padding: 6px 32px 6px 12px !important;
+}
+#tab-recap #recap-step-3 #recap-clone-mode-picker,
+#tab-recap #recap-step-3 #recap-persona-select-row {
+    margin-top: 6px !important;
+    gap: 6px !important;
+}
+html[data-theme] body #tab-recap #recap-step-3 .recap-step-next-row,
+#tab-recap #recap-step-3 .recap-step-next-row {
+    display: none !important;
+}
+html[data-theme] body #tab-recap #recap-step-3 .segmented-control,
+#tab-recap #recap-step-3 .segmented-control {
+    background: var(--m-well) !important;
+    border: 1px solid var(--m-well-bd) !important;
+    border-radius: 16px !important;
+    padding: 4px !important;
+}
+html[data-theme] body #tab-recap #recap-step-3 .segmented-control .seg-btn {
+    border-radius: 12px !important;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    color: var(--m-text-2) !important;
+}
+html[data-theme] body #tab-recap #recap-step-3 .segmented-control .seg-btn.active {
+    background: var(--k-pri-bg) !important;
+    color: var(--k-pri-text) !important;
+    box-shadow: var(--k-pri-rim), 0 2px 0 var(--k-pri-lip) !important;
+}
+html[data-theme] body #tab-recap .preview-recap-voice-btn,
+#tab-recap .preview-recap-voice-btn {
+    width: 100% !important;
+    min-height: 38px !important;
+    height: 38px !important;
+    margin-top: 6px !important;
+    border-radius: 14px !important;
+    background: var(--k-sec-bg) !important;
+    color: var(--k-sec-text) !important;
+    border: 1px solid var(--m-bd) !important;
+    box-shadow: var(--k-sec-rim), 0 2px 0 var(--k-sec-lip) !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 7px !important;
+    font-size: 12.5px !important;
+    font-weight: 700 !important;
+}
+#tab-recap .preview-recap-voice-btn .preview-icon {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+}
+#tab-recap .preview-recap-voice-btn .preview-icon svg {
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: currentColor;
+    display: block;
+}
+html[data-theme] body #tab-recap #recap-step-3 .recap-step3-acc {
+    margin-top: 6px !important;
+    padding: 8px 12px !important;
+}
+html[data-theme] body #tab-recap #vcp-voice-tune-card {
+    padding: 2px 0 0 !important;
+}
+html[data-theme] body #tab-recap #vcp-voice-tune-card .vcp-vt-row {
+    margin-top: 6px !important;
+}
+html[data-theme] body #tab-recap #vcp-voice-tune-card .vcp-vt-row:first-child {
+    margin-top: 0 !important;
+}
+html[data-theme] body #tab-recap #vcp-voice-tune-card .vcp-vt-head {
+    margin-bottom: 2px !important;
+}
+html[data-theme] body #tab-recap #vcp-voice-tune-card .vcp-vt-step {
+    width: 30px !important;
+    height: 30px !important;
+    min-height: 30px !important;
+    max-height: 30px !important;
+    font-size: 15px !important;
+}
+html[data-theme] body #tab-recap #vcp-voice-tune-card .vcp-vt-note {
+    margin: 4px 0 0 !important;
+    font-size: 10.5px !important;
+    line-height: 1.4 !important;
+}
+html[data-theme] body #tab-recap #vcp-voice-tune-card .vcp-vt-sample-btn {
+    margin-top: 8px !important;
+    min-height: 36px !important;
+    height: 36px !important;
+}
+html[data-theme] body #tab-recap #recap-step-3 .style-select-pill {
+    background: var(--k-sec-bg) !important;
+    color: var(--k-sec-text) !important;
+    border: 1px solid var(--m-bd) !important;
+    box-shadow: var(--k-sec-rim), 0 2px 0 var(--k-sec-lip) !important;
+    border-radius: 12px !important;
+}
+html[data-theme] body #tab-recap #recap-step-3 .style-select-pill.active {
+    background: var(--k-pri-bg) !important;
+    color: var(--k-pri-text) !important;
+    border-color: var(--k-pri-bd) !important;
+}
+html[data-theme] body #tab-recap #recap-step-3 #recap-review-switch-row {
+    background: var(--m-well) !important;
+    border: 1px solid var(--m-well-bd) !important;
+    border-radius: 14px !important;
+    box-shadow: none !important;
+    padding: 10px 12px !important;
+}
+
+/* Bottom Step Dock: Sleek Demo hairline dots & aligned spacing */
+#tab-recap #vcp-step-flow-bar.vcp-step-flow-bar {
+    bottom: 98px;
+}
+#tab-recap #vcp-step-flow-bar .vcp-sf-dots {
+    gap: 5px;
+}
+#tab-recap #vcp-step-flow-bar .vcp-sf-dot {
+    width: 12px !important;
+    height: 3px !important;
+}
+#tab-recap #vcp-step-flow-bar .vcp-sf-dot.is-active {
+    width: 24px !important;
+}
+
 /* ── Recap Step 2 Match Demo Round (2026-12-10): Items 1–4 ── */
 /* Item 1: Demo viewport-locked Step 2 shell so only #recap-preview-controls-group scrolls below #recap-step2-sticky-preview */
 body.vcp-on-step-2 {

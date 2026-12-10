@@ -1160,7 +1160,7 @@
             <div class="video-drop-zone" id="recap-video-drop-zone">
                 <input type="file" id="recap-video-file-input" accept="video/mp4,video/x-matroska,video/quicktime,video/x-msvideo,video/webm,video/mp2t,video/x-m4v,.mp4,.mkv,.mov,.avi,.webm,.ts,.m4v" class="drop-zone-file-input">
                 <label class="drop-zone-content" for="recap-video-file-input">
-                    <span class="drop-icon" id="recap-drop-icon">📁</span>
+                    <span class="drop-icon" id="recap-drop-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></span>
                     <span class="drop-text" id="recap-drop-text" data-i18n="recap_choose_video_file">ဗီဒီယိုဖိုင် ရွေးချယ်မည်</span>
                     <span class="drop-file-state hidden" id="recap-drop-file-state"></span>
                     <span class="drop-desktop-hint" id="recap-drop-desktop-hint" data-i18n="recap_drop_desktop_hint" hidden>💡 ကွန်ပျူတာ (Desktop) မှာ နှိပ်လို့ ဖိုင်ရွေးတာ မပွင့်ရင် ဗီဒီယိုဖိုင်ကို ဒီနေရာသို့ ဆွဲထည့်ပါ</span>
@@ -1696,6 +1696,7 @@
 </div>
 <div class="card glass recap-step-card recap-step hidden" id="recap-step-3" data-step="3">
     <div class="recap-step-body" id="recap-step-3-body">
+        <svg class="hidden" aria-hidden="true"><defs><symbol id="vcp-vol-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></symbol></defs></svg>
 
         <div class="capsule-field">
             <span class="spec-lbl" data-i18n="recap_engine_label">ဇာတ်လမ်းပြော Engine:</span>
@@ -1720,10 +1721,7 @@
                                                     <option value="Gacrux" data-i18n="gem_voice_gacrux">မသီရိ (မ)</option>
                                                     <option value="Achernar" data-i18n="gem_voice_achernar">မသွန်းရည် (မ)</option>
                                                 </select>
-                                                <button type="button" class="preview-recap-voice-btn" id="btn-preview-gemini-voice" onclick="previewSelectedGeminiVoice(event)">
-                                                    <span class="preview-icon" aria-hidden="true">🔊</span>
-                                                    <span class="preview-btn-label" data-i18n="btn_preview_voice">နမူနာ နားထောင်မည်</span>
-                                                </button>
+                                                <button type="button" class="preview-recap-voice-btn" id="btn-preview-gemini-voice" onclick="previewSelectedGeminiVoice(event)"><span class="preview-icon" aria-hidden="true"><svg width="15" height="15"><use href="#vcp-vol-ico"/></svg></span><span class="preview-btn-label" data-i18n="btn_preview_voice">နမူနာ နားထောင်မည်</span></button>
                                             </div>
                                             <div class="recap-edge-wrap hidden mt-2" id="recap-edge-voice-wrap">
                                                 <span class="spec-lbl" data-i18n="recap_edge_voice_label">Edge အသံ:</span>
@@ -1737,10 +1735,7 @@
                                                     <option value="emma" data-i18n="tts_edge_emma">မအမ်မာ (မ)</option>
                                                     <option value="vivienne" data-i18n="tts_edge_vivienne">မဗီဗီယန် (မ)</option>
                                                 </select>
-                                                <button type="button" class="preview-recap-voice-btn" id="btn-recap-edge-preview" onclick="previewSelectedRecapEdgeVoice(event)">
-                                                    <span class="preview-icon" aria-hidden="true">🔊</span>
-                                                    <span class="preview-btn-label" data-i18n="btn_preview_voice">နမူနာ နားထောင်မည်</span>
-                                                </button>
+                                                <button type="button" class="preview-recap-voice-btn" id="btn-recap-edge-preview" onclick="previewSelectedRecapEdgeVoice(event)"><span class="preview-icon" aria-hidden="true"><svg width="15" height="15"><use href="#vcp-vol-ico"/></svg></span><span class="preview-btn-label" data-i18n="btn_preview_voice">နမူနာ နားထောင်မည်</span></button>
                                             </div>
                                 <!-- Voice Clone area (engine = voxcpm): chooser FIRST (Own Voice vs Persona) -->
                                 <div id="recap-persona-area">
@@ -1805,10 +1800,7 @@
                                         <option value="machaw" data-i18n="persona_opt_machaw">မချော</option>
                                         <option value="mathiri" data-i18n="persona_opt_mathiri">မသီရိ</option>
                                     </select>
-                                    <button type="button" class="preview-recap-voice-btn" id="btn-recap-persona-preview" onclick="previewSelectedRecapPersona(event)">
-                                        <span class="preview-icon" aria-hidden="true">🔊</span>
-                                        <span class="preview-btn-label" data-i18n="btn_preview_voice">နမူနာ နားထောင်မည်</span>
-                                    </button>
+                                    <button type="button" class="preview-recap-voice-btn" id="btn-recap-persona-preview" onclick="previewSelectedRecapPersona(event)"><span class="preview-icon" aria-hidden="true"><svg width="15" height="15"><use href="#vcp-vol-ico"/></svg></span><span class="preview-btn-label" data-i18n="btn_preview_voice">နမူနာ နားထောင်မည်</span></button>
                                 </div>
 
                                 <!-- Hidden compatibility grids for legacy persona card wiring & tests -->
@@ -2127,7 +2119,7 @@
 </div>
                 </div>
                 <details class="recap-notes-collapse mt-3">
-                    <summary><span data-i18n="recap_step1_notes_toggle">ℹ️ သတိပြုရန်နှင့် ကန့်သတ်ချက်များ</span><span aria-hidden="true"><svg class="vcp-glyph-svg vcp-glyph-down" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span></summary>
+                    <summary><span class="vcp-notes-summary-main"><svg class="vcp-ico vcp-notes-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg><span data-i18n="recap_step1_notes_toggle">ℹ️ သတိပြုရန်နှင့် ကန့်သတ်ချက်များ</span></span><span aria-hidden="true"><svg class="vcp-glyph-svg vcp-glyph-down" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span></summary>
                     <p class="rights-note recap-rights-note" data-i18n="recap_rights_note">🛡️ မူပိုင်ခွင့် သတိပေးချက်: ကိုယ်ပိုင် (သို့) အသုံးပြုခွင့်ရှိသော ဗီဒီယိုများကိုသာ Recap လုပ်ပါ။ မူပိုင်ခွင့် တာဝန်မှာ အသုံးပြုသူ၏ တာဝန်သာ ဖြစ်ပါသည်။</p>
                 </details>
 

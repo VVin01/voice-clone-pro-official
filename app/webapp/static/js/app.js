@@ -9545,9 +9545,11 @@ function setupRecapVisualEditor() {
                 setPlayVis(Boolean(recapCanvasVideoObjectUrl && state.recapPreviewState === "ready"));
                 return;
             }
+            const noStill = !state.recapCompositeUrl && !state.recapFrameUrl && !state.recapThumbnailUrl;
             if (!recapCanvasVideoObjectUrl && canvasVideo.getAttribute("data-stream-src") !== streamUrl) {
-                canvasVideo.setAttribute("data-stream-src", streamUrl); canvasVideo.src = streamUrl; canvasVideo.muted = false; canvasVideo.classList.add("hidden");
-            }
+                canvasVideo.setAttribute("data-stream-src", streamUrl); canvasVideo.src = streamUrl; canvasVideo.muted = false; canvasVideo.classList.toggle("hidden", !noStill);
+            } else if (noStill && canvasVideo.src) canvasVideo.classList.remove("hidden");
+            if (noStill && typeof updateCanvasMockupVisuals === "function") updateCanvasMockupVisuals();
             setPlayVis(true);
             if (pTime) pTime.textContent = fmt(canvasVideo.currentTime || 0) + " / " + fmt(canvasVideo.duration || state.recapSourceDuration || 0);
         };
