@@ -9574,6 +9574,14 @@ function setupRecapVisualEditor() {
             const dur = canvasVideo.duration || state.recapSourceDuration || 0;
             if (dur > 0 && canvasVideo.src) { canvasVideo.classList.remove("hidden"); canvasVideo.currentTime = (parseFloat(pRng.value) / 1000) * dur; }
         });
+        document.querySelectorAll(".seek-pill-btn[data-sec]").forEach(sb => sb.addEventListener("click", () => {
+            const dur = canvasVideo?.duration || state.recapSourceDuration || 0, sec = parseFloat(sb.getAttribute("data-sec") || "0");
+            if (dur <= 0) return;
+            const tgt = Math.max(0, Math.min(dur, sec));
+            if (canvasVideo && canvasVideo.src) { canvasVideo.classList.remove("hidden"); canvasVideo.currentTime = tgt; }
+            if (pRng) pRng.value = String(Math.round((tgt / dur) * 1000));
+            if (pTime) pTime.textContent = fmt(tgt) + " / " + fmt(dur);
+        }));
         if (rBtn && rMenu) {
             rBtn.addEventListener("click", (ev) => { ev.stopPropagation(); rBtn.setAttribute("aria-expanded", rMenu.classList.toggle("open") ? "true" : "false"); });
             document.addEventListener("click", () => { rMenu.classList.remove("open"); rBtn.setAttribute("aria-expanded", "false"); });

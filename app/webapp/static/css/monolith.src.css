@@ -8858,6 +8858,135 @@ html[data-theme] body #vcp-sf-next.vcp-sf-next,
     font-size: 13px;
 }
 
+/* ── Recap Step 2 Match Demo Round (2026-12-10): Items 1–4 ── */
+/* Item 1: Demo viewport-locked Step 2 shell so only #recap-preview-controls-group scrolls below #recap-step2-sticky-preview */
+body.vcp-on-step-2 {
+    height: 100dvh !important;
+    max-height: 100dvh !important;
+    overflow: hidden !important;
+}
+html[data-theme] body.vcp-on-step-2 #app.app-container,
+body.vcp-on-step-2 #app.app-container,
+html[data-theme] body.vcp-on-step-2 #app main.content-viewport,
+html[data-theme] body.vcp-on-step-2 #app main.content-viewport:has(#tab-recap.active),
+body.vcp-on-step-2 main.content-viewport {
+    height: 100dvh !important;
+    max-height: 100dvh !important;
+    overflow: hidden !important;
+    display: flex !important;
+    flex-direction: column !important;
+    box-sizing: border-box !important;
+}
+html[data-theme] body.vcp-on-step-2 #app main.content-viewport,
+html[data-theme] body.vcp-on-step-2 #app main.content-viewport:has(#tab-recap.active),
+body.vcp-on-step-2 main.content-viewport {
+    padding-bottom: 0 !important;
+}
+html[data-theme] body.vcp-on-step-2 #tab-recap.tab-pane.active,
+body.vcp-on-step-2 #tab-recap.tab-pane.active {
+    flex: 1 1 0 !important;
+    min-height: 0 !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: hidden !important;
+    display: flex !important;
+    flex-direction: column !important;
+    padding-bottom: calc(164px + env(safe-area-inset-bottom, 0px)) !important;
+    box-sizing: border-box !important;
+}
+html[data-theme] body.vcp-on-step-2 #tab-recap > .recap-streamlined-container,
+body.vcp-on-step-2 #tab-recap > .recap-streamlined-container {
+    flex: 1 1 0 !important;
+    min-height: 0 !important;
+    display: flex !important;
+    flex-direction: column !important;
+    overflow: hidden !important;
+}
+html[data-theme] body.vcp-on-step-2 #tab-recap #recap-step-2,
+body.vcp-on-step-2 #tab-recap #recap-step-2 {
+    flex: 1 1 0 !important;
+    min-height: 0 !important;
+    display: flex !important;
+    flex-direction: column !important;
+    overflow: hidden !important;
+    padding: 8px 10px 0 !important;
+    margin: 0 !important;
+}
+html[data-theme] body.vcp-on-step-2 #tab-recap #recap-step-2-body,
+body.vcp-on-step-2 #tab-recap #recap-step-2-body {
+    flex: 1 1 0 !important;
+    min-height: 0 !important;
+    height: auto !important;
+    max-height: none !important;
+    display: flex !important;
+    flex-direction: column !important;
+    overflow: hidden !important;
+    padding-bottom: 0 !important;
+    gap: 0 !important;
+}
+html[data-theme] body.vcp-on-step-2 #tab-recap #recap-step2-sticky-preview,
+body.vcp-on-step-2 #tab-recap #recap-step2-sticky-preview {
+    flex: 0 0 auto !important;
+    top: 0 !important;
+    z-index: 60 !important;
+    padding: 2px 0 8px !important;
+    margin: 0 !important;
+    background: transparent !important;
+    border-bottom: 1px solid var(--m-bd) !important;
+}
+html[data-theme] body.vcp-on-step-2 #tab-recap #recap-preview-controls-group.recap-dock-section,
+body.vcp-on-step-2 #tab-recap #recap-preview-controls-group.recap-dock-section,
+html[data-theme] body.vcp-on-step-2 #tab-recap #recap-preview-controls-group,
+body.vcp-on-step-2 #tab-recap #recap-preview-controls-group {
+    flex: 1 1 0 !important;
+    min-height: 0 !important;
+    overflow-y: auto !important;
+    overflow-x: hidden !important;
+    -webkit-overflow-scrolling: touch !important;
+    overscroll-behavior: contain !important;
+    padding: 10px 4px 28px !important;
+    margin-top: 0 !important;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+}
+html[data-theme] body.vcp-on-step-2 #tab-recap #canvas-compact-toolbar,
+body.vcp-on-step-2 #tab-recap #canvas-compact-toolbar {
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+    margin-top: 0 !important;
+}
+
+/* Item 2: Dock chip (#vcp-sf-next) is the sole visible Step 2 continue action; hide duplicate in-page Step 2 button */
+html[data-theme] body #tab-recap #recap-step-2 .recap-step-next-row,
+#tab-recap #recap-step-2 .recap-step-next-row {
+    display: none !important;
+}
+
+/* Item 3: Match Demo — hide legacy #tb-panel-seek quick-seek row (#vcp-live-player-bar handles scrubbing) */
+html[data-theme] body #tab-recap #tb-panel-seek,
+#tab-recap #tb-panel-seek {
+    display: none !important;
+}
+
+/* Item 4: Keep full Burmese sample caption inside #preview-sub-box pill readable without ellipsis truncation */
+html[data-theme] body #tab-recap #preview-sub-box,
+#tab-recap #preview-sub-box {
+    padding: 4px 18px 4px 10px !important;
+    height: auto !important;
+}
+html[data-theme] body #tab-recap #preview-sub-box .vcp-sub-pill-preview-text,
+#tab-recap .vcp-sub-pill-preview-text {
+    white-space: normal !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+    word-break: normal !important;
+    overflow-wrap: break-word !important;
+    line-height: 1.4 !important;
+}
+
 /* ── Recap CSS Defects Mini-Round (2026-12-10): Items 1–7 ── */
 /* Defect 3: Remove transform trap on #tab-recap so #vcp-step-flow-bar stays viewport-fixed + clear all step tails */
 @keyframes monolithRecapFadeIn {
