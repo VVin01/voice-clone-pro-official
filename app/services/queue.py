@@ -1330,9 +1330,6 @@ async def claim_next_queued_job(
             continue
         if active_voxcpm >= MAX_CONCURRENT_VOXCPM_JOBS:
             continue
-        vc_state = _vc.parse_choice_state(getattr(cand, "voice_choice_state", None))
-        if vc_state and float(vc_state.get("needed_gpu_s") or 0.0) > 0:
-            continue
         need_text_ids.append(jid_c)
 
     prefetched_texts: dict[str, str] = {}
@@ -1746,7 +1743,11 @@ async def claim_next_queued_job(
                 if _adm_sess_on():
                     _adm_txt = prefetched_texts.get(candidate_id)
                     if _adm_txt is None:
-                        _adm_txt = getattr(cand, "input_text", None) or ""
+                        _adm_txt = (
+                            cand.__dict__.get("input_text")
+                            if isinstance(cand, Job)
+                            else getattr(cand, "input_text", None)
+                        ) or ""
                     _adm_slices = _adm_plan_sess(_adm_txt or "မင်္ဂလာပါ")
                     _vc_st = _vc.parse_choice_state(getattr(cand, "voice_choice_state", None))
                     _gr_st = _gpu_mod.parse_gpu_route_state(getattr(cand, "gpu_route_state", None))
